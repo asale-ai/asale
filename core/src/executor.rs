@@ -1026,7 +1026,7 @@ pub async fn execute(
                 let failure = HeldFailure {
                     code: "UPSTREAM_5XX",
                     message: format!("upstream send ({}): {e}", transport_error_kind(&e)),
-                    detail: String::new(),
+                    detail: error_chain(&e),
                     retriable: true,
                     record_status: "upstream_error".into(),
                     account_id: lease.account_id.clone(),
@@ -1059,9 +1059,7 @@ pub async fn execute(
             // exhaustion from a rejection wearing a 429 (Anthropic masks OAuth
             // policy failures as `rate_limit_error`) — and, for the operator on the
             // other end, the only way to tell "this seller's key is out of credit"
-            // from a bare `UPSTREAM_4XX`. Logged here and sent on as the error
-            // frame's `detail`, which the gateway records against the task and does
-            // not forward to the buyer.
+            // from a bare UPSTREAM_4XX. The error frame carries a redacted excerpt.
             //
             // Read *before* the pool is told anything, because on a 403 the body is
             // the only thing that says whether the credential or the machine was
@@ -1175,7 +1173,7 @@ pub async fn execute(
             let failure = HeldFailure {
                 code,
                 message: format!("upstream {status}"),
-                detail: error_class(status, &detail),
+                detail: upstream_error_detail(status, &detail, &token),
                 retriable,
                 record_status: format!("upstream_{status}"),
                 account_id: lease.account_id.clone(),
@@ -1264,7 +1262,7 @@ pub async fn execute(
                 let failure = HeldFailure {
                     code: "UPSTREAM_5XX",
                     message: format!("body: {e}"),
-                    detail: String::new(),
+                    detail: error_chain(&e),
                     retriable: true,
                     record_status: "upstream_error".into(),
                     account_id: lease.account_id.clone(),
@@ -1373,7 +1371,10 @@ pub async fn execute(
             Ok(b) => b,
             Err(e) => {
                 tokens.report(&provider, &lease.account_id, &model, TaskOutcome::ServerError);
-                send_error(out, &task_id, "UPSTREAM_5XX", &format!("stream: {e}"), true);
+                send_error_detail(
+                    out, &task_id, "UPSTREAM_5XX", &format!("stream: {e}"),
+                    &format!("the upstream stream broke after {seq} chunks: {}", error_chain(&e)), true,
+                );
                 if let Some(r) = records {
                     let usage = scan.flush();
                     r.record(&task_id, &provider, &lease.account_id, &model, &usage, "stream_error").await;
@@ -1411,7 +1412,10 @@ pub async fn execute(
             // The bill is bounded either way — the gateway caps usage at the
             // budget it signed — so the frame bought nothing.
             if !scan.completed() {
-                send_error(out, &task_id, "BUDGET_EXCEEDED", "output exceeded budget", false);
+                send_error_detail(
+                    out, &task_id, "BUDGET_EXCEEDED", "output exceeded budget",
+                    &format!("{} output tokens against a budget of {}", scan.usage().output_tokens, req.budget_tokens), false,
+                );
             }
             break;
         }
@@ -2348,7 +2352,26 @@ fn subscription_setup_failure(error: &anyhow::Error) -> (TaskOutcome, &'static s
     }
 }
 
-/// Safe categories for the remote ledger; detailed causes stay in local logs.
+/// Every cause behind an error, outermost first. `reqwest` prints only the
+/// outermost — "error sending request for url (…)" — and the part that says
+/// *why* (refused, reset, DNS, TLS, timed out) is two sources down. Redacted on
+/// the way out: the chain names the upstream URL, which for a custom lane is
+/// the seller's own.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    asale_protocol::upstream_error::excerpt(&text).unwrap_or_default()
+}
+
+/// The category of a transport failure, for the message's first words.
 fn transport_error_kind(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() { "timeout" }
     else if error.is_connect() { "connection" }
@@ -2356,12 +2379,16 @@ fn transport_error_kind(error: &reqwest::Error) -> &'static str {
     else { "request" }
 }
 
-/// The category of an upstream error body — what the operator console needs
-/// to tell "out of credit" from "bad request" — and nothing else of it.
-///
-/// The body itself stays on this machine (C7): vendors' 4xx texts name the
-/// organisation, the key prefix, sometimes the account email, and none of that
-/// belongs in the gateway's task rows. The local log still has the text.
+fn upstream_error_detail(status: u16, body: &str, credential: &str) -> String {
+    let mut detail = error_class(status, body);
+    if let Some(message) = asale_protocol::upstream_error::extract_message(body, Some(credential)) {
+        detail.push('\n');
+        detail.push_str(&message);
+    }
+    detail
+}
+
+/// Compact classification kept on the first line for older gateways.
 fn error_class(status: u16, body: &str) -> String {
     if (400..500).contains(&status) {
         let mut summary = asale_protocol::upstream_error::Diagnostic::from_body(body).summary(status);
@@ -2460,14 +2487,7 @@ fn send_error(out: &mpsc::UnboundedSender<Envelope>, task_id: &str, code: &str, 
     send_error_detail(out, task_id, code, message, "", retriable);
 }
 
-/// The same, plus the upstream's own body.
-///
-/// `message` is what the buyer is shown, so it stays the short summary it has
-/// always been. `detail` is the provider's verbatim answer, which is the only
-/// thing that separates "this lane failed" from "this lane's account is out of
-/// credit" — the gateway writes it to the task row for the operator console and
-/// never forwards it. Capped here rather than there: a provider that answers an
-/// error with a megabyte of HTML should not be relayed a megabyte of HTML.
+/// Send a bounded diagnostic with the relay error.
 fn send_error_detail(
     out: &mpsc::UnboundedSender<Envelope>,
     task_id: &str,
@@ -3296,7 +3316,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     }
     impl TokenProvider for ReportingToken {
         fn token_for(&self, _p: &str) -> Option<String> {
-            Some("k".into())
+            Some("test-seller-credential".into())
         }
         fn acquire(&self, provider: &str, _model: &str) -> Option<LeasedToken> {
             self.token_for(provider)
@@ -4284,6 +4304,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
 
         let e = drain(&mut rx).into_iter().find(|f| f.msg_type == protocol::T_ERROR).unwrap();
         assert_eq!(e.payload["code"], "UPSTREAM_4XX");
+        assert_eq!(asale_protocol::upstream_error::vendor_message(e.payload["detail"].as_str().unwrap()).as_deref(),
+            Some("max_tokens: 99999 > 32000"));
         assert_eq!(e.payload["retriable"], false, "a bad request fails the same way everywhere");
         assert_eq!(outcomes.lock().unwrap().as_slice(), [TaskOutcome::Success { tokens_used: 0 }]);
     }

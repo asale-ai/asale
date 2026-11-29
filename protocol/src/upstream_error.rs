@@ -1,5 +1,4 @@
-//! Safe diagnostic vocabulary for upstream 4xx responses. Vendor prose can
-//! echo credentials, prompts or account data; only fixed labels cross the wire.
+//! Structured diagnostics and bounded, redacted excerpts of upstream errors.
 
 use serde_json::{Value, json};
 
@@ -20,6 +19,7 @@ fn kind(value: &str) -> Option<&'static str> {
         "invalid_request_error", "authentication_error", "permission_error",
         "not_found_error", "resource_not_found_error", "request_too_large",
         "rate_limit_error", "billing_error", "invalid_request", "insufficient_quota",
+        "overloaded_error", "api_error", "server_error",
     ])
 }
 
@@ -30,6 +30,7 @@ fn code(value: &str) -> Option<&'static str> {
         "missing_required_parameter", "unknown_parameter", "unsupported_parameter",
         "invalid_api_key", "insufficient_quota", "credits_required", "rate_limit_exceeded",
         "moderation_blocked", "content_policy_violation", "invalid_image", "image_too_large",
+        "image_dimensions_too_large",
     ])
 }
 
@@ -98,7 +99,12 @@ const REASONS: &[(&str, &str)] = &[
     ("invalid_thinking", "The upstream rejected the thinking configuration"),
     ("invalid_messages", "The upstream rejected the messages structure"),
     ("beta_header", "The upstream rejected an Anthropic beta header"),
-    ("not_classified", "No safe diagnostic matched the upstream message"),
+    ("prefill", "The model does not accept an assistant prefill: the conversation must end with a user message"),
+    ("image_dimensions", "An input image exceeds the upstream's size limit"),
+    ("content_policy", "The upstream blocked the request under its content policy"),
+    // A label only: the vendor's own words travel beside it, and a sentence
+    // saying that nothing matched explains nothing to whoever reads the error.
+    ("not_classified", ""),
 ];
 
 fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
@@ -107,6 +113,12 @@ fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
         "client_version"
     } else if code == Some("context_length_exceeded") || m.contains("prompt is too long") || m.contains("maximum context length") {
         "context_length"
+    } else if m.contains("assistant message prefill") || m.contains("must end with a user message") {
+        // Ahead of everything that merely mentions a model: this is about the
+        // last message, and no seller of that model answers it differently.
+        "prefill"
+    } else if code == Some("image_dimensions_too_large") || (m.contains("image") && m.contains("dimensions")) {
+        "image_dimensions"
     } else if m.contains("tool_use") && m.contains("tool_result") {
         "tool_pairing"
     } else if m.contains("input_schema") || m.contains("tool schema") {
@@ -133,6 +145,10 @@ fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
         "invalid_max_tokens"
     } else if m.starts_with("messages[") || m.starts_with("messages:") {
         "invalid_messages"
+    } else if matches!(code, Some("moderation_blocked" | "content_policy_violation"))
+        || m.contains("content was flagged") || m.contains("content policy") || m.contains("usage policy")
+    {
+        "content_policy"
     } else if !m.trim().is_empty() {
         "not_classified"
     } else {
@@ -146,7 +162,7 @@ impl Diagnostic {
         let e = value.get("error").filter(|e| e.is_object()).unwrap_or(&value);
         let code = [e["code"].as_str(), e["details"]["error_code"].as_str()]
             .into_iter().flatten().find_map(code);
-        let message = e["message"].as_str().unwrap_or_default();
+        let message = raw_message(&value).unwrap_or_default();
         let path = e["param"].as_str().and_then(param).or_else(|| {
             // Anthropic often puts the field path before a colon, not in `param`.
             message.split_once(':').and_then(|(path, _)| param(path.trim()))
@@ -190,7 +206,9 @@ impl Diagnostic {
     }
 
     pub fn message(&self) -> Option<&'static str> {
-        REASONS.iter().find_map(|(reason, message)| (Some(*reason) == self.reason).then_some(*message))
+        REASONS.iter()
+            .find_map(|(reason, message)| (Some(*reason) == self.reason).then_some(*message))
+            .filter(|message| !message.is_empty())
     }
 
     pub fn fields(&self, status: u16) -> Value {
@@ -203,9 +221,252 @@ fn known_reason(value: &str) -> Option<&'static str> {
     REASONS.iter().find_map(|(reason, _)| (*reason == value).then_some(*reason))
 }
 
+/// Wire detail starts with the legacy summary. New sellers append a separate
+/// line with the redacted vendor message. Platform lanes can also supply JSON.
+///
+/// The summary's `reason` is whatever the seller's build could name. When it
+/// named nothing, the vendor's own words on the second line are classified
+/// here, by the reader's table: a refusal learned about after a seller was
+/// installed is recognised as soon as the gateway knows it.
+pub fn diagnostic(status: u16, detail: &str) -> Diagnostic {
+    if detail.trim_start().starts_with('{') {
+        return Diagnostic::from_body(detail);
+    }
+    let mut lines = detail.lines();
+    let mut diagnostic = Diagnostic::from_summary(status, lines.next().unwrap_or_default());
+    if matches!(diagnostic.reason, None | Some("not_classified")) {
+        let said = lines.map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+        diagnostic.reason = classify_message(said, diagnostic.code).or(diagnostic.reason);
+    }
+    diagnostic
+}
+
+/// Encode an upstream error event carried inside an otherwise successful SSE response.
+pub fn stream_failure(value: &Value, event: &str) -> Option<(u16, String)> {
+    let kind = value["type"].as_str().unwrap_or(event);
+    let error = value.get("error").or_else(|| value.pointer("/response/error"));
+    if !matches!(kind, "error" | "response.failed")
+        && !matches!(event, "error" | "response.failed")
+        && !error.is_some_and(Value::is_object)
+    {
+        return None;
+    }
+    let error = error.unwrap_or(value);
+    let body = json!({"error": error}).to_string();
+    let diagnostic = Diagnostic::from_body(&body);
+    // A stream has no status line, so the event's own words decide what it
+    // would have been. Responses streams name no `type` at all: a refused
+    // prompt and an overloaded backend arrive in the same `response.failed`.
+    let said = |needle: &str| {
+        [error["code"].as_str(), error["message"].as_str()].into_iter().flatten()
+            .any(|text| text.to_ascii_lowercase().contains(needle))
+    };
+    let status = match (error["type"].as_str(), diagnostic.code, diagnostic.reason) {
+        (Some("invalid_request_error"), ..) => 400,
+        (Some("request_too_large"), ..) => 413,
+        (Some("rate_limit_error"), ..) | (_, Some("rate_limit_exceeded"), _) => 429,
+        (Some("overloaded_error"), ..) => 529,
+        (_, Some("context_length_exceeded" | "invalid_encrypted_content" | "invalid_image" | "image_too_large"), _)
+        | (_, _, Some("context_length" | "content_policy" | "prefill" | "image_dimensions" | "tool_pairing" | "tool_schema")) => 400,
+        _ if said("overloaded") => 529,
+        _ => 502,
+    };
+    let mut detail = diagnostic.summary(status);
+    if let Some(excerpt) = extract_message(&body, None) {
+        detail.push('\n');
+        detail.push_str(&excerpt);
+    }
+    Some((status, detail))
+}
+
+/// The vendor's words in a relay error's `detail`, redacted.
+///
+/// Three shapes arrive here: a JSON body (platform lanes), the legacy summary
+/// with the message on the lines after it (sellers), and a body that is
+/// neither — a proxy's HTML page, a bare sentence. A summary on its own carries
+/// labels and no words, so it yields nothing.
+pub fn vendor_message(detail: &str) -> Option<String> {
+    let detail = detail.trim();
+    if detail.starts_with('{') || detail.starts_with('[') {
+        return extract_message(detail, None);
+    }
+    let (first, rest) = detail.split_once('\n').unwrap_or((detail, ""));
+    if first.split_ascii_whitespace().next().is_some_and(|word| word.parse::<u16>().is_ok()) {
+        return sanitize_message(rest, None);
+    }
+    excerpt(detail)
+}
+
+/// Where a vendor puts the sentence that explains its error. Most nest it as
+/// `error.message`; xAI sends `error` as the sentence itself, and gateways in
+/// front of a vendor answer with a bare `message`, `detail` or `msg`.
+fn raw_message(value: &Value) -> Option<&str> {
+    let value = value.as_array().and_then(|items| items.first()).unwrap_or(value);
+    let error = value.get("error").unwrap_or(value);
+    [error.get("message"), Some(error), value.get("message"), value.get("detail"), value.get("msg")]
+        .into_iter().flatten().find_map(Value::as_str)
+}
+
+/// Extract only the vendor's message. The rest of its body may contain request
+/// data, credentials or account metadata. A body that is not JSON at all is
+/// read as text, markup removed.
+pub fn extract_message(body: &str, credential: Option<&str>) -> Option<String> {
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) => sanitize_message(raw_message(&value)?, credential),
+        Err(_) => sanitize_message(&without_markup(body), credential),
+    }
+}
+
+/// A bounded, redacted rendering of free text that is about to leave this
+/// process: a transport error, a local failure, a non-JSON upstream body.
+pub fn excerpt(text: &str) -> Option<String> {
+    sanitize_message(&without_markup(text), None)
+}
+
+/// Only a document is stripped: a sentence may say `<` and mean it.
+fn without_markup(text: &str) -> String {
+    if !text.trim_start().starts_with('<') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn sanitize_message(message: &str, credential: Option<&str>) -> Option<String> {
+    let redacted;
+    let message = if let Some(credential) = credential.filter(|value| !value.is_empty()) {
+        redacted = message.replace(credential, "[redacted]");
+        &redacted
+    } else {
+        message
+    };
+    let message = redact_secrets(message);
+    let text = message.split_whitespace().map(|word| {
+        if word.contains('@') || word.contains("://")
+            || ["org-", "org_", "acct-", "acct_", "proj_"].iter().any(|prefix| word.contains(prefix)) {
+            "[redacted]"
+        } else {
+            word
+        }
+    }).collect::<Vec<_>>().join(" ");
+    let mut excerpt = String::new();
+    for ch in text.chars().filter(|c| !c.is_control()) {
+        if excerpt.len() + ch.len_utf8() > 700 {
+            break;
+        }
+        excerpt.push(ch);
+    }
+    (!excerpt.is_empty()).then_some(excerpt)
+}
+
+/// Mask recognizable credential prefixes, JWTs, and authorization values.
+pub fn redact_secrets(detail: &str) -> String {
+    /// Vendor key prefixes, longest first so `sk-ant-…` is not matched — and
+    /// then measured — as a bare `sk-`.
+    const PREFIXES: &[&str] = &["sk-ant-", "sk-proj-", "sk-or-", "sk-", "xai-", "gsk_", "ghp_", "AIza"];
+    /// Header names whose value is a bearer whatever the body's shape.
+    const LABELS: &[&str] = &["authorization", "x-api-key", "api-key", "bearer "];
+    const MASK: &str = "[redacted]";
+
+    let c: Vec<char> = detail.chars().collect();
+    let lower: Vec<char> = detail.to_ascii_lowercase().chars().collect();
+    // `to_ascii_lowercase` is 1:1 on chars, so the two indexes agree.
+    let starts_with = |at: usize, needle: &str, hay: &[char]| -> bool {
+        needle.chars().enumerate().all(|(o, ch)| hay.get(at + o) == Some(&ch))
+    };
+
+    let mut out = String::with_capacity(detail.len());
+    let mut i = 0;
+    while i < c.len() {
+        // `authorization: Bearer xyz`, `"x-api-key":"xyz"`. The label stays so
+        // the message still reads; the value does not.
+        if let Some(label) = LABELS.iter().find(|l| starts_with(i, l, &lower)) {
+            out.extend(&c[i..i + label.chars().count()]);
+            i += label.chars().count();
+            while i < c.len() && matches!(c[i], ':' | '=' | ' ' | '"' | '\'') {
+                out.push(c[i]);
+                i += 1;
+            }
+            let start = i;
+            while i < c.len() && !matches!(c[i], '"' | '\'' | ',' | '}' | '\n' | '\r' | '<' | ';') {
+                i += 1;
+            }
+            if i > start {
+                out.push_str(MASK);
+            }
+            continue;
+        }
+        // A vendor-prefixed key, which is only a key once it has a body: the
+        // literal `sk-` in "your sk- key is invalid" is left alone.
+        if let Some(p) = PREFIXES.iter().find(|p| starts_with(i, p, &c)) {
+            let mut j = i + p.chars().count();
+            while j < c.len() && (c[j].is_ascii_alphanumeric() || matches!(c[j], '-' | '_')) {
+                j += 1;
+            }
+            if j - (i + p.chars().count()) >= 8 {
+                out.push_str(MASK);
+                i = j;
+                continue;
+            }
+        }
+        // `eyJ…` — a JWT header is base64 of `{"`, and nothing else in an error
+        // body opens that way and then runs this long.
+        if starts_with(i, "eyJ", &c) {
+            let mut j = i;
+            while j < c.len() && (c[j].is_ascii_alphanumeric() || matches!(c[j], '-' | '_' | '.')) {
+                j += 1;
+            }
+            if j - i > 20 {
+                out.push_str(MASK);
+                i = j;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendor_excerpt_preserves_reason_without_credentials_or_extra_fields() {
+        let raw = r#"{"error":{"type":"invalid_request_error","message":"Image media type does not match. Contact support@example.com with seller-credential or sk-ant-api03-AbCdEfGh12345678.","metadata":"private"}}"#;
+        let text = extract_message(raw, Some("seller-credential")).unwrap();
+        assert_eq!(text, "Image media type does not match. Contact [redacted] with [redacted] or [redacted].");
+        let detail = format!("400 invalid_request_error reason=not_classified\n{text}");
+        assert_eq!(diagnostic(400, &detail).reason, Some("not_classified"));
+        assert_eq!(vendor_message(&detail), Some(text));
+        assert!(vendor_message("400 invalid_request_error").is_none());
+    }
+
+    #[test]
+    fn the_reader_names_what_an_older_seller_could_not() {
+        // A seller whose table predates `prefill` still forwards the words.
+        let detail = "400 invalid_request_error reason=not_classified\nThis model does not support assistant message prefill. The conversation must end with a user message.";
+        assert_eq!(diagnostic(400, detail).reason, Some("prefill"));
+        // What the seller did name stands; its words are not second-guessed.
+        let named = "400 invalid_request_error reason=tool_schema\nprompt is too long";
+        assert_eq!(diagnostic(400, named).reason, Some("tool_schema"));
+        // Nothing said, nothing learned.
+        assert_eq!(diagnostic(400, "400 invalid_request_error reason=not_classified").reason, Some("not_classified"));
+        assert_eq!(diagnostic(400, "400 invalid_request_error").reason, None);
+    }
 
     #[test]
     fn anthropic_path_and_reason_survive_without_prose() {
@@ -240,5 +501,62 @@ mod tests {
         let legacy = Diagnostic::from_summary(400, "400 invalid_request_error code=tok-secret param=input[0].secretWord reason=secretWord");
         assert_eq!(legacy.summary(400), "400 invalid_request_error");
         assert_eq!(Diagnostic::from_summary(429, &legacy.summary(400)), Diagnostic::default());
+    }
+    /// The four refusals that made up most of a night's unexplained 400s: each
+    /// was reaching the gateway as `reason=not_classified`.
+    #[test]
+    fn requests_no_seller_can_serve_are_named() {
+        for (message, code, reason) in [
+            ("This model does not support assistant message prefill. The conversation must end with a user message.", None, "prefill"),
+            ("messages.3.content.5.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests", Some("image_dimensions_too_large"), "image_dimensions"),
+            ("This content was flagged for possible cybersecurity risk.", None, "content_policy"),
+        ] {
+            let body = json!({"error": {"type": "invalid_request_error", "message": message, "details": {"error_code": code}}}).to_string();
+            let diagnostic = Diagnostic::from_body(&body);
+            assert_eq!(diagnostic.reason, Some(reason), "{message}");
+            assert_eq!(Diagnostic::from_summary(400, &diagnostic.summary(400)), diagnostic, "{message}");
+            assert!(diagnostic.message().is_some());
+        }
+        // The label survives for the gateway's retry logic; the sentence that
+        // said nothing is gone.
+        let unknown = Diagnostic::from_body(r#"{"error":{"message":"something new"}}"#);
+        assert_eq!(unknown.reason, Some("not_classified"));
+        assert_eq!(unknown.message(), None);
+    }
+
+    #[test]
+    fn the_vendors_words_are_found_wherever_it_puts_them() {
+        for body in [
+            r#"{"error":{"message":"Incorrect API key provided"}}"#,
+            r#"{"code":"invalid-argument","error":"Incorrect API key provided"}"#,
+            r#"{"message":"Incorrect API key provided"}"#,
+            r#"{"detail":"Incorrect API key provided"}"#,
+            r#"[{"error":{"message":"Incorrect API key provided"}}]"#,
+        ] {
+            assert_eq!(extract_message(body, None).as_deref(), Some("Incorrect API key provided"), "{body}");
+            assert_eq!(vendor_message(body).as_deref(), Some("Incorrect API key provided"), "{body}");
+        }
+        // A proxy's error page is still an explanation once the markup is gone.
+        let page = "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>";
+        assert_eq!(vendor_message(page).as_deref(), Some("502 Bad Gateway 502 Bad Gateway"));
+        // A sentence keeps its angle brackets.
+        assert_eq!(excerpt("budget must be < 10 and > 0").as_deref(), Some("budget must be < 10 and > 0"));
+        assert_eq!(excerpt("connect to https://api.example.com failed for sk-ant-api03-AbCdEfGh12345678").as_deref(),
+            Some("connect to [redacted] failed for [redacted]"));
+    }
+
+    #[test]
+    fn a_failed_stream_is_filed_by_what_it_says() {
+        let failed = |error: Value| stream_failure(&json!({"type": "response.failed", "response": {"error": error}}), "response.failed").unwrap();
+        let (status, detail) = failed(json!({"code": "server_error", "message": "Our servers are currently overloaded. Please try again later."}));
+        assert_eq!(status, 529);
+        assert_eq!(vendor_message(&detail).as_deref(), Some("Our servers are currently overloaded. Please try again later."));
+        let (status, detail) = failed(json!({"code": "cyber_policy", "message": "This content was flagged for possible cybersecurity risk."}));
+        assert_eq!((status, diagnostic(status, &detail).reason), (400, Some("content_policy")));
+        assert_eq!(failed(json!({"code": "rate_limit_exceeded", "message": "slow down"})).0, 429);
+        assert_eq!(failed(json!({"code": "context_length_exceeded", "message": "too big"})).0, 400);
+        assert_eq!(failed(json!({"code": "server_error", "message": "boom"})).0, 502);
+        let (status, _) = stream_failure(&json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}), "error").unwrap();
+        assert_eq!(status, 529);
     }
 }
