@@ -501,6 +501,9 @@
     "period_month": "Monthly"
   },
   "wallet": {
+    "cardRefundNotice": "Top-ups cannot be withdrawn. Request a refund from Deposit bills. Approved refunds go back to the original payment method.",
+    "withdrawable": "Withdrawable",
+    "depositBills": "Deposit bills",
     "title": "Wallet",
     "sub": "Off-chain USDT custodied by the Asale server, settled on TRON.",
     "available": "Available",

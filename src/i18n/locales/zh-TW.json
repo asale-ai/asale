@@ -501,6 +501,9 @@
     "period_month": "每月"
   },
   "wallet": {
+    "cardRefundNotice": "儲值餘額無法提領。如需退款，請前往儲值帳單提交申請。審核通過後，款項將退回原付款方式。",
+    "withdrawable": "可提領金額",
+    "depositBills": "儲值帳單",
     "title": "錢包",
     "sub": "由 Asale 伺服器託管的鏈下 USDT 餘額，透過 TRON 網路出入金。",
     "available": "可用",

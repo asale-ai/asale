@@ -501,6 +501,9 @@
     "period_month": "每月"
   },
   "wallet": {
+    "cardRefundNotice": "充值余额无法提现。如需退款，请前往充值账单提交申请。审核通过后，款项将原路退回。",
+    "withdrawable": "可提现金额",
+    "depositBills": "充值账单",
     "title": "钱包",
     "sub": "由 Asale 服务端托管的链下 USDT 余额，通过 TRON 网络出入金。",
     "available": "可用",

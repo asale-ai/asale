@@ -74,6 +74,7 @@ export function WalletPage() {
   useEffect(() => { refresh(); }, [refresh]);
 
   const availableMicros = w?.balance ?? 0;
+  const withdrawable = w?.withdrawable ?? 0;
   const withdrawalLimits = hist?.chains ?? (hist?.limits ? [hist.limits] : []);
   const minimumWithdrawal = withdrawalLimits.length > 0
     ? Math.min(...withdrawalLimits.map((chain) => chain.withdraw_min))
@@ -235,7 +236,7 @@ export function WalletPage() {
           <WalletDialog
             mode={pane}
             limits={hist}
-            balance={availableMicros}
+            balance={pane === "withdraw" ? withdrawable : availableMicros}
             onClose={() => setPane(null)}
             onDone={() => refresh()}
           />
@@ -249,6 +250,10 @@ export function WalletPage() {
           {sharing && <EarningsShareDialog onClose={() => setSharing(false)} />}
         </div>
         <div className="wh-side">
+          <div className="wh-cell">
+            <span className="wh-k">{t("wallet.withdrawable")}</span>
+            <span className="wh-v mono tabular">{loading ? <Skeleton w={64} h={16} /> : w ? fmtUsdt(withdrawable) : "—"}</span>
+          </div>
           <div className="wh-cell">
             <span className="wh-k">{t("wallet.frozen")}</span>
             <span className="wh-v mono tabular">{loading ? <Skeleton w={64} h={16} /> : w ? fmtUsdt(w.frozen) : "—"}</span>

@@ -318,6 +318,7 @@ export interface ClientConfig {
   device_id: string;
 }
 export interface Wallet {
+  withdrawable: number;
   balance: number;
   frozen: number;
   payable: number;

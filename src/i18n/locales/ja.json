@@ -501,6 +501,9 @@
     "period_month": "毎月"
   },
   "wallet": {
+    "cardRefundNotice": "チャージ残高は出金できません。返金をご希望の場合は、チャージ明細から申請してください。承認後、元のお支払い方法に返金されます。",
+    "withdrawable": "出金可能額",
+    "depositBills": "チャージ明細",
     "title": "ウォレット",
     "sub": "Asale サーバーが管理するオフチェーン USDT 残高。入出金は TRON ネットワーク経由です。",
     "available": "利用可能",
