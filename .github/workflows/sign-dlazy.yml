@@ -1,0 +1,97 @@
+name: Sign dlazy macOS
+run-name: Sign dlazy ${{ inputs.tag }} (${{ inputs.commit }})
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: dlazy-ai/dlazy-app release tag (vX.Y.Z)
+        required: true
+        type: string
+      commit:
+        description: Full commit SHA of the release tag
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Validate release reference
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+.[0-9]+.[0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v5
+        with:
+          repository: dlazy-ai/dlazy-app
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify tagged commit and app version
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          node scripts/check-release-version.mjs "$TAG"
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tauri build --ci --no-sign --target universal-apple-darwin --bundles app -- --locked
+      - name: Prepare app for signing
+        run: |
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/dlazy.app
+          ditto -c -k --keepParent "$app" unsigned.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unsigned-app
+          path: unsigned.zip
+          retention-days: 1
+  sign:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: unsigned-app
+          path: input
+      - name: Validate unsigned app
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dlazy-image"
+          cd "$RUNNER_TEMP/dlazy-image"
+          ditto -x -k "$GITHUB_WORKSPACE/input/unsigned.zip" .
+          app=dlazy.app
+          [[ -z "$(find . -type l -print)" ]]
+          [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == com.dlazy.desktop ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "${TAG#v}" ]]
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/dlazy-desktop"
+      - name: Sign and notarize dlazy
+        env:
+          TAG: ${{ inputs.tag }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: bash scripts/sign-dlazy-macos.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: signed-dlazy-${{ inputs.tag }}-${{ inputs.commit }}
+          path: signed/*.dmg
+          if-no-files-found: error
+          retention-days: 14
