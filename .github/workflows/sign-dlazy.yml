@@ -24,7 +24,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+.[0-9]+.[0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@v5
         with:
           repository: dlazy-ai/dlazy-app
@@ -49,11 +49,16 @@ jobs:
       - name: Prepare app for signing
         run: |
           app=src-tauri/target/universal-apple-darwin/release/bundle/macos/dlazy.app
-          ditto -c -k --keepParent "$app" unsigned.zip
+          # Fail if a future release needs additional bundle resources or nested signing.
+          expected=$(printf '%s\n' Contents/Info.plist Contents/MacOS/dlazy-desktop Contents/Resources/icon.icns)
+          actual=$(cd "$app" && find Contents -not -type d ! -path 'Contents/_CodeSignature/*' | LC_ALL=C sort)
+          [[ "$actual" == "$expected" ]]
+          mkdir unsigned
+          cp "$app/Contents/Info.plist" "$app/Contents/MacOS/dlazy-desktop" "$app/Contents/Resources/icon.icns" unsigned/
       - uses: actions/upload-artifact@v6
         with:
           name: unsigned-app
-          path: unsigned.zip
+          path: unsigned/
           retention-days: 1
   sign:
     needs: build
@@ -73,9 +78,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/dlazy-image"
           cd "$RUNNER_TEMP/dlazy-image"
-          ditto -x -k "$GITHUB_WORKSPACE/input/unsigned.zip" .
           app=dlazy.app
-          [[ -z "$(find . -type l -print)" ]]
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m755 "$GITHUB_WORKSPACE/input/dlazy-desktop" "$app/Contents/MacOS/"
+          install -m644 "$GITHUB_WORKSPACE/input/Info.plist" "$app/Contents/"
+          install -m644 "$GITHUB_WORKSPACE/input/icon.icns" "$app/Contents/Resources/"
           [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == com.dlazy.desktop ]]
           [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "${TAG#v}" ]]
           lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/dlazy-desktop"

@@ -17,8 +17,7 @@ security import "$secrets_dir/identity.p12" -k "$keychain" -P "$APPLE_CERTIFICAT
 security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 key="$secrets_dir/AuthKey_${APPLE_API_KEY}.p8"
-printf '%s
-' "$APPLE_API_KEY_CONTENT" > "$key"
+printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$key"
 unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_CONTENT password
 
 notarize() {
