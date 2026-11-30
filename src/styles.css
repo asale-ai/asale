@@ -1174,6 +1174,11 @@ select.input {
 .acct-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 300px); gap: var(--s20); align-items: start; }
 @media (max-width: 700px) { .acct-grid { grid-template-columns: 1fr; } }
 .acct-grid > .field { margin-bottom: 0; }
+.acct-limits { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s20); }
+.acct-limits > .field { margin-bottom: 0; }
+.acct-limits .input-row { flex-wrap: wrap; }
+.acct-limits .input-row > .input:not(.band-input) { width: auto; flex: 1 1 6rem; }
+@media (max-width: 700px) { .acct-limits { grid-template-columns: 1fr; } }
 .acct-sub-label { font-size: var(--fs-meta); color: var(--fg-2); margin-bottom: var(--s8); }
 .acct-sub-label.after { margin: var(--s8) 0 0; }
 
@@ -1332,9 +1337,7 @@ select.input {
 .fact-k { font-size: var(--fs-meta); font-weight: 500; color: var(--fg-2); margin-bottom: var(--s6); white-space: nowrap; }
 .fact-v { font-size: var(--fs-sub); font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Inside an account tile the strip sits beside the daily-cap field, so it drops
-   its own fill and matches that field's type exactly — labels on one line,
-   values on the next. */
+/* Inside an account tile, the read-only figures share the settings' typography. */
 .acct .fact-grid { background: transparent; padding: 0; }
 .acct .fact-v { font-size: var(--fs-body); font-weight: 600; line-height: 26px; letter-spacing: -0.02em; }
 

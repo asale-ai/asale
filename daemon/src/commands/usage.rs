@@ -630,8 +630,7 @@ pub(crate) const GATE_SNAPSHOT_MAX_AGE: i64 = 3600;
 ///
 /// `None` when there is no reading, when it is older than
 /// [`GATE_SNAPSHOT_MAX_AGE`], or when every window in it has already reset —
-/// the caller falls back to the local plan-cap estimate in all three cases,
-/// which is what the client did everywhere before this existed.
+/// account-wide sell thresholds are evaluated only with a current reading.
 ///
 /// Read per account and never shared across a provider's accounts, unlike
 /// [`banked_quota`]: two Claude logins can be two different subscriptions, and
@@ -663,7 +662,7 @@ pub(crate) async fn record_quota_headers(
     provider: &str,
     account_id: &str,
     headers: &BTreeMap<String, String>,
-) {
+) -> bool {
     // Which headers carry a reading is the table's answer; how to read them is
     // not — Codex publishes its own `x-codex-*` shape and the conventional
     // `x-ratelimit-*` block needs its per-minute burst limits thrown away, so
@@ -671,7 +670,7 @@ pub(crate) async fn record_quota_headers(
     let windows = match quota_source(provider) {
         Some(asale_protocol::QuotaSource::Headers("x-codex-")) => normalize_codex_headers(headers, now_secs()),
         Some(asale_protocol::QuotaSource::Headers(_)) => normalize_ratelimit_headers(headers, now_secs()),
-        _ => return,
+        _ => return false,
     };
     if provider == "codex" {
         // The plan and the windows can arrive independently. A plan-only
@@ -687,10 +686,11 @@ pub(crate) async fn record_quota_headers(
                 None => store.get_setting(&plan_key).await.ok().flatten().filter(|p| !p.is_empty()),
             };
             let snap = json!({ "at": now_secs(), "windows": windows, "plan": plan });
-            let _ = store.set_setting(&quota_snapshot_key(provider, account_id), &snap.to_string()).await;
+            return store.set_setting(&quota_snapshot_key(provider, account_id), &snap.to_string()).await.is_ok();
         }
+        false
     } else {
-        record_quota_windows(store, provider, account_id, &Value::Array(windows)).await;
+        record_quota_windows(store, provider, account_id, &Value::Array(windows)).await
     }
 }
 
@@ -698,12 +698,12 @@ pub(crate) async fn record_quota_headers(
 /// Claude's usage endpoint. What makes it worth storing is the same either way:
 /// it is the provider's own number, and the next time the provider cannot be
 /// reached it is the best answer left.
-pub(crate) async fn record_quota_windows(store: &LocalStore, provider: &str, account_id: &str, windows: &Value) {
+pub(crate) async fn record_quota_windows(store: &LocalStore, provider: &str, account_id: &str, windows: &Value) -> bool {
     if !windows.as_array().is_some_and(|a| !a.is_empty()) {
-        return;
+        return false;
     }
     let snap = json!({ "at": now_secs(), "windows": windows });
-    let _ = store.set_setting(&quota_snapshot_key(provider, account_id), &snap.to_string()).await;
+    store.set_setting(&quota_snapshot_key(provider, account_id), &snap.to_string()).await.is_ok()
 }
 
 /// Whether a failure reason is an upstream rate limit. These strings are built

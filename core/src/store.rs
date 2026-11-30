@@ -60,6 +60,8 @@ pub struct ToolRow {
     pub sell_enabled: bool,
     /// Per-account daily sell cap in tokens; 0 = unlimited.
     pub sell_daily_limit: i64,
+    /// Subscription window sell threshold, in whole percent. 0 = unlimited.
+    pub sell_window_limit: i64,
     /// The models this account sells, when the operator has narrowed the set.
     /// Empty — the default — means every model the account can serve, which is
     /// what an account that has never been narrowed must keep meaning: an
@@ -167,6 +169,7 @@ CREATE TABLE IF NOT EXISTS tools (
   origin TEXT,
   sell_enabled INTEGER NOT NULL DEFAULT 0,
   sell_daily_limit INTEGER NOT NULL DEFAULT 0,
+  sell_window_limit INTEGER NOT NULL DEFAULT 0,
   sell_min_ratio INTEGER NOT NULL DEFAULT 10,
   sell_max_ratio INTEGER NOT NULL DEFAULT 100,
   sell_concurrency INTEGER NOT NULL DEFAULT 10,
@@ -242,6 +245,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE tools ADD COLUMN origin TEXT",
     "ALTER TABLE tools ADD COLUMN sell_enabled INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_daily_limit INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tools ADD COLUMN sell_window_limit INTEGER NOT NULL DEFAULT 0",
     // The price band the account sells inside, as percent of list price.
     // The floor defaults to `DEFAULT_SELL_MIN_RATIO`, not to the bottom of the
     // legal range: an account nobody has set a price on sells at 10% of list or
@@ -545,10 +549,10 @@ impl LocalStore {
     /// List imported tool accounts (keychain refs only; no plaintext).
     pub async fn list_tools(&self) -> anyhow::Result<Vec<ToolRow>> {
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, i64, i64, i64, String)> =
+        let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, i64, i64, i64, String, i64)> =
             sqlx::query_as(
                 "SELECT provider, account_id, keychain_ref, plan, origin, source, sources, sell_enabled, sell_daily_limit,
-                        sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json
+                        sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit
                  FROM tools ORDER BY provider, account_id",
             )
             .fetch_all(&self.pool)
@@ -557,7 +561,7 @@ impl LocalStore {
             .into_iter()
             .map(
                 |(provider, account_id, keychain_ref, plan, origin, source, sources, sell_enabled, sell_daily_limit,
-                  sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json)| {
+                  sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit)| {
                     // Rows written before the `sources` column existed carry
                     // only the single `source`; present that as a one-element
                     // list so callers never special-case the old shape.
@@ -575,6 +579,7 @@ impl LocalStore {
                         sources,
                         sell_enabled: sell_enabled != 0,
                         sell_daily_limit,
+                        sell_window_limit,
                         // Unparseable JSON reads as "not narrowed" for the same
                         // reason an absent column does: the safe answer is the
                         // whole subscription on the market, not none of it.
@@ -606,6 +611,22 @@ impl LocalStore {
         let res = sqlx::query("UPDATE tools SET sell_enabled=?, sell_daily_limit=? WHERE provider=? AND account_id=?")
             .bind(i64::from(enabled))
             .bind(daily_limit.max(0))
+            .bind(provider)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Set or clear the subscription window sell threshold for one account.
+    pub async fn set_tool_sell_window_limit(
+        &self,
+        provider: &str,
+        account_id: &str,
+        limit: i64,
+    ) -> anyhow::Result<bool> {
+        let res = sqlx::query("UPDATE tools SET sell_window_limit=? WHERE provider=? AND account_id=?")
+            .bind(limit)
             .bind(provider)
             .bind(account_id)
             .execute(&self.pool)

@@ -361,6 +361,9 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             for tool in tools.iter().filter(|t| t.sell_enabled) {
                 if let Some((g, _)) = account_quota_gate(&state.store, &tool.provider, &tool.account_id, now).await {
                     resets.extend(g.reset_at);
+                    if g.sell_threshold_reached(tool.sell_window_limit) {
+                        resets.extend(g.window_reset_at);
+                    }
                     resets.extend(g.blocked.iter().filter_map(|b| b.reset_at));
                 }
             }

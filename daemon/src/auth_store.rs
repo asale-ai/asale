@@ -57,6 +57,8 @@ pub struct AuthManifest {
     pub expires_at: Option<i64>,
     pub sell_enabled: bool,
     pub sell_daily_limit: i64,
+    #[serde(default)]
+    pub sell_window_limit: i64,
     pub updated_at: i64,
 }
 
@@ -195,6 +197,7 @@ pub async fn resync(store: &LocalStore) -> Vec<AuthManifest> {
             expires_at,
             sell_enabled: t.sell_enabled,
             sell_daily_limit: t.sell_daily_limit,
+            sell_window_limit: t.sell_window_limit,
             updated_at: now_secs(),
         });
     }
@@ -296,6 +299,7 @@ mod tests {
             expires_at: Some(123),
             sell_enabled: true,
             sell_daily_limit: 0,
+            sell_window_limit: 0,
             updated_at: 1,
         }
     }

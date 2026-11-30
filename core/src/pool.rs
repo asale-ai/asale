@@ -446,6 +446,10 @@ pub struct AccountRuntime {
     /// at the next UTC midnight, and a vendor-named reset instant (from a spent
     /// model-scoped window) is carried on the lane rather than here.
     pub quota_reset_at: Option<i64>,
+    /// Account-wide subscription window threshold, in percent. 0 = unlimited.
+    pub sell_window_limit: i64,
+    /// Account-wide market pause. Some(0) means the vendor supplied no reset.
+    pub sell_window_pause_until: Option<i64>,
     /// Access-token expiry (unix secs) when known.
     pub expires_at: Option<i64>,
     /// Per-account sell switch. Only sell-enabled accounts are handed to the
@@ -538,6 +542,8 @@ impl AccountRuntime {
             // Zero would mean "stopped", which is not what a fresh account is.
             quota_remaining: UNCAPPED,
             quota_reset_at: None,
+            sell_window_limit: 0,
+            sell_window_pause_until: None,
             expires_at: None,
             sell_enabled: false,
             origin: None,
@@ -586,13 +592,19 @@ impl AccountRuntime {
 
     /// UI/state label: available | cooldown | expired | exhausted.
     pub fn status(&self, now: i64) -> &'static str {
+        match self.local_status(now) {
+            "available" if self.sell_window_pause_until.is_some() => "exhausted",
+            status => status,
+        }
+    }
+
+    fn local_status(&self, now: i64) -> &'static str {
         if self.auth_failed || self.lanes.values().any(|l| l.paused == Some(PauseReason::ClientUnsupported)) || self.expires_at.is_some_and(|e| e <= now) {
             "expired"
         } else if self.cooldown_until.is_some_and(|c| c > now) {
             "cooldown"
         } else if self.quota_remaining == 0 {
-            // Only ever the operator's own daily sell cap. Nothing here judges
-            // the subscription's own headroom any more.
+            // Daily sell cap or an account-wide window the vendor reported as spent.
             "exhausted"
         } else {
             "available"
@@ -626,7 +638,8 @@ impl AccountRuntime {
     /// too. A *pause* is a market decision — "not for sale" — and must not lock
     /// the operator out of the subscription they are paying for.
     fn lane_usable(&self, model: &str, now: i64) -> bool {
-        self.available(now)
+        self.local_status(now) == "available"
+            && self.in_use < self.concurrency_max
             && self
                 .lanes
                 .get(model)
@@ -934,7 +947,7 @@ impl AccountPool {
             let ok = match (model, sell_only) {
                 (Some(m), true) => a.lane_available(m, now),
                 (Some(m), false) => a.lane_usable(m, now),
-                (None, _) => a.available(now),
+                (None, _) => a.local_status(now) == "available" && a.in_use < a.concurrency_max,
             };
             if !ok {
                 continue;
@@ -1338,7 +1351,11 @@ impl AccountPool {
             .filter(|a| a.quota_remaining == 0)
             .filter_map(|a| a.quota_reset_at)
             .filter(|t| *t > now);
-        lanes.chain(quotas).min()
+        let window_resets = self.accounts.iter()
+            .filter(|a| a.sell_enabled)
+            .filter_map(|a| a.sell_window_pause_until)
+            .filter(|t| *t > now);
+        lanes.chain(quotas).chain(window_resets).min()
     }
 
     /// Every lane's current state, for the UI and for building the supply
@@ -1386,7 +1403,10 @@ impl AccountPool {
                     // record should carry.
                     resume_at: match (lane.resume_at > now, status) {
                         (true, _) => lane.resume_at,
-                        (false, "exhausted") => a.quota_reset_at.filter(|t| *t > now).unwrap_or(0),
+                        (false, "exhausted") => match (a.quota_reset_at, a.sell_window_pause_until) {
+                            (_, Some(0)) => 0,
+                            (daily, window) => daily.into_iter().chain(window).max().filter(|t| *t > now).unwrap_or(0),
+                        },
                         _ => 0,
                     },
                     cooldown_until: lane.cooldown_until.filter(|c| *c > now),
@@ -1484,11 +1504,32 @@ impl AccountPool {
             .collect()
     }
 
+    /// Apply a newly banked vendor reading before the next market dispatch.
+    /// Returns whether the account-wide offer changed.
+    pub fn update_sell_window(
+        &mut self,
+        provider: &str,
+        account_id: &str,
+        gate: Option<&crate::quota::QuotaGate>,
+    ) -> bool {
+        let Some(account) = self.find(provider, account_id) else { return false };
+        let until = sell_window_pause(account.sell_window_limit, gate);
+        let changed = account.sell_window_pause_until != until;
+        account.sell_window_pause_until = until;
+        changed && account.sell_enabled
+    }
+
     fn find(&mut self, provider: &str, account_id: &str) -> Option<&mut AccountRuntime> {
         self.accounts
             .iter_mut()
             .find(|a| a.provider == provider && a.account_id == account_id)
     }
+}
+
+/// Reset of an account-wide sell threshold, or zero when the reset is unknown.
+pub fn sell_window_pause(limit: i64, gate: Option<&crate::quota::QuotaGate>) -> Option<i64> {
+    gate.filter(|g| g.sell_threshold_reached(limit))
+        .map(|g| g.window_reset_at.unwrap_or(0))
 }
 
 #[cfg(test)]

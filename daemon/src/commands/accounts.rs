@@ -322,6 +322,9 @@ pub(crate) async fn drop_legacy_placeholder(state: &AppState, provider: &str, im
     };
     if stale.sell_enabled && imported.len() == 1 {
         if let Some(heir) = imported[0]["account_id"].as_str() {
+            if stale.sell_window_limit > 0 {
+                let _ = state.store.set_tool_sell_window_limit(provider, heir, stale.sell_window_limit).await;
+            }
             let _ = state.store.set_tool_sell(provider, heir, true, stale.sell_daily_limit).await;
         }
     }
@@ -342,7 +345,7 @@ pub(crate) async fn drop_legacy_placeholder(state: &AppState, provider: &str, im
 /// instead. Three ways one gets here: the key-only providers, a key pasted into
 /// asale (`origin = api_key`), and a key lifted out of an installed CLI's
 /// credential file, which `cli_import` labels with this exact account id.
-fn is_key_credential(provider: &str, account_id: &str, origin: Option<&str>) -> bool {
+pub(crate) fn is_key_credential(provider: &str, account_id: &str, origin: Option<&str>) -> bool {
     origin == Some("api_key")
         || account_id == "api-key"
         || Provider::from_str_opt(provider).is_some_and(asale_protocol::ids::is_api_key_provider)
@@ -398,7 +401,9 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
             obj.insert("window_cap".into(), json!(window_cap));
             // Daily equivalent of the 5h rolling cap (24h / 5h = 4.8×).
             obj.insert("daily_cap".into(), json!(window_cap * 24 / 5));
-            obj.insert("window_used_percent".into(), json!(gate.as_ref().map(|(g, _)| (1.0 - g.headroom) * 100.0)));
+            obj.insert("window_used_percent".into(), json!(gate.as_ref().map(|(g, _)| g.used_percent)));
+            let window_limit = tool.map_or(0, |t| t.sell_window_limit);
+            obj.insert("sell_window_limit".into(), json!(window_limit));
             obj.insert("window_as_of".into(), json!(gate.as_ref().map(|(_, at)| *at)));
             obj.insert("window_reset_at".into(), json!(gate.as_ref().and_then(|(g, _)| g.window_reset_at)));
             obj.insert("window_key".into(), json!(gate.as_ref().map(|(g, _)| g.tightest.clone())));
@@ -426,7 +431,7 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
 }
 
 /// Turn one account's sell switch on/off and set its selling terms: the daily
-/// token cap (0 = unlimited), the market discount band it will sell inside, how
+/// token cap and window usage threshold (0 = unlimited), the market discount band, how
 /// many requests it serves at once, and which of its models are for sale
 /// (`[]` = all of them). Selling is per account, never per
 /// provider: switching one Claude account on leaves your other Claude accounts
@@ -445,12 +450,21 @@ pub async fn set_account_sell(
     max_ratio: Option<i64>,
     concurrency: Option<i64>,
     models: Option<Vec<String>>,
+    window_limit: Option<i64>,
 ) -> R<Value> {
     let tools = state.store.list_tools().await.map_err(err)?;
     let existing = tools
         .iter()
         .find(|t| t.provider == provider && t.account_id == account_id)
         .ok_or("unknown account")?;
+    if let Some(limit) = window_limit {
+        if !(0..=100).contains(&limit) {
+            return Err("subscription window sell threshold must be a whole percent from 0 to 100".into());
+        }
+        if limit > 0 && is_key_credential(&provider, &account_id, existing.origin.as_deref()) {
+            return Err("this account has no subscription window".into());
+        }
+    }
     // Putting an account on the market needs a session: the switch only means
     // anything once this device can register with the market and declare its
     // lanes. Without one the publisher sits in a reconnect loop logging
@@ -499,6 +513,9 @@ pub async fn set_account_sell(
         }
         None => existing.sell_models.clone(),
     };
+    if let Some(limit) = window_limit {
+        state.store.set_tool_sell_window_limit(&provider, &account_id, limit).await.map_err(err)?;
+    }
     // Rebuilds the pool and nudges the live session, which is what re-declares
     // the lane — a concurrency change the market has not been told about would
     // only take effect at the next periodic re-declaration.
@@ -509,6 +526,7 @@ pub async fn set_account_sell(
         "account_id": account_id,
         "sell_enabled": enabled,
         "sell_daily_limit": limit,
+        "sell_window_limit": window_limit.unwrap_or(existing.sell_window_limit),
         "sell_min_ratio": band_lo,
         "sell_max_ratio": band_hi,
         "sell_concurrency": lanes,
@@ -1043,6 +1061,7 @@ pub async fn connect_custom_endpoint(
         floor,
         None,
         concurrency,
+        None,
         None,
     )
     .await?;

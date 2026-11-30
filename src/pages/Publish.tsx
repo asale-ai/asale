@@ -25,6 +25,7 @@ import {
  *  omitted — the page edits the switch, the cap and the band independently. */
 interface SellTerms {
   dailyLimit?: number;
+  windowLimit?: number;
   minRatio?: number;
   maxRatio?: number;
   concurrency?: number;
@@ -1089,6 +1090,7 @@ export function Publish() {
   const [limitDraft, setLimitDraft] = useState<Record<string, string>>({});
   const [limitSaved, setLimitSaved] = useState("");
   const [limitEditing, setLimitEditing] = useState("");
+  const [windowLimitEdit, setWindowLimitEdit] = useState<{ account: string; value: string } | null>(null);
 
   // Per-account price-floor drafts, edited on the same pencil pattern as the
   // cap above. One number: the share of list price at or above which this
@@ -1348,7 +1350,7 @@ export function Publish() {
     if (gate || testing || deviceCode || pasteFlow) return;
     // Including a half-finished edit. These polls tick every four seconds, and
     // a modal landing on top of a number somebody is typing loses the number.
-    if (limitEditing || bandEditing || slotsEditing) return;
+    if (limitEditing || windowLimitEdit || bandEditing || slotsEditing) return;
     // Lanes arrive a beat after accounts do. Reading "no lanes" as "no lane
     // needs verifying" would burn the one prompt this account gets.
     if (lanes.length === 0) return;
@@ -1363,7 +1365,7 @@ export function Publish() {
     if (waiting) openGate(keyOf(waiting));
   }, [
     accounts, lanes, verification, gate, testing, deviceCode, pasteFlow,
-    limitEditing, bandEditing, slotsEditing, openGate,
+    limitEditing, windowLimitEdit, bandEditing, slotsEditing, openGate,
   ]);
 
   /** Put a lane the operator has fixed back on the market. */
@@ -1389,7 +1391,7 @@ export function Publish() {
    *  same RPC. Terms left out are kept as they are by the daemon. */
   async function setSell(a: AccountStatus, enabled: boolean, terms: SellTerms = {}) {
     const k = keyOf(a);
-    const { dailyLimit, minRatio, maxRatio, concurrency, models } = terms;
+    const { dailyLimit, windowLimit, minRatio, maxRatio, concurrency, models } = terms;
     setAcctErr("");
     // Going on the market needs a session — check before the switch moves, so a
     // signed-out user lands on the sign-in form instead of watching the switch
@@ -1418,6 +1420,7 @@ export function Publish() {
             ...x,
             sell_enabled: enabled,
             sell_daily_limit: dailyLimit ?? x.sell_daily_limit,
+            sell_window_limit: windowLimit ?? x.sell_window_limit,
             sell_min_ratio: minRatio ?? x.sell_min_ratio,
             sell_max_ratio: maxRatio ?? x.sell_max_ratio,
             sell_concurrency: concurrency ?? x.sell_concurrency,
@@ -1431,6 +1434,7 @@ export function Publish() {
         accountId: a.account_id,
         enabled,
         ...(dailyLimit === undefined ? {} : { dailyLimit }),
+        ...(windowLimit === undefined ? {} : { windowLimit }),
         ...(minRatio === undefined ? {} : { minRatio }),
         ...(maxRatio === undefined ? {} : { maxRatio }),
         ...(concurrency === undefined ? {} : { concurrency }),
@@ -1447,6 +1451,7 @@ export function Publish() {
         const v = (await loadVerification()) ?? verification;
         if (v?.enabled) openGate(k, true);
       }
+      return true;
     } catch (e) {
       setAcctErr(errText(e));
       // The session can lapse between the check above and this call.
@@ -1454,6 +1459,13 @@ export function Publish() {
       loadAccounts(); // roll the optimistic update back to server truth
     } finally {
       setPending((p) => ({ ...p, [k]: false }));
+    }
+  }
+
+  async function saveWindowLimit(a: AccountStatus, value: number) {
+    if (!inTauri || pending[keyOf(a)] || !Number.isInteger(value) || value < 0 || value > 100) return;
+    if (await setSell(a, a.sell_enabled, { windowLimit: value })) {
+      setWindowLimitEdit((edit) => edit?.account === keyOf(a) ? null : edit);
     }
   }
 
@@ -1955,6 +1967,9 @@ export function Publish() {
             {accounts.map((a) => {
               const k = keyOf(a);
               const limit = a.sell_daily_limit;
+              const windowLimit = a.sell_window_limit ?? 0;
+              const windowLimitValue = Number(windowLimitEdit?.value || NaN);
+              const validWindowLimit = Number.isInteger(windowLimitValue) && windowLimitValue >= 0 && windowLimitValue <= 100;
               // The provider's own utilisation, when it publishes one. There is
               // no second bar any more: a local count against a guessed plan cap
               // read 100% on a Claude subscription that was 3% spent, and a page
@@ -1964,6 +1979,8 @@ export function Publish() {
               // the operator's own daily cap — and to nothing at all when they
               // have not set one.
               const upstream = !a.key_based && a.window_used_percent != null;
+              const windowLimitReached = a.sell_enabled && upstream && windowLimit > 0
+                && (a.window_used_percent ?? 0) >= windowLimit;
               const resetTime = upstream && a.window_reset_at != null && a.window_reset_at > now
                 ? formatExactReset(a.window_reset_at, i18n.language)
                 : null;
@@ -1996,8 +2013,7 @@ export function Publish() {
               // account's remaining cap, so every one of its models is off the
               // market until the UTC rollover. That is a whole-subscription
               // stop, and it earns a line of its own rather than being left to
-              // be inferred from an `exhausted` pill. It is also the *only*
-              // local rule that can stop an account now.
+              // be inferred from an exhausted pill.
               const capSpent = limit > 0 && a.used_today >= limit;
               // The credential needs a person. Read off the *lanes* as well as
               // the account, because the two outlive each other by different
@@ -2111,6 +2127,12 @@ export function Publish() {
                     </div>
                   )}
 
+                  {windowLimitReached && (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("publish.windowLimitReached", { window: a.window_key, limit: windowLimit })}</span>
+                    </div>
+                  )}
+
                   {/* Folded, the tile still has to answer the questions a seller
                       asks across accounts rather than inside one: how loaded it
                       is, what it will not sell below, how much it serves at
@@ -2180,65 +2202,118 @@ export function Publish() {
 
                   {open && (
                   <div className="acct-grid">
-                    {/* Daily cap: a value with a pencil, an input once clicked */}
-                    <div className="field">
-                      <label>{t("publish.limitLabel")}</label>
-                      {limitEditing === k ? (
-                        <div className="input-row">
-                          <input
-                            className="input mono"
-                            type="number"
-                            min={0}
-                            autoFocus
-                            value={limitDraft[k] ?? ""}
-                            onChange={(e) => setLimitDraft((d) => ({ ...d, [k]: e.target.value }))}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") saveLimit(a);
-                              if (e.key === "Escape") setLimitEditing("");
-                            }}
-                            placeholder="0"
-                          />
-                          <span className="unit">{t("publish.unitTokensDay")}</span>
-                          <button className="btn sm" onClick={() => saveLimit(a)} disabled={!inTauri || !!pending[k]}>
-                            {t("publish.limitSave")}
-                          </button>
-                          <button className="btn sm ghost" onClick={() => setLimitEditing("")}>
-                            {t("publish.limitCancel")}
-                          </button>
+                    <div className="acct-limits">
+                      {/* Daily cap: a value with a pencil, an input once clicked */}
+                      <div className="field">
+                        <label>{t("publish.limitLabel")}</label>
+                        {limitEditing === k ? (
+                          <div className="input-row">
+                            <input
+                              className="input mono"
+                              type="number"
+                              min={0}
+                              autoFocus
+                              value={limitDraft[k] ?? ""}
+                              onChange={(e) => setLimitDraft((d) => ({ ...d, [k]: e.target.value }))}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") saveLimit(a);
+                                if (e.key === "Escape") setLimitEditing("");
+                              }}
+                              placeholder="0"
+                            />
+                            <span className="unit">{t("publish.unitTokensDay")}</span>
+                            <button className="btn sm" onClick={() => saveLimit(a)} disabled={!inTauri || !!pending[k]}>
+                              {t("publish.limitSave")}
+                            </button>
+                            <button className="btn sm ghost" onClick={() => setLimitEditing("")}>
+                              {t("publish.limitCancel")}
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="value-row">
+                            {/* The unit rides on the number itself. "500K" next
+                                to a percentage band is a quantity with no
+                                dimension, and tokens-vs-dollars is exactly the
+                                guess a seller must not have to make. */}
+                            <span className="value-strong mono tabular">
+                              {limit > 0 ? fmtTokens(limit) : t("publish.limitNoCap")}
+                            </span>
+                            {limit > 0 && <span className="unit">{t("publish.unitTokensDay")}</span>}
+                            <button
+                              className="icon-btn sm"
+                              onClick={() => editLimit(a)}
+                              disabled={!inTauri || !!pending[k]}
+                              title={t("publish.limitEdit")}
+                              aria-label={t("publish.limitEdit")}
+                            >
+                              <IconPencil />
+                            </button>
+                            {limitSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
+                          </div>
+                        )}
+                        {/* The unit now rides on the value itself, so the hint
+                            carries the thing the number alone cannot say: how
+                            much of the plan a cap that size actually is. */}
+                        <div className="hint">
+                          {limit > 0
+                            ? (capPct > 0
+                                ? <>{capPct}% {t("publish.ofSubscription")}</>
+                                : t("publish.limitTokensPerDay"))
+                            : a.key_based ? t("publish.limitUnlimitedKey") : t("publish.limitUnlimited")}
                         </div>
-                      ) : (
-                        <div className="value-row">
-                          {/* The unit rides on the number itself. "500K" next
-                              to a percentage band is a quantity with no
-                              dimension, and tokens-vs-dollars is exactly the
-                              guess a seller must not have to make. */}
-                          <span className="value-strong mono tabular">
-                            {limit > 0 ? fmtTokens(limit) : t("publish.limitNoCap")}
-                          </span>
-                          {limit > 0 && <span className="unit">{t("publish.unitTokensDay")}</span>}
-                          <button
-                            className="icon-btn sm"
-                            onClick={() => editLimit(a)}
-                            disabled={!inTauri || !!pending[k]}
-                            title={t("publish.limitEdit")}
-                            aria-label={t("publish.limitEdit")}
-                          >
-                            <IconPencil />
-                          </button>
-                          {limitSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
+                      </div>
+                      {!a.key_based && (
+                        <div className="field">
+                          <label>{t("publish.windowLimitLabel")}</label>
+                          {windowLimitEdit?.account === k ? (
+                            <div className="input-row">
+                              <input
+                                className="input mono band-input"
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={1}
+                                autoFocus
+                                aria-label={t("publish.windowLimitLabel")}
+                                value={windowLimitEdit.value}
+                                aria-invalid={windowLimitEdit.value !== "" && !validWindowLimit}
+                                onChange={(e) => setWindowLimitEdit({ account: k, value: e.target.value })}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && validWindowLimit) saveWindowLimit(a, windowLimitValue);
+                                  if (e.key === "Escape") setWindowLimitEdit(null);
+                                }}
+                              />
+                              <span className="unit">%</span>
+                              <button className="btn sm" onClick={() => saveWindowLimit(a, windowLimitValue)} disabled={!inTauri || !!pending[k] || !validWindowLimit}>
+                                {t("publish.limitSave")}
+                              </button>
+                              <button className="btn sm ghost" onClick={() => setWindowLimitEdit(null)}>
+                                {t("publish.limitCancel")}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="value-row">
+                              <span className="value-strong mono tabular">
+                                {windowLimit > 0 ? windowLimit + "%" : t("publish.limitNoCap")}
+                              </span>
+                              <button
+                                className="icon-btn sm"
+                                onClick={() => setWindowLimitEdit({ account: k, value: String(windowLimit) })}
+                                disabled={!inTauri || !!pending[k]}
+                                title={t("publish.windowLimitEdit")}
+                                aria-label={t("publish.windowLimitEdit")}
+                              >
+                                <IconPencil />
+                              </button>
+                            </div>
+                          )}
+                          <div className="hint">{t(windowLimitEdit?.account === k ? "publish.windowLimitInputHint" : "publish.windowLimitHint")}</div>
+                          {windowLimit > 0 && !upstream && <div className="hint">{t("publish.windowLimitNoReading")}</div>}
                         </div>
                       )}
-                      {/* The unit now rides on the value itself, so the hint
-                          carries the thing the number alone cannot say: how
-                          much of the plan a cap that size actually is. */}
-                      <div className="hint">
-                        {limit > 0
-                          ? (capPct > 0
-                              ? <>{capPct}% {t("publish.ofSubscription")}</>
-                              : t("publish.limitTokensPerDay"))
-                          : a.key_based ? t("publish.limitUnlimitedKey") : t("publish.limitUnlimited")}
-                      </div>
+                    </div>
 
+                    <div className="field">
                       {/* The price floor, on the same pattern: the fraction of
                           list price this subscription is willing to trade at.
                           A model the market has pushed below it leaves the

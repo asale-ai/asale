@@ -50,6 +50,8 @@ pub struct QuotaGate {
     /// Fraction of the subscription still serviceable (0.0..=1.0), taken from
     /// the tightest window that applies to every model.
     pub headroom: f64,
+    /// Original usage percentage, used for inclusive sell thresholds.
+    pub used_percent: f64,
     /// When that tightest window resets. `None` while nothing is spent, or when
     /// the provider reported no instant.
     pub reset_at: Option<i64>,
@@ -66,6 +68,11 @@ impl QuotaGate {
     /// Nothing left to sell account-wide.
     pub fn exhausted(&self) -> bool {
         self.headroom <= 0.0
+    }
+
+    /// Whether any account-wide window has reached the configured threshold.
+    pub fn sell_threshold_reached(&self, limit: i64) -> bool {
+        limit > 0 && self.used_percent >= limit as f64
     }
 
     /// Whether one model is blocked by a scoped window (Opus's own weekly cap),
@@ -175,7 +182,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// history. That is what keeps a stale snapshot from holding a lane off the
 /// market past the very instant it was supposed to come back at.
 pub fn gate_from_windows(windows: &[Value], now: i64) -> Option<QuotaGate> {
-    let mut headroom: Option<(f64, String, Option<i64>)> = None;
+    let mut tightest: Option<(f64, String, Option<i64>)> = None;
     let mut blocked = Vec::new();
     for w in windows {
         let Some(key) = w.get("key").and_then(Value::as_str) else { continue };
@@ -184,20 +191,22 @@ pub fn gate_from_windows(windows: &[Value], now: i64) -> Option<QuotaGate> {
         if reset_at.is_some_and(|t| t <= now) {
             continue;
         }
-        let free = (1.0 - pct / 100.0).clamp(0.0, 1.0);
+        let pct = pct.clamp(0.0, 100.0);
         if is_account_wide(key) {
-            if headroom.as_ref().is_none_or(|(prev, _, _)| free < *prev) {
-                headroom = Some((free, key.to_string(), reset_at));
+            if tightest.as_ref().is_none_or(|(prev, _, _)| pct > *prev) {
+                tightest = Some((pct, key.to_string(), reset_at));
             }
-        } else if free <= 0.0 {
+        } else if pct >= 100.0 {
             if let Some(scope) = scope_of(key) {
                 blocked.push(ScopeBlock { scope, reset_at });
             }
         }
     }
-    let (headroom, tightest, reset_at) = headroom?;
+    let (used_percent, tightest, reset_at) = tightest?;
+    let headroom = 1.0 - used_percent / 100.0;
     Some(QuotaGate {
         headroom,
+        used_percent,
         // Only meaningful while something is actually spent: a window at 40%
         // has a reset instant too, and reporting it would put a countdown on a
         // lane that is selling.

@@ -587,6 +587,7 @@ rpc_args! {
         #[serde(alias = "account_id")] account_id: String,
         enabled: bool,
         #[serde(default, alias = "daily_limit")] daily_limit: Option<i64>,
+        #[serde(default, alias = "window_limit")] window_limit: Option<i64>,
         #[serde(default, alias = "min_ratio")] min_ratio: Option<i64>,
         #[serde(default, alias = "max_ratio")] max_ratio: Option<i64>,
         #[serde(default)] concurrency: Option<i64>,
@@ -853,6 +854,7 @@ async fn rpc(
                 p.max_ratio,
                 p.concurrency,
                 p.models,
+                p.window_limit,
             )
             .await?
         },
@@ -1146,11 +1148,13 @@ mod tests {
         assert_eq!(camel.flow_id, snake.flow_id);
 
         let camel: SellArgs =
-            args(&json!({"provider": "claude", "accountId": "a", "enabled": true, "dailyLimit": 9})).unwrap();
+            args(&json!({"provider": "claude", "accountId": "a", "enabled": true, "dailyLimit": 9, "windowLimit": 85})).unwrap();
         let snake: SellArgs =
-            args(&json!({"provider": "claude", "account_id": "a", "enabled": true, "daily_limit": 9})).unwrap();
+            args(&json!({"provider": "claude", "account_id": "a", "enabled": true, "daily_limit": 9, "window_limit": 85})).unwrap();
         assert_eq!(camel.daily_limit, Some(9));
         assert_eq!(snake.daily_limit, Some(9));
+        assert_eq!(camel.window_limit, Some(85));
+        assert_eq!(snake.window_limit, Some(85));
 
         let camel: KeyCreateArgs =
             args(&json!({"label": "ci", "expiresInDays": 30, "applyToTools": true})).unwrap();

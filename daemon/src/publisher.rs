@@ -1924,6 +1924,13 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         a.origin = tool.origin.clone();
         a.used_today = used_today;
         a.sell_daily_limit = tool.sell_daily_limit;
+        if !crate::commands::accounts::is_key_credential(&tool.provider, &tool.account_id, tool.origin.as_deref()) {
+            a.sell_window_limit = tool.sell_window_limit;
+        }
+        a.sell_window_pause_until = asale_client_core::pool::sell_window_pause(
+            a.sell_window_limit,
+            gate.as_ref().map(|(g, _)| g),
+        );
         a.sell_models = tool.sell_models.clone();
         a.sell_min_ratio = tool.sell_min_ratio;
         a.sell_max_ratio = tool.sell_max_ratio;
@@ -2237,6 +2244,8 @@ fn next_utc_midnight(now: i64) -> i64 {
 
 struct StoreRecordSink {
     store: Arc<LocalStore>,
+    pool: Arc<StdMutex<AccountPool>>,
+    lanes: LaneSender,
 }
 
 #[async_trait]
@@ -2265,7 +2274,22 @@ impl RecordSink for StoreRecordSink {
     /// for xAI, whose subscription answers no usage endpoint at all, it is the
     /// only reading there is.
     async fn observe_quota(&self, provider: &str, account_id: &str, headers: &std::collections::BTreeMap<String, String>) {
-        crate::commands::usage::record_quota_headers(&self.store, provider, account_id, headers).await;
+        if !crate::commands::usage::record_quota_headers(&self.store, provider, account_id, headers).await {
+            return;
+        }
+        let gate = crate::commands::usage::account_quota_gate(&self.store, provider, account_id, now_secs()).await;
+        let changed = self.pool.lock().is_ok_and(|mut pool| {
+            pool.update_sell_window(provider, account_id, gate.as_ref().map(|(g, _)| g))
+        });
+        if changed {
+            let _ = self.lanes.send(LaneEvent {
+                provider: provider.into(),
+                account_id: account_id.into(),
+                model: String::new(),
+                paused: None,
+                last_error: String::new(),
+            });
+        }
     }
 }
 
@@ -2315,7 +2339,11 @@ pub async fn start(state: &AppState) -> anyhow::Result<PublisherHandle> {
             lanes: Some(lane_tx.clone()),
         }),
         Arc::new(PoolSupplySource { store: state.store.clone(), pool: state.pool.clone() }),
-        Some(Arc::new(StoreRecordSink { store: state.store.clone() })),
+        Some(Arc::new(StoreRecordSink {
+            store: state.store.clone(),
+            pool: state.pool.clone(),
+            lanes: lane_tx.clone(),
+        })),
         Some(Arc::new(GatewayLaneControl { pool: state.pool.clone(), lanes: Some(lane_tx) })),
     )?;
 
@@ -3274,8 +3302,50 @@ mod tests {
         assert_eq!(quota_of(&pool), asale_client_core::pool::UNCAPPED);
     }
 
-    /// The operator's own daily cap is the one local rule left, and it still
-    /// stops the whole account — with the rollover as its clock.
+    #[tokio::test]
+    async fn sell_window_limit_pauses_new_sales_at_or_above_threshold_until_reset() {
+        let store = gated_store(1_000).await;
+        let now = now_secs();
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        let windows = |pct| serde_json::json!([
+            {"key":"5h","used_percent":pct,"reset_at":now + 300},
+            {"key":"7d","used_percent":20.0,"reset_at":now + 3_600},
+        ]);
+
+        // Existing accounts are unlimited and can still sell at 99%.
+        assert_eq!(store.list_tools().await.unwrap()[0].sell_window_limit, 0);
+        bank(&store, now, windows(99.0)).await;
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "available");
+
+        store.set_tool_sell_window_limit("claude", "a@b.io", 85).await.unwrap();
+        for (pct, status) in [(84.99, "available"), (85.0, "exhausted"), (85.01, "exhausted")] {
+            bank(&store, now, windows(pct)).await;
+            rebuild_pool(&store, &pool).await;
+            assert_eq!(status_of(&pool), status);
+        }
+        {
+            let mut pool = pool.lock().unwrap();
+            assert_eq!(pool.next_auto_resume(now), Some(now + 300));
+            assert!(pool.pick_for_sale("claude", "claude-opus-5", None, now).is_none());
+            assert!(pool.pick("claude", now).is_some(), "local use remains available");
+        }
+
+        bank(&store, now, serde_json::json!([
+            {"key":"5h","used_percent":85.01,"reset_at":now - 1},
+            {"key":"7d","used_percent":20.0,"reset_at":now + 3_600},
+        ])).await;
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "available");
+
+        // The window rolling over must not clear an independent daily stop.
+        store.set_tool_sell("claude", "a@b.io", true, 1_000).await.unwrap();
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "exhausted");
+        assert_eq!(store.list_tools().await.unwrap()[0].sell_window_limit, 85);
+    }
+
+    /// The operator's daily cap stops the whole account until UTC rollover.
     #[tokio::test]
     async fn the_operators_own_daily_cap_still_stops_the_account() {
         let store = gated_store(500_000).await;

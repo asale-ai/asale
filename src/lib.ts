@@ -642,6 +642,8 @@ export interface AccountStatus {
   sell_enabled: boolean;
   /** This account's daily sell cap in tokens; 0 = unlimited. */
   sell_daily_limit: number;
+  /** Subscription window usage percentage that pauses sales. 0 = unlimited. */
+  sell_window_limit?: number;
   /** The models this account sells. Empty — the default — means every model it
    *  can serve, which is the only value that stays right as the catalog grows;
    *  a non-empty list sells exactly those. */
