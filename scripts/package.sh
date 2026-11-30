@@ -80,10 +80,9 @@ version_le() {
 }
 
 # 一个 ELF 实际要求的最低 glibc：动态符号表里引用到的最高 GLIBC_x.y。
-# 没有 objdump（或文件不是 ELF）时输出为空，调用方按“查不了”处理。
+# readelf 支持读取交叉编译的 ELF，无需目标架构的 objdump。
 glibc_needed() {
-  command -v objdump >/dev/null 2>&1 || return 0
-  objdump -T "$1" 2>/dev/null \
+  readelf --wide --version-info "$1" 2>/dev/null \
     | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' \
     | sort -u -t. -k1,1n -k2,2n -k3,3n | tail -1
 }
@@ -134,13 +133,21 @@ build_linux_cli() {
   local bin need
   for bin in asale-cli asaled; do
     [[ -f "$LINUX_CLI_BIN/$bin" ]] || die "构建结束但没有 $LINUX_CLI_BIN/$bin"
-    need="$(glibc_needed "$LINUX_CLI_BIN/$bin")"
+    if [[ "$triple" == aarch64-* && -n "${CI:-}" ]]; then
+      local elf_header
+      elf_header="$(LC_ALL=C readelf -h "$LINUX_CLI_BIN/$bin")"
+      grep -Eq 'Machine:[[:space:]]+AArch64$' <<< "$elf_header" || die "$bin 不是 AArch64 ELF"
+    fi
+    if ! need="$(glibc_needed "$LINUX_CLI_BIN/$bin")"; then need=""; fi
     if [[ -z "$need" ]]; then
-      echo "    $bin  glibc 下限未检查（没有 objdump，或不是 glibc 目标）"
+      if [[ $pinned == 1 && -n "${CI:-}" ]]; then
+        die "无法用 readelf 验证 $bin 的 glibc 下限"
+      fi
+      echo "    $bin  glibc 下限未检查（没有 readelf，或不是 glibc 目标）"
     elif [[ $pinned == 1 ]] && ! version_le "$need" "$CLI_GLIBC"; then
       die "$bin 需要 glibc ${need}，高于钉住的下限 ${CLI_GLIBC}。
    多半是某个依赖的 C 代码或预编译库引用了更新的符号：
-     objdump -T $LINUX_CLI_BIN/$bin | grep GLIBC_${need}
+     readelf --wide --version-info $LINUX_CLI_BIN/$bin | grep GLIBC_${need}
    确实降不下去就用 ASALE_CLI_GLIBC 抬高下限，并同步更新发布说明。"
     else
       echo "    $bin  需要 glibc ≥ ${need}"
@@ -367,7 +374,11 @@ if [[ $BUILD_CLI == 1 ]]; then
     build_linux_cli
     cp "$LINUX_CLI_BIN/asale-cli" "$stage/asale"
     cp "$LINUX_CLI_BIN/asaled" "$stage/asaled"
-    plat="linux-$(uname -m)"
+    # 名字跟着 triple 走，不跟编译机走：在 x86_64 runner 上交叉编 aarch64 时，
+    # uname -m 还是 x86_64，归档会被命名成 linux-x86_64，客户端会按后缀挑错文件。
+    triple="${LINUX_CLI_BIN#target/}"
+    triple="${triple%%/*}"
+    plat="linux-${triple%%-*}"
   else
     step "构建命令行工具（asale + asaled）"
     if [[ -n "$TARGET" ]]; then
