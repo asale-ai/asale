@@ -541,9 +541,9 @@ fn cmd_expose(args: &[&str]) -> Result<u8> {
             service::Rebind::Saved => println!("Saved. The service is not running; the next `asale start` uses {bind}."),
             service::Rebind::Foreign => {
                 println!(
-                    "Saved, but the service on {current} was not started by this CLI — the desktop\n\
-                     app runs one inside itself. Quit it from the tray icon and run `asale start`,\n\
-                     or restart the app, for {bind} to take effect."
+                    "Saved {bind}. The service on {current} was not started by this CLI.\n\
+                     If the desktop app owns the listener, quit it from the tray icon.\n\
+                     Once the port is free, run `asale start`."
                 );
                 return Ok(1);
             }

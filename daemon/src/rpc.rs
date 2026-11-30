@@ -116,7 +116,12 @@ fn allowed_origin(o: &str) -> bool {
 const VITE_DEV_PORT: u16 = 9173;
 
 async fn healthz() -> impl IntoResponse {
-    Json(json!({ "ok": true, "name": "asaled", "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({
+        "ok": true,
+        "name": "asaled",
+        "version": env!("CARGO_PKG_VERSION"),
+        "bind": crate::bound_addr().map(|addr| addr.to_string()),
+    }))
 }
 
 /// Name of the cookie holding a browser's proof that it was given the token.

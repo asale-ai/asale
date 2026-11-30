@@ -153,8 +153,14 @@ pub struct StartOutcome {
 pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
     let bind = resolve_bind(explicit_bind);
     let addr = http::dial_addr(&bind);
+    let requested = bind.parse().ok();
 
-    if http::healthy(addr) {
+    if let Some(health) = http::health(addr) {
+        if let Some(listener) = health.listener() {
+            if Some(listener) != requested {
+                bail!("the service listens on {listener}, not {bind}. Stop it before changing addresses.");
+            }
+        }
         return Ok(StartOutcome { bind, already_running: true });
     }
 
@@ -193,7 +199,6 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
         .with_context(|| format!("could not start {}", exe.display()))?;
     let pid = child.id();
     let _ = std::fs::write(paths::pid_file(), pid.to_string());
-    let _ = std::fs::write(paths::bind_file(), &bind);
 
     // Startup is not instant, and the slow part is not local: before it binds,
     // the daemon opens its database, runs pending migrations, and pulls the
@@ -205,13 +210,18 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
     // by the clock.
     let started = std::time::Instant::now();
     let mut announced = false;
-    while !http::healthy(addr) {
+    loop {
         if !pid_alive(pid) {
             bail!(
                 "the service exited while starting up.\n\
                  Its output is in {} — the last lines say why.",
                 paths::log_file().display()
             );
+        }
+        if let Some(health) = http::health(addr) {
+            if health.listener().is_none_or(|listener| Some(listener) == requested) {
+                break;
+            }
         }
         if !announced && started.elapsed() >= Duration::from_secs(6) {
             announced = true;
@@ -226,6 +236,7 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
         }
         std::thread::sleep(Duration::from_millis(400));
     }
+    save_bind(&bind)?;
     Ok(StartOutcome { bind, already_running: false })
 }
 
@@ -292,7 +303,9 @@ pub fn stop() -> Result<StopOutcome> {
     // market's side. Only then insist.
     if !http::wait_gone(addr, Duration::from_secs(10)) {
         signal(pid, true);
-        http::wait_gone(addr, Duration::from_secs(5));
+        if !http::wait_gone(addr, Duration::from_secs(5)) {
+            bail!("the service still answers on {addr} after stopping PID {pid}");
+        }
     }
     let _ = std::fs::remove_file(paths::pid_file());
     Ok(StopOutcome::Stopped)
@@ -327,27 +340,59 @@ pub enum Rebind {
 /// fails to bind.
 pub fn rebind(bind: &str, start_if_stopped: bool) -> Result<Rebind> {
     let current = resolve_bind(None);
-    let live = http::healthy(http::dial_addr(&current));
+    let health = http::health(http::dial_addr(&current));
 
-    if live && current == bind {
+    let listener = health.as_ref().and_then(http::Reply::listener);
+    if current == bind && listener.is_some() && listener == bind.parse().ok() {
         save_bind(bind)?;
         return Ok(Rebind::Unchanged);
     }
-    if !live {
-        save_bind(bind)?;
+    if health.is_none() {
         if !start_if_stopped {
+            save_bind(bind)?;
             return Ok(Rebind::Saved);
         }
         start(Some(bind))?;
         return Ok(Rebind::Started);
     }
     let stopped = stop()?;
-    save_bind(bind)?;
     if let StopOutcome::Foreign = stopped {
+        save_bind(bind)?;
         return Ok(Rebind::Foreign);
     }
     start(Some(bind))?;
     Ok(Rebind::Restarted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn start_does_not_report_wildcard_when_only_loopback_is_listening() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let bind = format!("0.0.0.0:{}", address.port());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = serde_json::json!({ "bind": address.to_string() });
+            write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").unwrap();
+        });
+        let Err(error) = start(Some(&bind)) else {
+            panic!("a healthy loopback listener was mistaken for a wildcard listener");
+        };
+        server.join().unwrap();
+        assert!(error.to_string().contains(&format!("listens on {address}")));
+    }
 }
 
 /// Persist the bind address `resolve_bind` will read back.

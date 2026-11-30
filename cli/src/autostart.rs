@@ -384,6 +384,12 @@ pub fn disable() -> Result<()> {
 /// mechanism only launches things at logon and supervises nothing (the Windows
 /// Run key), so the caller still has to restart the process.
 pub fn rebind(bind: &str) -> Result<bool> {
-    enable(Some(bind))?;
-    reload_impl()
+    enable_impl(bind)?;
+    let moved = reload_impl()?;
+    if moved {
+        service::save_bind(bind)?;
+    }
+    // On Windows only the Run key changed. Keep the old address available
+    // until service::rebind has stopped the running daemon.
+    Ok(moved)
 }

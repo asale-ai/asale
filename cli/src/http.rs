@@ -107,7 +107,17 @@ pub fn rpc(addr: SocketAddr, cmd: &str, token: &str, timeout: Duration) -> Optio
 /// True when something answers `/healthz` — the same probe the desktop shell
 /// uses before deciding whether to start its own in-process daemon.
 pub fn healthy(addr: SocketAddr) -> bool {
-    matches!(get(addr, "/healthz", Duration::from_millis(1200)), Some(r) if r.status == 200)
+    health(addr).is_some()
+}
+
+pub fn health(addr: SocketAddr) -> Option<Reply> {
+    get(addr, "/healthz", Duration::from_millis(1200)).filter(|reply| reply.status == 200)
+}
+
+impl Reply {
+    pub fn listener(&self) -> Option<SocketAddr> {
+        self.json()?.get("bind")?.as_str()?.parse().ok()
+    }
 }
 
 /// Wait for the daemon to stop answering, up to `deadline`.
