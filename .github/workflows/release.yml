@@ -132,24 +132,10 @@ jobs:
       matrix:
         include:
           - label: macOS (universal)
-            os: macos-15
+            os: macos-15-intel
             artifact: asale-macos-universal
             # package.sh defaults to --universal on Darwin; output lands under target/<triple>/.
             bundle: target/universal-apple-darwin/release/bundle
-          - label: Windows (x64)
-            os: windows-latest
-            artifact: asale-windows-x64
-            bundle: target/release/bundle
-          - label: Linux (x64)
-            # Pinned to 22.04: the glibc floor of the desktop bundles is set by the build
-            # machine, and bundles built on 24.04 fail to start on Debian 12 / Ubuntu 22.04
-            # because their glibc requirement is too new. package.sh refuses to package on
-            # anything newer than its DESKTOP_GLIBC, so moving this pin means moving that
-            # constant and the installer's DESKTOP_MIN_GLIBC with it.
-            # (The command-line archive does not follow the runner — see the header.)
-            os: ubuntu-22.04
-            artifact: asale-linux-x64
-            bundle: target/release/bundle
 
     env:
       # False only for the cache-warming push to main: compile everything, package nothing.
