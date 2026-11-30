@@ -248,8 +248,24 @@ if (-not $NoCli) {
     $cargoArgs = @("build", "-p", "asale-cli", "-p", "asale-daemon", "--bin", "asale-cli", "--bin", "asaled")
     if (-not $Debug) { $cargoArgs += "--release" }
     if ($Target) { $cargoArgs += @("--target", $Target) }
-    cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) { Die "命令行工具构建失败" }
+
+    # CLI ZIP 只有可执行文件，干净的 Windows 上可能没有 VCRUNTIME140.dll。
+    # 仅这次 Cargo 构建静态链接 CRT，让设置同时传给 Rust 和原生依赖。
+    $previousEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $previousRustFlags = $env:RUSTFLAGS
+    try {
+        if (Test-Path Env:CARGO_ENCODED_RUSTFLAGS) {
+            $env:CARGO_ENCODED_RUSTFLAGS = (@($previousEncodedFlags, "-Ctarget-feature=+crt-static") |
+                Where-Object { $_ }) -join [char]0x1f
+        } else {
+            $env:RUSTFLAGS = "$previousRustFlags -Ctarget-feature=+crt-static".TrimStart()
+        }
+        cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) { Die "命令行工具构建失败" }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
+        $env:RUSTFLAGS = $previousRustFlags
+    }
 
     $binDir = Join-Path $ClientDir "target"
     if ($Target) { $binDir = Join-Path $binDir $Target }
