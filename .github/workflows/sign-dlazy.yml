@@ -1,4 +1,4 @@
-name: Sign dlazy macOS
+name: Sign dlazy installers
 run-name: Sign dlazy ${{ inputs.tag }} (${{ inputs.commit }})
 on:
   workflow_dispatch:
@@ -101,5 +101,85 @@ jobs:
         with:
           name: signed-dlazy-${{ inputs.tag }}-${{ inputs.commit }}
           path: signed/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+  windows:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Validate release reference
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v5
+        with:
+          repository: dlazy-ai/dlazy-app
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Verify tagged commit and app version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]]
+          git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main
+          node scripts/check-release-version.mjs "$TAG"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: dlazy-x86_64-pc-windows-msvc
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install Windows signing tool
+        run: cargo install artifact-signing-cli --version 0.11.0 --locked
+      - name: Build and sign Windows installers
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+        run: ./scripts/package-windows.ps1
+      - name: Collect Windows installers
+        shell: pwsh
+        run: |
+          $bundle = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          New-Item artifacts -ItemType Directory -Force | Out-Null
+          Copy-Item "$bundle/nsis/*-setup.exe", "$bundle/msi/*.msi" -Destination artifacts -ErrorAction Stop
+      - name: Verify Windows installer signatures
+        shell: pwsh
+        run: |
+          $exe = @(Get-ChildItem artifacts -File -Filter '*-setup.exe')
+          $msi = @(Get-ChildItem artifacts -File -Filter '*.msi')
+          if (!$exe -or !$msi) { throw 'Expected both NSIS and MSI installers' }
+          foreach ($installer in ($exe + $msi)) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature for $($installer.Name). Status $($signature.Status) $($signature.StatusMessage)"
+            }
+            Write-Host "$($installer.Name) signed by $($signature.SignerCertificate.Subject)"
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: signed-dlazy-windows-${{ inputs.tag }}-${{ inputs.commit }}
+          path: artifacts/
           if-no-files-found: error
           retention-days: 14
