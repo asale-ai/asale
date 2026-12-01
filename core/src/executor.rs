@@ -163,6 +163,12 @@ const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
 /// and on this path the reasoning is content a buyer paid for. The CLI itself
 /// drops the beta whenever it asks for thinking summaries, so the shape is one
 /// a real client does send.
+///
+/// A body that asks for the summary outright — `display: "summarized"`, on
+/// either thinking mode — is such a request whatever the mode. Adaptive
+/// thinking that says nothing about `display` keeps the beta, as the CLI's
+/// does. Measured 2026-12-01: `{"type": "adaptive", "display": "summarized"}`
+/// came back as a signed block with no text while the beta was declared.
 pub fn claude_code_betas(body: &[u8], oauth: bool) -> String {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let mut betas: Vec<&str> = Vec::with_capacity(12);
@@ -172,7 +178,8 @@ pub fn claude_code_betas(body: &[u8], oauth: bool) -> String {
     }
     betas.push("interleaved-thinking-2025-05-14");
     let thinking_on = v.pointer("/thinking/type").and_then(|t| t.as_str()) == Some("enabled")
-        || v.pointer("/thinking/budget_tokens").is_some();
+        || v.pointer("/thinking/budget_tokens").is_some()
+        || v.pointer("/thinking/display").and_then(|d| d.as_str()) == Some("summarized");
     if !thinking_on {
         betas.push("redact-thinking-2026-02-12");
     }
@@ -3857,6 +3864,15 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
         // Reasoning the buyer paid for is never redacted away.
         let thinking = betas(json!({"model": "claude-opus-5", "thinking": {"type": "enabled", "budget_tokens": 2048}}));
         assert!(!thinking.contains("redact-thinking"), "{thinking}");
+        // Nor is a summary the buyer asked for by name, on the adaptive mode
+        // as on the legacy one …
+        let summarized = betas(json!({"model": "claude-opus-5", "thinking": {"type": "adaptive", "display": "summarized"}}));
+        assert!(!summarized.contains("redact-thinking"), "{summarized}");
+        // … while adaptive thinking that asks for none keeps the CLI's shape.
+        for quiet in [json!({"type": "adaptive"}), json!({"type": "adaptive", "display": "omitted"})] {
+            let b = betas(json!({"model": "claude-opus-5", "thinking": quiet}));
+            assert!(b.contains("redact-thinking-2026-02-12"), "{b}");
+        }
 
         // An API-key credential drops the three OAuth-scoped flags.
         let api_key = claude_code_betas(&serde_json::to_vec(&json!({"model": "claude-opus-5"})).unwrap(), false);
