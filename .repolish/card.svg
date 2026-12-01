@@ -1,10 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="434" viewBox="0 0 880 434" lang="en" role="img" aria-label="repolish report card — 98 out of 100">
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#000000"/>
+      <stop offset="0.55" stop-color="#000000"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+  </defs>
   <style>
     .t { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono CJK JP", "Microsoft YaHei", "Hiragino Sans", "Yu Gothic", monospace; }
   </style>
   <rect x="0" y="0" width="880" height="434" rx="18.0" fill="#ffffff"/>
   <rect x="0.5" y="0.5" width="879" height="433" rx="17.5" fill="none" stroke="#d4d4d4"/>
-  <rect x="36" y="36" width="30" height="30" rx="7.8" fill="#000000"/>
+  <rect x="36" y="36" width="30" height="30" rx="7.8" fill="url(#brand)"/>
   <path d="M49.2 42.6Q51.2 50.8 59.4 52.8Q51.2 54.8 49.2 63.0Q47.2 54.8 39.0 52.8Q47.2 50.8 49.2 42.6Z" fill="#ffffff"/>
   <path d="M58.8 39.0Q59.8 42.8 63.6 43.8Q59.8 44.8 58.8 48.6Q57.8 44.8 54.0 43.8Q57.8 42.8 58.8 39.0Z" fill="#ffffff"/>
   <g fill="#000000"><rect x="80" y="37" width="4" height="4" rx="1"/><rect x="80" y="41" width="4" height="4" rx="1"/><rect x="80" y="45" width="4" height="4" rx="1"/><rect x="80" y="49" width="4" height="4" rx="1"/><rect x="80" y="53" width="4" height="4" rx="1"/><rect x="80" y="57" width="4" height="4" rx="1"/><rect x="80" y="61" width="4" height="4" rx="1"/></g>
@@ -124,7 +131,7 @@
   <text class="t" x="74" y="322" font-size="13" fill="#000000" text-anchor="start" font-weight="700">ci-present</text>
   <text class="t" x="74" y="340" font-size="12" fill="#595959" text-anchor="start">Run the test suite in CI. A pipeline that only lints or builds proves the code compiles, not that it works</text>
   <rect x="36" y="370" width="808" height="1" fill="#d4d4d4"/>
-  <text class="t" x="36" y="394" font-size="12" fill="#595959" text-anchor="start">asale-ai/asale · 51fb76de</text>
+  <text class="t" x="36" y="394" font-size="12" fill="#595959" text-anchor="start">asale-ai/asale · edaf10f2</text>
   <text class="t" x="844" y="394" font-size="12" fill="#595959" text-anchor="end">repolish v0.5.0</text>
   <text class="t" x="36" y="412" font-size="11" fill="#595959" text-anchor="start">Scoring is deterministic. No model is involved.</text>
 </svg>

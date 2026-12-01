@@ -1,10 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="757" viewBox="0 0 880 757" lang="en" role="img" aria-label="asale-ai/asale — repository overview">
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#000000"/>
+      <stop offset="0.55" stop-color="#000000"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+  </defs>
   <style>
     .t { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono CJK JP", "Microsoft YaHei", "Hiragino Sans", "Yu Gothic", monospace; }
   </style>
   <rect x="0" y="0" width="880" height="757" rx="18.0" fill="#ffffff"/>
   <rect x="0.5" y="0.5" width="879" height="756" rx="17.5" fill="none" stroke="#d4d4d4"/>
-  <rect x="36" y="36" width="26" height="26" rx="6.8" fill="#000000"/>
+  <rect x="36" y="36" width="26" height="26" rx="6.8" fill="url(#brand)"/>
   <path d="M47.4 41.7Q49.2 48.8 56.3 50.6Q49.2 52.3 47.4 59.4Q45.7 52.3 38.6 50.6Q45.7 48.8 47.4 41.7Z" fill="#ffffff"/>
   <path d="M55.8 38.6Q56.6 41.9 59.9 42.8Q56.6 43.6 55.8 46.9Q54.9 43.6 51.6 42.8Q54.9 41.9 55.8 38.6Z" fill="#ffffff"/>
   <g fill="#000000"><rect x="74" y="40" width="3" height="3" rx="1"/><rect x="74" y="43" width="3" height="3" rx="1"/><rect x="74" y="46" width="3" height="3" rx="1"/><rect x="74" y="49" width="3" height="3" rx="1"/><rect x="74" y="52" width="3" height="3" rx="1"/><rect x="74" y="55" width="3" height="3" rx="1"/></g>
@@ -35,7 +42,7 @@
   <text class="t" x="844" y="46" font-size="11" fill="#595959" text-anchor="end" letter-spacing="1.4">PROFILE</text>
   <text class="t" x="844" y="62" font-size="14" fill="#000000" text-anchor="end" font-weight="700">app</text>
   <text class="t" x="844" y="101" font-size="14" fill="#000000" text-anchor="end" font-weight="700">23 stars</text>
-  <text class="t" x="844" y="119" font-size="13" fill="#595959" text-anchor="end">v1.4.7</text>
+  <text class="t" x="844" y="119" font-size="13" fill="#595959" text-anchor="end">v1.4.9</text>
   <text class="t" x="36" y="139" font-size="13" fill="#595959" text-anchor="start">Desktop client for the Asale token-sharing network: sell idle Claude, ChatGPT/Codex, Gemini, Kimi and…</text>
   <text class="t" x="36" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">266</text>
   <text class="t" x="67" y="165" font-size="12" fill="#595959" text-anchor="start">files</text>
@@ -43,10 +50,10 @@
   <text class="t" x="129" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">7</text>
   <text class="t" x="143" y="165" font-size="12" fill="#595959" text-anchor="start">languages</text>
   <text class="t" x="220" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
-  <text class="t" x="234" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">402</text>
+  <text class="t" x="234" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">408</text>
   <text class="t" x="265" y="165" font-size="12" fill="#595959" text-anchor="start">commits</text>
   <text class="t" x="327" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
-  <text class="t" x="341" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">127</text>
+  <text class="t" x="341" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">129</text>
   <text class="t" x="372" y="165" font-size="12" fill="#595959" text-anchor="start">tags</text>
   <text class="t" x="413" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
   <text class="t" x="427" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">12</text>
@@ -109,11 +116,11 @@
   <text class="t" x="336" y="439" font-size="12" fill="#595959" text-anchor="start">docs</text>
   <text class="t" x="371" y="439" font-size="12" fill="#000000" text-anchor="start">5%</text>
   <text class="t" x="36" y="467" font-size="11" fill="#595959" text-anchor="start" letter-spacing="1.4">COMMIT ACTIVITY · 52w</text>
-  <text class="t" x="844" y="467" font-size="12" fill="#595959" text-anchor="end">59 PEAK</text>
+  <text class="t" x="844" y="467" font-size="12" fill="#595959" text-anchor="end">57 PEAK</text>
   <rect x="36" y="481" width="808" height="66" rx="6.0" fill="#f2f2f2"/>
   <line x1="44" y1="489" x2="836" y2="489" stroke="#d4d4d4" stroke-width="1" stroke-dasharray="3 5"/>
-  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 539.0 L540.9 527.1 L556.5 505.9 L572.0 489.0 L587.5 519.5 L603.1 522.1 L618.6 517.8 L634.1 499.2 L649.6 522.9 L665.2 516.1 L680.7 528.0 L696.2 533.9 L711.8 529.7 L727.3 532.2 L742.8 536.5 L758.4 531.4 L773.9 538.2 L789.4 535.6 L804.9 520.4 L820.5 495.8 L836.0 538.2 L836.0 539 L44 539 Z" fill="#000000" fill-opacity="0.35"/>
-  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 539.0 L540.9 527.1 L556.5 505.9 L572.0 489.0 L587.5 519.5 L603.1 522.1 L618.6 517.8 L634.1 499.2 L649.6 522.9 L665.2 516.1 L680.7 528.0 L696.2 533.9 L711.8 529.7 L727.3 532.2 L742.8 536.5 L758.4 531.4 L773.9 538.2 L789.4 535.6 L804.9 520.4 L820.5 495.8 L836.0 538.2" fill="none" stroke="#000000" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 539.0 L540.9 525.8 L556.5 496.0 L572.0 492.5 L587.5 522.3 L603.1 521.5 L618.6 516.2 L634.1 499.5 L649.6 519.7 L665.2 514.4 L680.7 531.1 L696.2 533.7 L711.8 529.4 L727.3 532.0 L742.8 536.4 L758.4 531.1 L773.9 538.1 L789.4 535.5 L804.9 519.7 L820.5 489.0 L836.0 538.1 L836.0 539 L44 539 Z" fill="#545454" fill-opacity="0.35"/>
+  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 539.0 L540.9 525.8 L556.5 496.0 L572.0 492.5 L587.5 522.3 L603.1 521.5 L618.6 516.2 L634.1 499.5 L649.6 519.7 L665.2 514.4 L680.7 531.1 L696.2 533.7 L711.8 529.4 L727.3 532.0 L742.8 536.4 L758.4 531.1 L773.9 538.1 L789.4 535.5 L804.9 519.7 L820.5 489.0 L836.0 538.1" fill="none" stroke="#545454" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
   <text class="t" x="36" y="561" font-size="11" fill="#595959" text-anchor="start">-52w</text>
   <text class="t" x="844" y="561" font-size="11" fill="#595959" text-anchor="end">today</text>
   <!--star-history-->
