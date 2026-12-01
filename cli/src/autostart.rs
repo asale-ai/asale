@@ -5,7 +5,7 @@
 //!
 //!   macOS    a LaunchAgent in ~/Library/LaunchAgents
 //!   Linux    a systemd unit — `--user` normally, system-wide when run as root
-//!   Windows  the per-user Run key
+//!   Windows  a Task Scheduler boot trigger for the current account
 //!
 //! This is a *different* switch from the desktop app's "launch at login" (which
 //! `tauri-plugin-autostart` owns, and which starts the GUI). This one starts the
@@ -14,14 +14,16 @@
 //!
 //! ExecStart points at `asaled` directly rather than at `asale start` — an init
 //! system wants a process it can supervise in the foreground, and handing it a
-//! launcher that forks and exits makes it supervise nothing.
+//! launcher that forks and exits makes it supervise nothing on Unix.
 
 use crate::{paths, service};
 use anyhow::{bail, Result};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use anyhow::Context;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
 
 /// What is registered right now, in words the user can act on.
 pub enum State {
@@ -285,52 +287,81 @@ fn state_impl() -> State {
 // ── Windows ────────────────────────────────────────────────────────────────
 
 #[cfg(windows)]
-fn enable_impl(bind: &str) -> Result<State> {
-    // The Run key runs this CLI, not asaled: `asale start` records the bind,
-    // detaches the daemon and exits, which is what a logon task should do.
-    let me = std::env::current_exe()?;
-    let value = format!("\"{}\" start --bind {bind}", me.display());
-    let st = Command::new("reg")
-        .args(["add", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !st.success() {
-        bail!("could not write the Run key ({WIN_RUN_KEY}\\{WIN_RUN_VALUE})");
-    }
-    Ok(State::Enabled { mechanism: "Windows Run key".into(), path: format!("{WIN_RUN_KEY}\\{WIN_RUN_VALUE}") })
+fn scheduler(operation: &str) -> Command {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let script: Vec<u8> = include_str!("windows_autostart.ps1")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoLogo", "-NoProfile", "-EncodedCommand", &STANDARD.encode(script)])
+        .env("ASALE_BOOT_OPERATION", operation);
+    cmd
 }
 
-/// The Run key is a logon action, not a supervisor: there is no running service
-/// for it to restart, so the caller still has to bounce the process itself.
+// Task Scheduler expands %VAR% in exec actions. A trailing backslash in a
+// quoted Windows argument must be doubled to preserve the closing quote.
 #[cfg(windows)]
-fn reload_impl() -> Result<bool> {
-    Ok(false)
+fn task_path_arg(path: &std::path::Path) -> Result<String> {
+    let path = path.to_str().context("path must be valid Unicode")?;
+    anyhow::ensure!(!path.contains(['"', '%']), "invalid path for the Windows boot task: {path}");
+    let trailing = path.bytes().rev().take_while(|&b| b == b'\\').count();
+    Ok(format!("\"{path}{}\"", "\\".repeat(trailing)))
+}
+
+#[cfg(windows)]
+fn enable_impl(bind: &str) -> Result<State> {
+    let _: std::net::SocketAddr = bind.parse().context("invalid bind address")?;
+    let exe = std::env::current_exe()?;
+    task_path_arg(&exe)?;
+    let daemon = paths::find_asaled().context("could not find the asaled binary")?;
+    let args = format!(
+        "autostart launch {} {}",
+        task_path_arg(&std::path::absolute(paths::data_dir())?)?,
+        task_path_arg(&std::path::absolute(daemon)?)?,
+    );
+    std::fs::create_dir_all(paths::data_dir()).context("could not create the Asale data directory")?;
+    let status = scheduler("enable")
+        .env("ASALE_BOOT_EXE", exe)
+        .env("ASALE_BOOT_ARGS", args)
+        .status()?;
+    anyhow::ensure!(status.success(), "could not register the Windows boot task");
+    service::save_bind(bind)?;
+    match state_impl() {
+        state @ State::Enabled { .. } => Ok(state),
+        other => bail!("could not confirm the Windows boot task: {}", other.describe()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn launch(args: &[&str]) -> Result<u8> {
+    let [data, daemon] = args else { bail!("invalid Windows boot task arguments") };
+    std::env::set_var("ASALE_DATA_DIR", data);
+    let bind = std::fs::read_to_string(paths::bind_file()).context("could not read the saved bind address")?;
+    let bind = bind.trim();
+    let _: std::net::SocketAddr = bind.parse().context("invalid saved bind address")?;
+    service::start_at_boot(std::path::Path::new(daemon), bind)
 }
 
 #[cfg(windows)]
 fn disable_impl() -> Result<()> {
-    let _ = Command::new("reg")
-        .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/f"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    anyhow::ensure!(scheduler("disable").status()?.success(), "could not remove the Windows boot task");
     Ok(())
 }
 
 #[cfg(windows)]
 fn state_impl() -> State {
-    let out = Command::new("reg")
-        .args(["query", WIN_RUN_KEY, "/v", WIN_RUN_VALUE])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => State::Enabled {
-            mechanism: "Windows Run key".into(),
-            path: format!("{WIN_RUN_KEY}\\{WIN_RUN_VALUE}"),
+    match scheduler("status").output() {
+        Ok(out) if out.status.success() => match String::from_utf8_lossy(&out.stdout).trim() {
+            "" => State::Disabled,
+            "legacy" => State::Enabled {
+                mechanism: "Windows Run key (sign-in only, run asale autostart enable to migrate)".into(),
+                path: format!("{WIN_RUN_KEY}\\{WIN_RUN_VALUE}"),
+            },
+            path => State::Enabled { mechanism: "Windows Task Scheduler (at boot)".into(), path: path.into() },
         },
-        _ => State::Disabled,
+        Ok(out) => State::Unsupported { reason: String::from_utf8_lossy(&out.stderr).trim().to_owned() },
+        Err(err) => State::Unsupported { reason: err.to_string() },
     }
 }
 
@@ -363,8 +394,11 @@ pub fn state() -> State {
 /// enabling autostart never silently changes who can reach it.
 pub fn enable(explicit_bind: Option<&str>) -> Result<State> {
     let bind = service::resolve_bind(explicit_bind);
-    let _ = std::fs::create_dir_all(paths::data_dir());
-    let _ = std::fs::write(paths::bind_file(), &bind);
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::create_dir_all(paths::data_dir());
+        let _ = std::fs::write(paths::bind_file(), &bind);
+    }
     enable_impl(&bind)
 }
 
@@ -372,24 +406,30 @@ pub fn disable() -> Result<()> {
     disable_impl()
 }
 
-/// Point a registered boot service at a different address.
-///
-/// The address is baked into the definition — `ExecStart=… --bind …` in the
-/// systemd unit, `ProgramArguments` in the plist, the command line in the Run
-/// key — so changing where the service listens *is* a rewrite of that
-/// definition. Skipping it would work until the next reboot and then quietly
-/// undo itself, which is the worst shape a settings change can have.
-///
-/// Returns whether the currently running service was moved too. False means the
-/// mechanism only launches things at logon and supervises nothing (the Windows
-/// Run key), so the caller still has to restart the process.
+/// Point a registered boot service at a different address. Linux and macOS
+/// keep the address in the definition. The Windows boot task reads the bind
+/// file on each launch, so the regular service rebind persists the change.
+/// Returns whether the currently running service was moved too.
+#[cfg(not(windows))]
 pub fn rebind(bind: &str) -> Result<bool> {
     enable_impl(bind)?;
     let moved = reload_impl()?;
     if moved {
         service::save_bind(bind)?;
     }
-    // On Windows only the Run key changed. Keep the old address available
-    // until service::rebind has stopped the running daemon.
     Ok(moved)
+}
+
+#[cfg(windows)]
+pub fn rebind(bind: &str) -> Result<bool> {
+    if matches!(state_impl(), State::Enabled { path, .. } if path.starts_with("HKCU\\")) {
+        // Older installations hard-coded the bind in the per-user Run key.
+        let me = std::env::current_exe()?;
+        let value = format!("\"{}\" start --bind {bind}", me.display());
+        let status = Command::new("reg.exe")
+            .args(["add", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
+            .status()?;
+        anyhow::ensure!(status.success(), "could not update the legacy Asale sign-in entry");
+    }
+    Ok(false)
 }

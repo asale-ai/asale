@@ -1043,7 +1043,7 @@
     "title": "設定",
     "sub": "アプリの動作：ブラウザーからの利用、ウィンドウとトレイ、ログイン時の起動、アップデート。",
     "autostartTitle": "ログイン時に起動",
-    "autostartDesc": "PC へのサインイン時に Asale を自動起動します。Token を販売している場合はオンライン維持のため推奨します。",
+    "autostartDesc": "ログイン時に Asale を開きます。Windows Server で無人起動するには、管理者として開いた PowerShell で asale autostart enable を実行してください。",
     "autostartLabel": "ログイン時に Asale を起動",
     "autostartError": "自動起動の変更に失敗しました：{{msg}}",
     "updateTitle": "アップデート",

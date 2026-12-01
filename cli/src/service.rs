@@ -169,6 +169,16 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
          Install the asale client (https://asale.ai/dl/), or point ASALED_BIN at it.",
     )?;
 
+    let child = spawn_logged(&exe, &bind)?;
+    let pid = child.id();
+    let _ = std::fs::write(paths::pid_file(), pid.to_string());
+
+    wait_until_ready(pid, addr, requested)?;
+    save_bind(&bind)?;
+    Ok(StartOutcome { bind, already_running: false })
+}
+
+fn spawn_logged(exe: &std::path::Path, bind: &str) -> Result<std::process::Child> {
     let dir = paths::data_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     // Appended, never truncated: the reason a start failed is usually in the
@@ -186,20 +196,34 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
         .with_context(|| format!("could not open {}", paths::log_file().display()))?;
     let log_err = log.try_clone()?;
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(exe);
     cmd.arg("--bind")
-        .arg(&bind)
+        .arg(bind)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
     detach(&mut cmd);
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("could not start {}", exe.display()))?;
-    let pid = child.id();
-    let _ = std::fs::write(paths::pid_file(), pid.to_string());
+    cmd.spawn().with_context(|| format!("could not start {}", exe.display()))
+}
 
+#[cfg(windows)]
+pub(crate) fn start_at_boot(exe: &std::path::Path, bind: &str) -> Result<u8> {
+    if http::healthy(http::dial_addr(bind)) {
+        bail!("the Asale listener is already in use at {bind}");
+    }
+    let mut child = spawn_logged(exe, bind)?;
+    if let Err(err) = std::fs::write(paths::pid_file(), child.id().to_string()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("could not save the boot daemon PID");
+    }
+    // Keep the scheduled task active for the lifetime of its daemon.
+    let status = child.wait()?;
+    Ok(status.code().filter(|code| (0..=255).contains(code)).unwrap_or(1) as u8)
+}
+
+fn wait_until_ready(pid: u32, addr: std::net::SocketAddr, requested: Option<std::net::SocketAddr>) -> Result<()> {
     // Startup is not instant, and the slow part is not local: before it binds,
     // the daemon opens its database, runs pending migrations, and pulls the
     // tradable-model catalog and market prices from the server. Behind a slow or
@@ -236,8 +260,7 @@ pub fn start(explicit_bind: Option<&str>) -> Result<StartOutcome> {
         }
         std::thread::sleep(Duration::from_millis(400));
     }
-    save_bind(&bind)?;
-    Ok(StartOutcome { bind, already_running: false })
+    Ok(())
 }
 
 /// Detach the child so it outlives the shell that started it.

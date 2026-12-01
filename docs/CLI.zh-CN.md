@@ -151,13 +151,29 @@ ssh user@你的服务器 'asale url'
 |---|---|
 | macOS | `~/Library/LaunchAgents/ai.asale.asaled.plist` 的 LaunchAgent |
 | Linux | systemd unit —— 一般是 `--user`，以 root 运行时用系统级；用户级还会开 lingering，退出登录也不会被杀 |
-| Windows | 当前用户的 Run 注册表项 |
+| Windows | Task Scheduler 的开机任务，在当前 Windows 账户未登录时也会启动后台服务 |
 
 它和桌面应用设置页里的「开机自启」**不是同一个开关**：那个启动的是窗口。
 服务器上要的是这个，笔记本上多半要的是那个，两个可以同时开。
 
-每份定义里都带着自己那份监听地址（`ExecStart=… --bind …`），所以 `asale expose` 改地址时
-会一并重写它——否则这个设置只能撑到下次开机，然后就被改回去了。
+在 Windows Server 上，用原来运行 Asale 的 Windows 账户打开管理员 PowerShell，运行
+
+```powershell
+asale autostart enable
+asale autostart status
+```
+
+在提示中输入该 Windows 账户的密码。任务计划程序会保存凭据，开机约 30 秒后启动
+后台进程。原来的数据目录和监听地址会继续使用。若曾用旧版 CLI 设置登录启动，
+注册成功后会移除旧的启动项。账户密码变更后，请重新运行 `asale autostart enable`。
+服务器如果也打开了桌面应用的「登录时启动」，可关闭该开关，避免桌面进程在开机任务之前抢占监听端口。
+
+验证时重启服务器，在登录前从另一台机器检查已配置的远程访问地址或平台设备在线状态。
+也可以在任务计划程序中手动运行 `AsaleClient-<账户 SID>` 任务，运行前请退出桌面应用并停止现有后台进程。
+后台进程的启动日志可用 `asale logs` 查看。
+
+Windows 开机任务每次从 `asaled.bind` 读取监听地址。macOS 和 Linux 在各自的
+启动定义里保存地址。`asale expose` 会把监听地址的修改同步到下次启动。
 
 ---
 

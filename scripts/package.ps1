@@ -234,7 +234,7 @@ $out = Join-Path (Join-Path $out $profileDir) "bundle"
 
 # ------------------------------------------------------- 命令行 / 服务产物
 # asale.exe（命令行）+ asaled.exe（服务本体，自带内嵌 Web UI）。装了它，终端里
-# 就有 asale start/stop/status，以及 `asale autostart enable` 写登录启动项。
+# 就有 asale start/stop/status，以及 `asale autostart enable` 注册 Windows 开机任务。
 # 归档名要和 asale-web 的 src/lib/downloads.ts 里的正则对齐。
 if (-not $NoCli) {
     $version = (Select-String -Path (Join-Path $ClientDir "Cargo.toml") -Pattern '^version = "([^"]+)"' |
@@ -288,7 +288,7 @@ Install by hand: copy both into a folder on your PATH, then
 
   asale start
   asale url                 the URL to open, access token included
-  asale autostart enable    start the service when you sign in
+  asale autostart enable    start the service at boot (administrator PowerShell)
 
 Or let the installer do it:  irm https://asale.ai/dl/install.ps1 | iex
 

@@ -611,6 +611,8 @@ fn cmd_expose_status() -> Result<u8> {
 
 fn cmd_autostart(args: &[&str]) -> Result<u8> {
     match args.first().copied().unwrap_or("status") {
+        #[cfg(windows)]
+        "launch" => autostart::launch(&args[1..]),
         "enable" | "on" => {
             let st = autostart::enable(bind_from(&args[1..])?.as_deref())?;
             match &st {
@@ -688,6 +690,9 @@ fn cmd_uninstall(args: &[&str]) -> Result<u8> {
     }
 
     let _ = service::stop();
+    #[cfg(windows)]
+    autostart::disable()?;
+    #[cfg(not(windows))]
     let _ = autostart::disable();
     println!("Service stopped and autostart removed.");
 
@@ -912,7 +917,8 @@ fn help_topic(topic: &str) -> Option<&'static str> {
     macOS    a LaunchAgent in ~/Library/LaunchAgents
     Linux    a systemd unit — --user normally, system-wide when run as root
              (also enables lingering, so it survives logging out)
-    Windows  the per-user Run key
+    Windows  a Task Scheduler boot task for the current Windows account
+             (administrator PowerShell and the account password are required)
 
   This is separate from the desktop app's \"launch at login\" switch, which
   starts the window. On a server you want this one; on a laptop you probably

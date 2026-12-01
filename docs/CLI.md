@@ -165,15 +165,27 @@ each platform's users would look in to remove it:
 |---|---|
 | macOS | a LaunchAgent at `~/Library/LaunchAgents/ai.asale.asaled.plist` |
 | Linux | a systemd unit — `--user` normally, system-wide when run as root; user units also get lingering enabled so they survive logout |
-| Windows | the per-user Run key |
+| Windows | a Task Scheduler boot task that starts the background service under the current Windows account before sign-in |
 
 This is **not** the same switch as the desktop app's "launch at login", which
 starts the window. On a server you want this one; on a laptop you probably want
 that one. They can both be on.
 
-Each definition carries its own copy of the bind address (`ExecStart=… --bind
-…`), which is why `asale expose` rewrites it as part of the change — otherwise
-the setting would hold until the next boot and then revert.
+On Windows Server, open an administrator PowerShell under the Windows account
+that already runs Asale. Run `asale autostart enable` and enter that account's
+password at the prompt. Task Scheduler stores the credential and runs the task
+about 30 seconds after Windows starts. The task uses the existing Asale data
+directory and saved bind address. Registration removes the old CLI sign-in
+entry if present. Re-run `asale autostart enable` after changing the account password.
+
+Check registration with `asale autostart status`. To verify the boot trigger,
+reboot and check the configured remote URL or the device's online status before
+signing into Windows. The task also supports a manual run in Task Scheduler as
+`AsaleClient-<account SID>`. Quit the desktop app and stop any existing daemon
+before testing a manual run. Read startup logs with `asale logs`.
+
+On Windows the task reads `asaled.bind` on each launch. On macOS and Linux
+`asale expose` also rewrites the bind address in the boot definition.
 
 ---
 
