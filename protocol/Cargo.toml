@@ -1,6 +1,12 @@
 [package]
 name = "asale-protocol"
-version = "1.5.0"
+# Pinned on purpose; this crate is not versioned on its own and is never
+# published. It is a path dependency of both the client workspace and the server,
+# and Cargo hashes a dependency's version into the artifact names of everything
+# built on top of it — bumping this with each client release made every release
+# recompile the server (and the client crates) from cold. The product version is
+# in the workspace Cargo.toml and src-tauri/tauri.conf.json.
+version = "0.0.0"
 edition = "2021"
 description = "asale wsrelay wire contract — shared verbatim by asale-server and the client. Pure serde: no tokio, no axum, no sqlx."
 
