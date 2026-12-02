@@ -201,16 +201,20 @@ fn cmd_restart(args: &[&str]) -> Result<u8> {
 
 fn cmd_status(args: &[&str]) -> Result<u8> {
     let s = service::status();
+    let listener = s.listener.map(|addr| addr.to_string());
+    let bind = listener.as_deref().unwrap_or(&s.configured_bind);
     if has_flag(args, &["--json"]) {
         let doc = serde_json::json!({
             "running": s.running,
-            "bind": s.bind,
+            "bind": bind,
+            "configured_bind": s.configured_bind,
+            "listener": listener,
             "pid": s.pid,
             "external": s.foreign,
             "version": s.version,
             "data_dir": paths::data_dir().display().to_string(),
-            "url": service::web_url(&s.bind, None),
-            "public": service::is_remote(&s.bind),
+            "url": service::web_url(bind, None),
+            "public": listener.as_deref().is_some_and(service::is_remote),
             "autostart": s.autostart.describe(),
             "client": s.client,
         });
@@ -227,17 +231,9 @@ fn cmd_status(args: &[&str]) -> Result<u8> {
         "running (started outside this CLI — desktop app?)".to_string()
     };
     row("state", &state);
-    row("listening", &s.bind);
-    row(
-        "access",
-        if service::is_remote(&s.bind) {
-            "public — any machine that can reach this port"
-        } else {
-            "local only (open it up with `asale expose on`)"
-        },
-    );
+    print_listener(&s);
     if s.running {
-        row("web ui", &service::web_url(&s.bind, None));
+        row("web ui", &service::web_url(bind, None));
     }
     row("data dir", &paths::data_dir().display().to_string());
     if let Some(v) = &s.version {
@@ -541,9 +537,9 @@ fn cmd_expose(args: &[&str]) -> Result<u8> {
             service::Rebind::Saved => println!("Saved. The service is not running; the next `asale start` uses {bind}."),
             service::Rebind::Foreign => {
                 println!(
-                    "Saved {bind}. The service on {current} was not started by this CLI.\n\
-                     If the desktop app owns the listener, quit it from the tray icon.\n\
-                     Once the port is free, run `asale start`."
+                    "Saved {bind}. The running service was not started by this CLI.\n\
+                     If the desktop app owns the listener, quit it from the tray icon and reopen it.\n\
+                     To run without the desktop app, quit it and run `asale start`."
                 );
                 return Ok(1);
             }
@@ -591,20 +587,37 @@ fn host_is_private(host: &str) -> bool {
     }
 }
 
-fn cmd_expose_status() -> Result<u8> {
-    let bind = service::resolve_bind(None);
-    let public = service::is_remote(&bind);
-    row("listening", &bind);
-    row("access", if public { "public — any machine that can reach this port" } else { "local only — 127.0.0.1" });
-    if let autostart::State::Enabled { mechanism, .. } = autostart::state() {
-        row("boot", &format!("{mechanism}, same address"));
+fn print_listener(status: &service::Status) {
+    let listener = status.listener.map(|addr| addr.to_string());
+    if let Some(bind) = listener.as_deref() {
+        row("listening", bind);
+        row(
+            "access",
+            if service::is_remote(bind) {
+                "public — any machine that can reach this port"
+            } else {
+                "local only (open it up with `asale expose on`)"
+            },
+        );
+    } else if status.running {
+        row("listening", "unknown — the running service did not report its address");
     }
-    if public {
+    if listener.as_deref() != Some(status.configured_bind.as_str()) {
+        row("configured bind", &status.configured_bind);
+    }
+}
+
+fn cmd_expose_status() -> Result<u8> {
+    let status = service::status();
+    print_listener(&status);
+    let bind = status.listener.map(|addr| addr.to_string());
+    if let autostart::State::Enabled { mechanism, .. } = status.autostart {
+        row("boot", &mechanism);
+    }
+    if let Some(bind) = bind.filter(|bind| service::is_remote(bind)) {
         if let Some(ip) = service::lan_ip() {
             row("from lan", &service::web_url(&bind, Some(&ip.to_string())));
         }
-    } else {
-        println!("\nOpen it up with:  asale expose on");
     }
     Ok(0)
 }
@@ -856,9 +869,9 @@ fn help_topic(topic: &str) -> Option<&'static str> {
             "asale expose <on | off | status> [--port n] [--host ip]
 
   Who is allowed to reach the web UI. Unlike `asale start --web`, this is a
-  setting rather than a property of one launch: it is written down, applied to
-  the running service right away, and pushed into the autostart definition, so
-  a restart or a reboot does not quietly put the service back on loopback.
+  setting shared by the CLI, desktop app, and boot service. The CLI restarts a
+  daemon it manages to apply the change. If the desktop app runs the daemon,
+  quit it from the tray icon and reopen it to apply the saved setting.
 
     asale expose on               every interface, port unchanged
     asale expose on --port 8080   and move it

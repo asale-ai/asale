@@ -98,11 +98,38 @@ pub fn bound_addr() -> Option<SocketAddr> {
     BOUND.get().copied()
 }
 
-/// Resolve the bind address: explicit arg > $ASALE_BIND > 127.0.0.1:9700.
+/// Resolve a standalone daemon's bind address.
 pub fn resolve_bind(cli: Option<&str>) -> anyhow::Result<SocketAddr> {
+    resolve_bind_with_config(cli, std::env::var("ASALE_BIND").ok(), None)
+}
+
+/// The desktop shell shares the bind saved by the CLI and the Windows boot task.
+pub fn resolve_desktop_bind() -> anyhow::Result<SocketAddr> {
+    let data_dir = state::data_dir();
+    resolve_bind_with_config(
+        None,
+        std::env::var("ASALE_BIND").ok(),
+        Some(std::path::Path::new(&data_dir)),
+    )
+}
+
+fn resolve_bind_with_config(
+    cli: Option<&str>,
+    env_bind: Option<String>,
+    data_dir: Option<&std::path::Path>,
+) -> anyhow::Result<SocketAddr> {
+    let nonempty = |value: String| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
     let raw = cli
         .map(String::from)
-        .or_else(|| std::env::var("ASALE_BIND").ok().filter(|s| !s.is_empty()))
+        .or_else(|| env_bind.and_then(nonempty))
+        .or_else(|| {
+            // Keep in sync with cli/src/paths.rs. The CLI does not link the daemon.
+            let path = data_dir?.join("asaled.bind");
+            std::fs::read_to_string(path).ok().and_then(nonempty)
+        })
         .unwrap_or_else(|| DEFAULT_BIND.to_string());
     raw.parse::<SocketAddr>().map_err(|e| anyhow::anyhow!("invalid bind address {raw}: {e}"))
 }
@@ -387,3 +414,28 @@ pub async fn probe(addr: &str) -> bool {
 pub mod session;
 
 pub mod platform_export;
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_bind_uses_the_cli_exposure_setting_on_launch() {
+        testenv::with_temp_data_dir("desktop-bind", || {
+            let data_dir = state::data_dir();
+            let dir = std::path::Path::new(&data_dir);
+            let resolve = || resolve_bind_with_config(None, None, Some(dir)).unwrap();
+            assert_eq!(resolve().to_string(), DEFAULT_BIND);
+            std::fs::write(dir.join("asaled.bind"), " 0.0.0.0:8080
+").unwrap();
+            assert_eq!(resolve().to_string(), "0.0.0.0:8080");
+            assert_eq!(
+                resolve_bind_with_config(None, Some("127.0.0.1:9090".into()), Some(dir))
+                    .unwrap().to_string(),
+                "127.0.0.1:9090"
+            );
+            std::fs::write(dir.join("asaled.bind"), "127.0.0.1:8080").unwrap();
+            assert_eq!(resolve().to_string(), "127.0.0.1:8080");
+        });
+    }
+}

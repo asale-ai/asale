@@ -35,8 +35,7 @@ pub const CLOSE_TO_TRAY_KEY: &str = "close_to_tray";
 /// The little shared state the shell itself needs. Everything else is the
 /// daemon's.
 pub struct Shell {
-    /// `http://127.0.0.1:<port>` — the shell always reaches the daemon over
-    /// loopback, even when the daemon binds wider for remote browser access.
+    /// HTTP origin of the daemon, using loopback for a wildcard bind.
     pub daemon_base: String,
     /// Required on every /rpc call, loopback included.
     pub token: String,
@@ -65,21 +64,34 @@ pub fn run() {
     // nowhere, and the publisher's upstream-rejection lines are only there.
     asale_daemon::logging::init();
 
-    // Where the daemon should be. The shell always talks to it over loopback,
-    // even if the daemon binds wider (remote B/S mode).
-    let bind = asale_daemon::resolve_bind(None).expect("valid ASALE_BIND");
-    let daemon_base = format!("http://127.0.0.1:{}", bind.port());
+    let bind = asale_daemon::resolve_desktop_bind().expect("valid daemon bind address");
+    let mut dial = bind;
+    match bind.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => dial.set_ip(std::net::Ipv4Addr::LOCALHOST.into()),
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => dial.set_ip(std::net::Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    let daemon_base = format!("http://{dial}");
+    let mut context = tauri::generate_context!();
+    let security = &mut context.config_mut().app.security;
+    // A specific interface or IPv6 may be outside the default loopback CSP.
+    // Admit only the configured daemon origin.
+    for policy in [&mut security.csp, &mut security.dev_csp].into_iter().flatten() {
+        let mut directives: std::collections::HashMap<String, tauri::utils::config::CspDirectiveSources> =
+            policy.clone().into();
+        if let Some(sources) = directives.get_mut("connect-src") {
+            sources.push(&daemon_base);
+        }
+        *policy = directives.into();
+    }
 
-    // Ensure a daemon: reuse an already-running one (started standalone by the
-    // user, e.g. `asale start` on a dev box), otherwise run it inside this
-    // process on a dedicated runtime thread.
+    // Reuse an already-running daemon, or start one inside the desktop process.
     {
-        let base_hostport = format!("127.0.0.1:{}", bind.port());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("daemon runtime");
             rt.block_on(async move {
-                if asale_daemon::probe(&base_hostport).await {
-                    tracing::info!("reusing running daemon at {base_hostport}");
+                if asale_daemon::probe(&dial.to_string()).await {
+                    tracing::info!("reusing running daemon at {dial}");
                     return;
                 }
                 match asale_daemon::start(bind).await {
@@ -143,8 +155,9 @@ pub fn run() {
             // daemon prints at startup instead.
             let token = asale_daemon::load_or_create_token()?;
             let script = format!(
-                "try{{localStorage.setItem('asale.daemon.token',{});}}catch(e){{}}",
-                serde_json::to_string(&token).unwrap_or_else(|_| "''".into())
+                "window.__ASALE_DAEMON_BASE__ = {}; try{{localStorage.setItem('asale.daemon.token',{});}}catch(e){{}}",
+                serde_json::to_string(&daemon_base)?,
+                serde_json::to_string(&token)?
             );
 
             let shell = Arc::new(Shell {
@@ -255,7 +268,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         // Closing the window only hides it, so the dock/taskbar icon is the way
         // back in for anyone who never looks at the tray. Without this the click

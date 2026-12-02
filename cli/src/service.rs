@@ -427,7 +427,8 @@ pub fn save_bind(bind: &str) -> Result<()> {
 }
 
 pub struct Status {
-    pub bind: String,
+    pub configured_bind: String,
+    pub listener: Option<std::net::SocketAddr>,
     pub running: bool,
     pub pid: Option<u32>,
     /// True when the port answers but no pid file explains it (desktop app).
@@ -439,11 +440,12 @@ pub struct Status {
 }
 
 pub fn status() -> Status {
-    let bind = resolve_bind(None);
-    let addr = http::dial_addr(&bind);
+    let configured_bind = resolve_bind(None);
+    let addr = http::dial_addr(&configured_bind);
     let pid = read_pid().filter(|p| pid_alive(*p));
-    let health = http::get(addr, "/healthz", Duration::from_millis(1500));
-    let running = matches!(&health, Some(r) if r.status == 200);
+    let health = http::health(addr);
+    let running = health.is_some();
+    let listener = health.as_ref().and_then(http::Reply::listener);
     let version = health
         .as_ref()
         .and_then(|r| r.json())
@@ -457,7 +459,8 @@ pub fn status() -> Status {
         None
     };
     Status {
-        bind,
+        configured_bind,
+        listener,
         running,
         pid,
         foreign: running && pid.is_none(),

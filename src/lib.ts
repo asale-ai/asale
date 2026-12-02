@@ -2,7 +2,7 @@
 //
 // Every command is served by the Rust daemon — the real native + server logic
 // — over `POST /rpc/{cmd}`. The same API backs all frontends:
-//   - the Tauri desktop shell (webview → http://127.0.0.1:9700),
+//   - the Tauri desktop shell (webview → the configured local daemon),
 //   - Chrome on the same machine (Vite dev server or the daemon-served UI),
 //   - a remote browser against a headless box (`asaled --bind 0.0.0.0:9700`,
 //     authenticated with the daemon token from the startup log).
@@ -86,7 +86,11 @@ export function daemonToken(): string {
 export function apiBase(): string {
   const env = import.meta.env.VITE_ASALE_DAEMON as string | undefined;
   if (env) return env;
-  // Vite dev server / Tauri shell: the daemon listens on its default port.
+  if (realTauri) {
+    const base = (window as Window & { __ASALE_DAEMON_BASE__?: string }).__ASALE_DAEMON_BASE__;
+    if (base) return base;
+  }
+  // Default for Vite dev and older Tauri shells.
   if (import.meta.env.DEV || realTauri) return "http://127.0.0.1:9700";
   // Production B/S: the daemon itself serves this page — same origin.
   return "";
