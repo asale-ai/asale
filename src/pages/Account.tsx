@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import { countryOptions, detectCountryByIp, guessCountry } from "@shared/countries";
 import { CountrySelect } from "../components/CountrySelect";
 import { invoke, inTauri, runOAuthFlow, takeSignInReason, type Profile } from "../lib";
+import { sitePage } from "../links";
+import { openExternal } from "../shell";
 import { ProfileCenter } from "./account/ProfileCenter";
 import { GitHubIcon, GoogleIcon } from "./account/icons";
 import { Err, Skeleton } from "../ui";
@@ -68,16 +70,13 @@ export function Account() {
   async function submit() {
     setErr(""); setNotice(""); setBusy(true);
     try {
-      const r = await (mode === "login"
-        ? invoke<AuthResult>("login", { email, password })
-        : invoke<AuthResult>("register", { email, password, region }));
-      // Registering never opens a session, and an unverified sign-in is refused:
-      // either way there is no profile to load yet.
+      if (mode === "register") {
+        await openExternal(sitePage("login?mode=register", i18n.language));
+        return;
+      }
+      const r = await invoke<AuthResult>("login", { email, password });
       if (r?.verification_required) {
         setPending(email);
-        if (mode === "register" && r.verification_sent === false) {
-          setErr(t("account.verifySendFailed"));
-        }
         return;
       }
       await loadProfile();
@@ -195,6 +194,7 @@ export function Account() {
             ))}
           </div>
 
+          {mode === "register" ? <p className="auth-note">{t("account.webSignupHint")}</p> : <>
           <div className="field">
             <label>{t("account.email")}</label>
             <input className="input" value={email} onChange={(e) => setEmail(e.target.value)} type="email" placeholder="you@example.com" autoComplete="email" />
@@ -203,6 +203,7 @@ export function Account() {
             <label>{t("account.password")}</label>
             <input className="input" value={password} onChange={(e) => setPassword(e.target.value)} type="password" placeholder="••••••••" onKeyDown={(e) => e.key === "Enter" && !disabled && submit()} />
           </div>
+          </>}
           {mode === "register" && (
             <div className="field">
               <label>{t("account.region")}</label>
@@ -216,7 +217,7 @@ export function Account() {
             </div>
           )}
           <button className="btn block lg" onClick={submit} disabled={disabled}>
-            {busy ? "…" : mode === "login" ? t("account.signIn") : t("account.createAccount")}
+            {busy ? "…" : mode === "login" ? t("account.signIn") : t("account.openSignup")}
           </button>
 
           <div className="divider">{t("account.or")}</div>

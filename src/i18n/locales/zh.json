@@ -1041,6 +1041,8 @@
     "verifySentHint": "点击邮件中的链接完成注册，然后回到这里登录。链接 24 小时内有效。若几分钟后仍未收到，请检查垃圾邮件，或重新发送一封。",
     "verifyResend": "重新发送链接",
     "verifyResent": "新的验证链接已发送。",
+    "webSignupHint": "请在浏览器中完成注册和邮箱验证，然后返回此处登录。",
+    "openSignup": "打开注册网页",
     "verifySendFailed": "账号已创建，但验证邮件发送失败，请重新获取链接。",
     "verifyResendFailed": "验证邮件暂时发送失败，请过几分钟再试一次。",
     "backToSignIn": "返回登录"

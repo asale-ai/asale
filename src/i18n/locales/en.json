@@ -1041,6 +1041,8 @@
     "verifySentHint": "Click the link in that email to finish creating your account, then sign in here. The link expires in 24 hours. If it hasn't arrived in a few minutes, check your spam folder or send a new one.",
     "verifyResend": "Send a new link",
     "verifyResent": "A new verification link is on its way.",
+    "webSignupHint": "Register and verify your email in your browser, then return here to sign in.",
+    "openSignup": "Open registration page",
     "verifySendFailed": "Your account was created, but the verification email could not be sent. Please request a new link.",
     "verifyResendFailed": "We could not send the verification email just now. Please try again in a few minutes.",
     "backToSignIn": "Back to sign in"

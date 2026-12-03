@@ -1041,6 +1041,8 @@
     "verifySentHint": "點擊郵件中的連結完成註冊，然後回到這裡登入。連結 24 小時內有效。若幾分鐘後仍未收到，請檢查垃圾郵件，或重新寄送一封。",
     "verifyResend": "重新寄送連結",
     "verifyResent": "新的驗證連結已寄出。",
+    "webSignupHint": "請在瀏覽器中完成註冊和電子郵件驗證，再回到這裡登入。",
+    "openSignup": "開啟註冊網頁",
     "verifySendFailed": "帳號已建立，但驗證郵件寄送失敗，請重新取得連結。",
     "verifyResendFailed": "驗證郵件暫時寄送失敗，請過幾分鐘再試一次。",
     "backToSignIn": "返回登入"
