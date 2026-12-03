@@ -400,6 +400,7 @@ pub struct AccountRuntime {
     pub account_id: String,
     /// Keychain reference for the access token (never the token itself).
     pub keychain_ref: String,
+    pub sell_proxy: crate::http::ProxyPref,
     /// The id the vendor knows this subscription by, when its upstream requires
     /// that id to travel with the bearer (Codex's `chatgpt-account-id`). Not a
     /// secret, and not the same thing as `account_id` — that one is asale's own
@@ -532,6 +533,7 @@ impl AccountRuntime {
             provider: provider.to_string(),
             account_id: account_id.to_string(),
             keychain_ref: keychain_ref.to_string(),
+            sell_proxy: crate::http::ProxyPref::default(),
             upstream_account_id: None,
             upstream_base: None,
             upstream_wire: None,
@@ -653,6 +655,7 @@ pub struct PickedAccount {
     pub provider: String,
     pub account_id: String,
     pub keychain_ref: String,
+    pub sell_proxy: crate::http::ProxyPref,
     /// See [`AccountRuntime::upstream_account_id`]. Carried on the pick because
     /// the caller that injects the bearer is the same one that has to send it.
     pub upstream_account_id: Option<String>,
@@ -984,6 +987,7 @@ impl AccountPool {
             provider: a.provider.clone(),
             account_id: a.account_id.clone(),
             keychain_ref: a.keychain_ref.clone(),
+            sell_proxy: a.sell_proxy.clone(),
             upstream_account_id: a.upstream_account_id.clone(),
             upstream_base: a.upstream_base.clone(),
             upstream_wire: model.map_or(a.upstream_wire, |m| a.wire_for(m)),

@@ -1604,6 +1604,7 @@ impl TokenProvider for PoolTokens {
                 upstream_base: picked.upstream_base,
                 upstream_wire: picked.upstream_wire,
                 upstream_model: picked.upstream_model,
+                sell_proxy: Some(picked.sell_proxy),
             }),
             None => {
                 // Keychain entry vanished — release the lease and flag the account.
@@ -1921,6 +1922,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         };
         a.expires_at = expires_at;
         a.sell_enabled = tool.sell_enabled;
+        a.sell_proxy = tool.sell_proxy.clone();
         a.origin = tool.origin.clone();
         a.used_today = used_today;
         a.sell_daily_limit = tool.sell_daily_limit;

@@ -307,9 +307,22 @@
     "lanesHint": "The market sends this account at most {{n}} requests at the same time. Raise it to earn more from one subscription; lower it if the vendor starts rate-limiting you.",
     "signIn": {
       "title": "Finish signing in",
-      "cancel": "Abandon this sign-in",
-      "reopen": "Reopen the authorisation page",
+      "address": "Authorization URL",
+      "copy": "Copy URL",
+      "open": "Open in browser",
+      "copyFailed": "Clipboard unavailable. Select and copy the address manually.",
+      "close": "Close",
+      "finishing": "Finishing sign-in…",
       "waiting": "Still watching for the callback — if it arrives on its own, this closes by itself."
+    },
+    "proxy": {
+      "title": "Selling proxy",
+      "edit": "Proxy settings",
+      "scope": "Applies to this account’s sold requests. Browser authorization uses your browser’s own network settings.",
+      "apply": "Apply proxy settings",
+      "applyHint": "Apply the proxy settings to continue authorization.",
+      "saved": "Applied",
+      "save": "Save proxy settings"
     },
     "pasteHint": "Authorised, but the callback page will not open? That address points at the machine running this browser, not the one running Asale. Copy it from the address bar and paste it below.",
     "pasteHintDesktop": "Authorised, but nothing came back? Copy the callback address out of your browser's address bar and paste it below to finish the sign-in by hand.",
@@ -1061,7 +1074,7 @@
     "daemonUnreachable": "Daemon unreachable: {{msg}}",
     "shellOnlyNote": "Auto-start and in-app updates are provided by the desktop shell. In browser mode, manage the asaled service with your system tools (e.g. systemd).",
     "proxyTitle": "Upstream proxy",
-    "proxyDesc": "The proxy Asale uses to reach the Claude / Codex / Gemini APIs. In some regions a direct connection is refused with a 403, which breaks token refresh and direct routing. This affects provider traffic only, not Asale's own communication.",
+    "proxyDesc": "Used for provider requests such as token refresh and local direct connections. Configure each subscription’s selling proxy on the Sell page.",
     "proxyMode": "Proxy mode",
     "proxyModeAuto": "Automatic (environment, then system proxy)",
     "proxyModeOff": "No proxy (force direct)",
@@ -1322,6 +1335,7 @@
     },
     "settings": {
       "invalidClientName": "Client name must be at most 100 characters and contain no control characters.",
+      "invalidProxyUrl": "Enter a valid HTTP, HTTPS or SOCKS5 proxy address.",
       "unknownProxyMode": "Unknown proxy mode: {{value}}.",
       "badConsumeMode": "The mode must be direct, market or auto."
     },

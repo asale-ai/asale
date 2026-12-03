@@ -62,6 +62,8 @@ pub struct ToolRow {
     pub sell_daily_limit: i64,
     /// Subscription window sell threshold, in whole percent. 0 = unlimited.
     pub sell_window_limit: i64,
+    /// Network route for upstream requests served through the market.
+    pub sell_proxy: crate::http::ProxyPref,
     /// The models this account sells, when the operator has narrowed the set.
     /// Empty — the default — means every model the account can serve, which is
     /// what an account that has never been narrowed must keep meaning: an
@@ -174,6 +176,7 @@ CREATE TABLE IF NOT EXISTS tools (
   sell_max_ratio INTEGER NOT NULL DEFAULT 100,
   sell_concurrency INTEGER NOT NULL DEFAULT 10,
   sell_models_json TEXT NOT NULL DEFAULT '[]',
+  sell_proxy TEXT NOT NULL DEFAULT 'auto',
   UNIQUE(provider, account_id)
 );
 CREATE TABLE IF NOT EXISTS publish_config (
@@ -246,6 +249,10 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE tools ADD COLUMN sell_enabled INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_daily_limit INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_window_limit INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tools ADD COLUMN sell_proxy TEXT",
+    // Snapshot the previous global setting for accounts created before sell_proxy.
+    "UPDATE tools SET sell_proxy = COALESCE((SELECT v FROM settings WHERE k = 'upstream_proxy'), 'auto')
+     WHERE sell_proxy IS NULL",
     // The price band the account sells inside, as percent of list price.
     // The floor defaults to `DEFAULT_SELL_MIN_RATIO`, not to the bottom of the
     // legal range: an account nobody has set a price on sells at 10% of list or
@@ -549,10 +556,10 @@ impl LocalStore {
     /// List imported tool accounts (keychain refs only; no plaintext).
     pub async fn list_tools(&self) -> anyhow::Result<Vec<ToolRow>> {
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, i64, i64, i64, String, i64)> =
+        let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, i64, i64, i64, i64, String, i64, Option<String>)> =
             sqlx::query_as(
                 "SELECT provider, account_id, keychain_ref, plan, origin, source, sources, sell_enabled, sell_daily_limit,
-                        sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit
+                        sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit, sell_proxy
                  FROM tools ORDER BY provider, account_id",
             )
             .fetch_all(&self.pool)
@@ -561,7 +568,7 @@ impl LocalStore {
             .into_iter()
             .map(
                 |(provider, account_id, keychain_ref, plan, origin, source, sources, sell_enabled, sell_daily_limit,
-                  sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit)| {
+                  sell_min_ratio, sell_max_ratio, sell_concurrency, sell_models_json, sell_window_limit, sell_proxy)| {
                     // Rows written before the `sources` column existed carry
                     // only the single `source`; present that as a one-element
                     // list so callers never special-case the old shape.
@@ -580,6 +587,7 @@ impl LocalStore {
                         sell_enabled: sell_enabled != 0,
                         sell_daily_limit,
                         sell_window_limit,
+                        sell_proxy: crate::http::ProxyPref::from_setting(sell_proxy.as_deref()),
                         // Unparseable JSON reads as "not narrowed" for the same
                         // reason an absent column does: the safe answer is the
                         // whole subscription on the market, not none of it.
@@ -597,6 +605,19 @@ impl LocalStore {
                 },
             )
             .collect())
+    }
+
+    /// Update the route for one account. Returns false when the account is missing.
+    pub async fn set_tool_sell_proxy(
+        &self, provider: &str, account_id: &str, proxy: &crate::http::ProxyPref,
+    ) -> anyhow::Result<bool> {
+        let res = sqlx::query("UPDATE tools SET sell_proxy=? WHERE provider=? AND account_id=?")
+            .bind(proxy.to_setting())
+            .bind(provider)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Set one account's sell switch and daily token cap (0 = unlimited).
@@ -817,15 +838,28 @@ impl LocalStore {
         sources: &[&str],
         origin: &str,
     ) -> anyhow::Result<()> {
+        self.upsert_tool_with_sell_proxy(provider, account_id, keychain_ref, sources, origin, None).await
+    }
+
+    pub async fn upsert_tool_with_sell_proxy(
+        &self,
+        provider: &str,
+        account_id: &str,
+        keychain_ref: &str,
+        sources: &[&str],
+        origin: &str,
+        sell_proxy: Option<&crate::http::ProxyPref>,
+    ) -> anyhow::Result<()> {
         let primary = sources.first().copied().unwrap_or("");
         let all = serde_json::to_string(sources)?;
         sqlx::query(
-            "INSERT INTO tools(provider, account_id, keychain_ref, source, sources, origin, discovered_at)
-             VALUES(?,?,?,?,?,?,strftime('%s','now'))
+            "INSERT INTO tools(provider, account_id, keychain_ref, source, sources, origin, discovered_at, sell_proxy)
+             VALUES(?1,?2,?3,?4,?5,?6,strftime('%s','now'),COALESCE(?7,'auto'))
              ON CONFLICT(provider, account_id) DO UPDATE SET
                keychain_ref=excluded.keychain_ref,
                source=CASE WHEN tools.origin IN ('oauth','api_key') THEN tools.source ELSE excluded.source END,
                sources=excluded.sources,
+               sell_proxy=COALESCE(?7,tools.sell_proxy),
                origin=CASE WHEN tools.origin IN ('oauth','api_key') THEN tools.origin ELSE excluded.origin END",
         )
         .bind(provider)
@@ -834,6 +868,7 @@ impl LocalStore {
         .bind(primary)
         .bind(all)
         .bind(origin)
+        .bind(sell_proxy.map(crate::http::ProxyPref::to_setting))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1253,6 +1288,43 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn sell_proxy_is_scoped_to_the_account_and_survives_reimport() {
+        use crate::http::ProxyPref;
+
+        let store = LocalStore::open_memory().await.unwrap();
+        let manual = ProxyPref::Manual("http://127.0.0.1:7890".into());
+        store.upsert_tool_with_sell_proxy("claude", "alice", "ref-a", &["oauth"], "oauth", Some(&manual))
+            .await.unwrap();
+        store.upsert_tool("claude", "bob", "ref-b", &["oauth"], "oauth").await.unwrap();
+        store.upsert_tool("claude", "alice", "ref-a", &["file"], "import").await.unwrap();
+        let rows = store.list_tools().await.unwrap();
+        assert_eq!(rows[0].sell_proxy, manual);
+        assert_eq!(rows[1].sell_proxy, ProxyPref::Auto);
+        assert!(store.set_tool_sell_proxy("claude", "alice", &ProxyPref::Direct).await.unwrap());
+        assert!(!store.set_tool_sell_proxy("claude", "missing", &manual).await.unwrap());
+        let rows = store.list_tools().await.unwrap();
+        assert_eq!(rows[0].sell_proxy, ProxyPref::Direct);
+        assert_eq!(rows[1].sell_proxy, ProxyPref::Auto);
+    }
+
+    #[tokio::test]
+    async fn the_legacy_proxy_is_migrated_once_for_existing_accounts() {
+        use crate::http::ProxyPref;
+
+        let store = LocalStore::open_memory().await.unwrap();
+        sqlx::query("ALTER TABLE tools DROP COLUMN sell_proxy").execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO tools(provider,account_id,keychain_ref) VALUES('claude','legacy','ref')")
+            .execute(&store.pool).await.unwrap();
+        let proxy = "http://127.0.0.1:7890";
+        store.set_setting("upstream_proxy", proxy).await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.list_tools().await.unwrap()[0].sell_proxy, ProxyPref::Manual(proxy.into()));
+        store.set_setting("upstream_proxy", "off").await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.list_tools().await.unwrap()[0].sell_proxy, ProxyPref::Manual(proxy.into()));
+    }
 
     #[tokio::test]
     async fn schema_and_settings_roundtrip() {

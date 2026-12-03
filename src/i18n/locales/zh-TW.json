@@ -307,9 +307,22 @@
     "lanesHint": "市場最多同時向該帳號派發 {{n}} 個請求。想讓一個訂閱多賺就調高；上游開始限流就調低。",
     "signIn": {
       "title": "完成登入",
-      "cancel": "放棄這次登入",
-      "reopen": "重新開啟授權頁面",
+      "address": "授權位址",
+      "copy": "複製位址",
+      "open": "在瀏覽器開啟",
+      "copyFailed": "無法存取剪貼簿，請手動選取並複製位址。",
+      "close": "關閉",
+      "finishing": "正在完成登入…",
       "waiting": "仍在等待回呼——如果它自己回來了，這個視窗會自動關閉。"
+    },
+    "proxy": {
+      "title": "賣出代理",
+      "edit": "代理設定",
+      "scope": "僅用於此帳號的賣出請求。瀏覽器授權頁面使用瀏覽器自己的網路設定。",
+      "apply": "套用代理設定",
+      "applyHint": "套用後即可繼續授權。",
+      "saved": "已套用",
+      "save": "儲存代理設定"
     },
     "pasteHint": "已授權，但回呼頁面開不了？那個網址指向的是執行瀏覽器的這台機器，不是執行 Asale 的那台。從網址列複製過來貼到下面即可。",
     "pasteHintDesktop": "已授權，但遲遲沒跳回來？把瀏覽器網址列裡的回呼網址複製過來貼到下面，即可手動完成登入。",
@@ -1061,7 +1074,7 @@
     "daemonUnreachable": "無法連線守護行程：{{msg}}",
     "shellOnlyNote": "開機自啟與應用內更新由桌面殼提供；瀏覽器模式下請用系統工具（如 systemd）管理 asaled 服務。",
     "proxyTitle": "上游代理",
-    "proxyDesc": "Asale 存取 Claude / Codex / Gemini 官方介面時使用的代理。部分地區直連會被對方以 403 拒絕，導致權杖更新與直連模式失敗。此設定只影響服務商流量，不影響 Asale 自身通訊。",
+    "proxyDesc": "用於權杖更新、本機直連等服務商請求。各訂閱的賣出代理可在「賣出」頁面分別設定。",
     "proxyMode": "代理方式",
     "proxyModeAuto": "自動（跟隨環境變數與系統代理）",
     "proxyModeOff": "不使用代理（強制直連）",
@@ -1322,6 +1335,7 @@
     },
     "settings": {
       "invalidClientName": "名稱最多 100 個字元，且不能包含控制字元。",
+      "invalidProxyUrl": "請輸入有效的 HTTP、HTTPS 或 SOCKS5 代理位址。",
       "unknownProxyMode": "未知的代理模式：{{value}}。",
       "badConsumeMode": "模式必須是 direct、market 或 auto。"
     },

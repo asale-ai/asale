@@ -271,6 +271,8 @@ pub struct LeasedToken {
     pub account_id: String,
     /// Install-scoped opaque fingerprint, suitable for admin attribution.
     pub account_fingerprint: String,
+    /// Account route for this lease. Providers without an account may use the caller's client.
+    pub sell_proxy: Option<crate::http::ProxyPref>,
     /// The session id the upstream knows this account by, where clinging is
     /// part of the bargain. Only Claude uses it so far: the executor derives
     /// one stable id per serving account the first time it leases that
@@ -819,6 +821,9 @@ pub async fn execute(
         };
         let antigravity_subscription = provider == "antigravity" && custom.is_none();
         let gemini_subscription = matches!(provider.as_str(), "gemini" | "antigravity") && custom.is_none();
+        // Resolve the route after every lease, including failover to a different account.
+        let sale_http = lease.sell_proxy.as_ref().map(crate::http::for_sale);
+        let http = sale_http.as_ref().unwrap_or(http);
         let mut builder = http.request(method, &url);
         // A subscription request rebuilds Claude Code's own header identity below,
         // so the gateway's guesses at those names are dropped rather than sent
@@ -3411,6 +3416,46 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         assert_eq!(failed.lock().unwrap().as_slice(), ["acc-broke"], "and only the empty key is penalised");
     }
 
+    #[tokio::test]
+    async fn a_sale_resolves_the_proxy_again_when_switching_accounts() {
+        struct ProxiedAccounts {
+            accounts: TwoAccounts,
+            first: String,
+            second: String,
+        }
+        impl TokenProvider for ProxiedAccounts {
+            fn acquire(&self, provider: &str, model: &str) -> Option<LeasedToken> {
+                let mut lease = self.accounts.acquire(provider, model)?;
+                let address = if lease.account_id == "acc-broke" { &self.first } else { &self.second };
+                lease.sell_proxy = Some(crate::http::ProxyPref::Manual(address.clone()));
+                Some(lease)
+            }
+
+            fn has_alternate(&self, provider: &str, model: &str, except: &str) -> bool {
+                self.accounts.has_alternate(provider, model, except)
+            }
+
+            fn report(&self, provider: &str, account_id: &str, model: &str, outcome: TaskOutcome) {
+                self.accounts.report(provider, account_id, model, outcome);
+            }
+        }
+
+        let first = spawn_http_seq(vec![
+            "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: 57\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"This request requires more credits\"}}",
+        ]).await;
+        let second = spawn_http_seq(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"content\":[]}",
+        ]).await;
+        let failed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens = ProxiedAccounts { accounts: TwoAccounts { failed: failed.clone() }, first, second };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut request = req("http://sale-routing.invalid/", "custom", 0);
+        request.upstream.provider = "custom".into();
+        execute(&crate::http::build(None), &tokens, request, &tx, None, &test_verifier(), never_canceled()).await;
+        assert!(drain(&mut rx).iter().all(|f| f.msg_type != protocol::T_ERROR));
+        assert_eq!(failed.lock().unwrap().as_slice(), ["acc-broke"]);
+    }
+
     /// A buffered answer whose body stops arriving is this machine's connection
     /// breaking, not a verdict on the request — and nothing has reached the
     /// gateway yet, so the account beside it can serve the whole call over.
@@ -3967,6 +4012,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 token: "k".into(),
                 account_id: "dev@example.com".into(),
                 account_fingerprint: String::new(),
+                sell_proxy: None,
                 session_id: None,
                 upstream_account_id: self.0.map(String::from),
                 upstream_base: None,
@@ -4011,6 +4057,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 token: self.0.clone(),
                 account_id: "dev@example.com".into(),
                 account_fingerprint: String::new(),
+                sell_proxy: None,
                 session_id: None,
                 upstream_account_id: None,
                 upstream_base: None,
@@ -4077,6 +4124,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                     token: self.0.clone(),
                     account_id: "dev@example.com".into(),
                     account_fingerprint: String::new(),
+                    sell_proxy: None,
                     session_id: None,
                     upstream_account_id: Some("acc-stored".into()),
                 upstream_base: None,

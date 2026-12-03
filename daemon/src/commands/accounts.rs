@@ -404,6 +404,9 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
             obj.insert("window_used_percent".into(), json!(gate.as_ref().map(|(g, _)| g.used_percent)));
             let window_limit = tool.map_or(0, |t| t.sell_window_limit);
             obj.insert("sell_window_limit".into(), json!(window_limit));
+            if let Some(tool) = tool {
+                obj.insert("sell_proxy".into(), sell_proxy_json(&tool.sell_proxy));
+            }
             obj.insert("window_as_of".into(), json!(gate.as_ref().map(|(_, at)| *at)));
             obj.insert("window_reset_at".into(), json!(gate.as_ref().and_then(|(g, _)| g.window_reset_at)));
             obj.insert("window_key".into(), json!(gate.as_ref().map(|(g, _)| g.tightest.clone())));
@@ -428,6 +431,27 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
         out.push(row);
     }
     Ok(json!(out))
+}
+
+fn sell_proxy_json(pref: &asale_client_core::http::ProxyPref) -> Value {
+    json!({
+        "mode": pref.mode(),
+        "url": match pref {
+            asale_client_core::http::ProxyPref::Manual(url) => url.as_str(),
+            _ => "",
+        },
+    })
+}
+
+pub async fn set_account_sell_proxy(
+    state: &AppState, provider: String, account_id: String, mode: String, url: String,
+) -> R<Value> {
+    let pref = super::settings::parse_proxy_pref(&mode, &url)?;
+    if !state.store.set_tool_sell_proxy(&provider, &account_id, &pref).await.map_err(err)? {
+        return Err(cmd_err!("errors.common.notFound", "subscription account not found"));
+    }
+    publisher::rebuild_pool(&state.store, &state.pool).await;
+    Ok(sell_proxy_json(&pref))
 }
 
 /// Turn one account's sell switch on/off and set its selling terms: the daily

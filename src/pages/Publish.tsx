@@ -6,15 +6,16 @@ import {
   invoke, inTauri, realTauri, runOAuthFlow, submitOAuthCode, fmtTokens,
   isSignedOut, gotoSignIn, requireSignIn, DaemonError, toDaemonError,
   type AccountStatus, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
-  type SupplyTest,
+  type OAuthFlowStart, type SellProxy, type SupplyTest,
 } from "../lib";
 import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Empty, Mark, CopyChip, FoldToggle } from "../ui";
 import {
   IconTrash, IconShield, IconChip, IconRefresh, IconPlus, IconPencil, IconInfo,
-  IconZap, IconX, IconCheck, IconAlert, IconChevronDown,
+  IconZap, IconX, IconCheck, IconAlert, IconChevronDown, IconCopy, IconExternal, IconGlobe,
 } from "../icons";
 import { ModelMultiSelect, type ModelOption } from "../components/ModelPicker";
 import { errText } from "../errors";
+import { openExternal } from "../shell";
 import { formatAge } from "./Limits";
 import { formatExactReset } from "../lib/limit-pace";
 import {
@@ -885,105 +886,277 @@ function VerifyGateDialog({
   );
 }
 
-/**
- * Finishing a sign-in that needs the person, in front of them.
- *
- * Both interactive logins can stall in a place only the operator can clear: a
- * loopback callback that never arrived needs the address bar pasted back, and a
- * device-code flow needs a code read off this screen and confirmed in a browser.
- * Both used to render as a panel underneath the provider tiles — correct, and
- * routinely missed: re-authenticating from an account row deep in the list left
- * the box off-screen at the top of the page, and a login with an unnoticed next
- * step reads as a login that silently did nothing.
- *
- * So it is a dialog. The backdrop deliberately does not dismiss it — a stray
- * click landing on the page behind would throw away the one input that can
- * finish the login — and the explicit close is what abandons the attempt.
- */
-function SignInDialog({
-  provider, code, url, draft, onDraft, onSubmit, onClose,
-}: {
-  provider: string;
-  /** Device-code flow: the code to confirm, and where. Absent on a paste flow. */
-  code?: { code: string; url: string };
-  /** Paste flow: where the browser was sent, for the operator to recognise. */
-  url?: string;
-  draft: string;
-  onDraft: (v: string) => void;
-  onSubmit: () => void;
-  onClose: () => void;
+const DEFAULT_SELL_PROXY: SellProxy = { mode: "auto", url: "" };
+
+function SellProxyFields({ value, onChange, disabled }: {
+  value: SellProxy;
+  onChange: (value: SellProxy) => void;
+  disabled: boolean;
 }) {
   const { t } = useTranslation();
-  const input = useRef<HTMLInputElement>(null);
-  // The whole point is that the next step is unmissable, so the field it needs
-  // is focused rather than waiting to be found.
-  useEffect(() => { input.current?.focus(); }, []);
+  return (
+    <fieldset className="sell-proxy-fields" disabled={disabled}>
+      <legend>{t("publish.proxy.title")}</legend>
+      <div className="field">
+        <label htmlFor="sell-proxy-mode">{t("settings.proxyMode")}</label>
+        <select
+          id="sell-proxy-mode"
+          className="input"
+          value={value.mode}
+          onChange={(e) => onChange({ ...value, mode: e.target.value as SellProxy["mode"] })}
+        >
+          <option value="auto">{t("settings.proxyModeAuto")}</option>
+          <option value="off">{t("settings.proxyModeOff")}</option>
+          <option value="manual">{t("settings.proxyModeManual")}</option>
+        </select>
+        <div className="hint">{t("publish.proxy.scope")}</div>
+      </div>
+      {value.mode === "manual" && (
+        <div className="field">
+          <label htmlFor="sell-proxy-url">{t("settings.proxyUrl")}</label>
+          <input
+            id="sell-proxy-url"
+            className="input mono"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="http://127.0.0.1:7890"
+            value={value.url}
+            onChange={(e) => onChange({ ...value, url: e.target.value })}
+          />
+          <div className="hint">{t("settings.proxyUrlHint")}</div>
+        </div>
+      )}
+    </fieldset>
+  );
+}
+
+function SellProxyEditor({ initial, save, saveLabel, onDirty, children }: {
+  initial: SellProxy;
+  save: (value: SellProxy) => Promise<void>;
+  saveLabel: string;
+  onDirty?: (dirty: boolean) => void;
+  children?: React.ReactNode;
+}) {
+  const [draft, setDraft] = useState(initial);
+  const [saved, setSaved] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState(false);
+  const { t } = useTranslation();
+  const differs = (value: SellProxy) => value.mode !== saved.mode
+    || (value.mode === "manual" && value.url.trim() !== saved.url);
+  const dirty = differs(draft);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!dirty || busy) return;
+    setBusy(true);
+    setError("");
+    const value = { mode: draft.mode, url: draft.mode === "manual" ? draft.url.trim() : "" };
+    try {
+      await save(value);
+      setSaved(value);
+      setSuccess(true);
+      onDirty?.(false);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="sell-proxy-editor" onSubmit={submit}>
+      <SellProxyFields value={draft} disabled={busy} onChange={(value) => {
+        setDraft(value);
+        setError("");
+        setSuccess(false);
+        onDirty?.(differs(value));
+      }} />
+      <div className="btn-row">
+        <button className="btn ghost sm" type="submit" disabled={busy || !dirty || (draft.mode === "manual" && !draft.url.trim())}>
+          {saveLabel}
+        </button>
+        {success && <span className="pill on plain" role="status"><IconCheck />{t("publish.proxy.saved")}</span>}
+        {children}
+      </div>
+      <Err>{error}</Err>
+    </form>
+  );
+}
+
+function SignInDialog({ flow, initialProxy, onClose }: {
+  flow: OAuthFlowStart;
+  initialProxy: SellProxy;
+  onClose: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [closing, setClosing] = useState(false);
+  const address = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState("");
+  const [proxyDirty, setProxyDirty] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [urlError, setUrlError] = useState("");
+  const [pasteError, setPasteError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const device = flow.user_code !== undefined;
+
+  async function close() {
+    setClosing(true);
+    try {
+      await onClose();
+    } catch (e) {
+      setUrlError(errText(e));
+    } finally {
+      setClosing(false);
+    }
+  }
+
+  async function copyAddress() {
+    setUrlError("");
+    try {
+      await navigator.clipboard.writeText(flow.auth_url);
+      setCopied(true);
+    } catch {
+      address.current?.focus();
+      address.current?.select();
+      try {
+        if (document.execCommand("copy")) {
+          setCopied(true);
+          return;
+        }
+      } catch { /* The selected address can still be copied manually. */ }
+      setUrlError(t("publish.signIn.copyFailed"));
+    }
+  }
+
+  async function openAddress() {
+    setUrlError("");
+    try {
+      await openExternal(flow.auth_url);
+    } catch (e) {
+      setUrlError(errText(e));
+    }
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!draft.trim() || proxyDirty || submitting || submitted) return;
+    setSubmitting(true);
+    setPasteError("");
+    try {
+      await submitOAuthCode(flow.flow_id, draft.trim());
+      setSubmitted(true);
+      setDraft("");
+    } catch (e) {
+      setPasteError(errText(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   return (
     <div className="modal-backdrop">
-      <div className="modal signin-modal" role="dialog" aria-modal="true">
+      <div className="modal signin-modal" role="dialog" aria-modal="true" aria-labelledby="sell-signin-title">
         <div className="modal-head">
-          <span className="pick-ico"><Mark id={provider} /></span>
-          <h3>{t("publish.signIn.title")}</h3>
-          <button type="button" className="modal-x" onClick={onClose} aria-label={t("publish.signIn.cancel")}>
-            <IconX />
-          </button>
+          <span className="pick-ico"><Mark id={flow.provider} /></span>
+          <h3 id="sell-signin-title">{t("publish.signIn.title")}</h3>
+          <button type="button" className="modal-x" onClick={close} disabled={closing} aria-label={t("publish.signIn.close")}><IconX /></button>
         </div>
         <div className="signin-body">
-          {code ? (
+          <div className="field">
+            <label htmlFor="sell-auth-url">{t("publish.signIn.address")}</label>
+            <input id="sell-auth-url" ref={address} className="input mono" value={flow.auth_url} readOnly onFocus={(e) => e.target.select()} />
+            <div className="btn-row">
+              <button type="button" className="btn ghost sm" onClick={copyAddress} disabled={proxyDirty}>
+                {copied ? <IconCheck /> : <IconCopy />}
+                {t(copied ? "common.copied" : "publish.signIn.copy")}
+              </button>
+              <button type="button" className="btn sm" onClick={openAddress} disabled={proxyDirty}>
+                <IconExternal />{t("publish.signIn.open")}
+              </button>
+            </div>
+            <Err>{urlError}</Err>
+          </div>
+          <SellProxyEditor
+            initial={initialProxy}
+            onDirty={setProxyDirty}
+            saveLabel={t("publish.proxy.apply")}
+            save={async (value) => { await invoke("set_oauth_sell_proxy", { flowId: flow.flow_id, ...value }); }}
+          >
+            {proxyDirty && <span className="hint">{t("publish.proxy.applyHint")}</span>}
+          </SellProxyEditor>
+          {device ? (
             <>
-              <div className="callout info">
-                <IconInfo />
-                <span>
-                  {t("publish.deviceHint")}{" "}
-                  <a href={code.url} target="_blank" rel="noreferrer">{code.url}</a>
-                </span>
-              </div>
-              {code.code && (
+              <div className="callout info"><IconInfo /><span>{t("publish.deviceHint")}</span></div>
+              {flow.user_code && (
                 <div className="devicecode">
                   <span className="devicecode-label">{t("publish.deviceCode")}</span>
-                  <CopyChip value={code.code} />
+                  <CopyChip value={flow.user_code} />
                 </div>
               )}
               <p className="muted">{t("publish.deviceWaiting")}</p>
             </>
           ) : (
             <>
-              <div className="callout info">
-                <IconInfo />
-                <span>{t(realTauri ? "publish.pasteHintDesktop" : "publish.pasteHint")}</span>
-              </div>
-              {/* Where the browser was sent. On the desktop it opened by
-                  itself and may have been closed by accident; in a browser tab
-                  it can simply be reopened. Either way the login is only
-                  finishable by someone who can get back to it. */}
-              {url && (
-                <p className="muted signin-authurl">
-                  <a href={url} target="_blank" rel="noreferrer">{t("publish.signIn.reopen")}</a>
-                </p>
-              )}
-              <div className="field">
+              <div className="callout info"><IconInfo /><span>{t(realTauri ? "publish.pasteHintDesktop" : "publish.pasteHint")}</span></div>
+              <form className="field" onSubmit={submit}>
                 <label htmlFor="oauthpaste">{t("publish.pasteLabel")}</label>
                 <div className="paste-row">
                   <input
                     id="oauthpaste"
-                    ref={input}
                     className="input mono"
                     autoComplete="off"
                     spellCheck={false}
                     value={draft}
                     placeholder={t("publish.pastePlaceholder")}
-                    onChange={(e) => onDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && draft.trim()) onSubmit(); }}
+                    onChange={(e) => setDraft(e.target.value)}
+                    disabled={submitting || submitted}
                   />
-                  <button className="btn" onClick={onSubmit} disabled={!draft.trim()}>
+                  <button className="btn" type="submit" disabled={!draft.trim() || proxyDirty || submitting || submitted}>
                     {t("publish.pasteSubmit")}
                   </button>
                 </div>
-              </div>
-              <p className="muted">{t("publish.signIn.waiting")}</p>
+                <Err>{pasteError}</Err>
+              </form>
+              <p className="muted" role="status">{t(submitted ? "publish.signIn.finishing" : "publish.signIn.waiting")}</p>
             </>
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AccountProxyDialog({ account, onSave, onClose }: {
+  account: AccountStatus;
+  onSave: (value: SellProxy) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="modal-backdrop">
+      <div className="modal signin-modal" role="dialog" aria-modal="true" aria-labelledby="sell-proxy-title">
+        <div className="modal-head">
+          <span className="pick-ico"><Mark id={account.provider} /></span>
+          <h3 id="sell-proxy-title">{t("publish.proxy.edit")}</h3>
+          <button type="button" className="modal-x" onClick={onClose} aria-label={t("publish.signIn.close")}><IconX /></button>
+        </div>
+        <div className="signin-body">
+          <p className="muted">{account.account_id}</p>
+          <SellProxyEditor
+            initial={account.sell_proxy ?? DEFAULT_SELL_PROXY}
+            saveLabel={t("publish.proxy.save")}
+            save={async (value) => {
+              const saved = await invoke<SellProxy>("set_account_sell_proxy", {
+                provider: account.provider, accountId: account.account_id, ...value,
+              });
+              onSave(saved);
+              onClose();
+            }}
+          />
         </div>
       </div>
     </div>
@@ -1115,15 +1288,9 @@ export function Publish() {
    *  id the board does not carry still appears, under its bare id. */
   const [marketModels, setMarketModels] = useState<Record<string, { vendor: string; label: string }>>({});
 
-  // The code a device-code login is waiting on, shown until it completes.
-  const [deviceCode, setDeviceCode] = useState<{ provider: string; code: string; url: string } | null>(null);
-  /** The in-flight loopback login, so its code can be pasted back when the
-   *  callback lands on a machine that is not the daemon's. `authUrl` is kept
-   *  beside it because a browser tab closed by accident is the ordinary way
-   *  this flow stalls, and reopening it is the fix. */
-  const [pasteFlow, setPasteFlow] =
-    useState<{ provider: string; flowId: string; authUrl: string } | null>(null);
-  const [pasteDraft, setPasteDraft] = useState("");
+  const [signIn, setSignIn] = useState<{ flow: OAuthFlowStart; proxy: SellProxy } | null>(null);
+  const closingSignIn = useRef<Promise<{ canceled: boolean }> | null>(null);
+  const [proxyAccount, setProxyAccount] = useState<AccountStatus | null>(null);
 
   /** What this account may connect, as the daemon last answered. Not a
    *  compiled-in list: which credential families a login is entitled to is the
@@ -1347,7 +1514,7 @@ export function Publish() {
   useEffect(() => {
     if (!verification?.enabled || autoPrompted.current) return;
     // Something else already has the screen; try again on the next poll.
-    if (gate || testing || deviceCode || pasteFlow) return;
+    if (gate || testing || busy || signIn || proxyAccount) return;
     // Including a half-finished edit. These polls tick every four seconds, and
     // a modal landing on top of a number somebody is typing loses the number.
     if (limitEditing || windowLimitEdit || bandEditing || slotsEditing) return;
@@ -1364,7 +1531,7 @@ export function Publish() {
     });
     if (waiting) openGate(keyOf(waiting));
   }, [
-    accounts, lanes, verification, gate, testing, deviceCode, pasteFlow,
+    accounts, lanes, verification, gate, testing, busy, signIn, proxyAccount,
     limitEditing, windowLimitEdit, bandEditing, slotsEditing, openGate,
   ]);
 
@@ -1544,47 +1711,31 @@ export function Publish() {
     setLimitEditing(k);
   }
 
-  async function connect(provider: string) {
-    setErr(""); setMsg(""); setBusy(true); setPasteDraft("");
+  async function connect(provider: string, device = false, proxy = DEFAULT_SELL_PROXY) {
+    setErr(""); setMsg(""); setBusy(true);
     try {
-      // Two-step: the daemon opens/returns the authorize URL, we poll for the
-      // loopback callback + token exchange to finish.
       const r = await runOAuthFlow<{ account_id: string }>(
-        "oauth_login",
+        device ? "oauth_device_login" : "oauth_login",
         { provider },
-        (start) => setPasteFlow({ provider, flowId: start.flow_id, authUrl: start.auth_url }),
+        (flow) => setSignIn({ flow, proxy }),
       );
       setMsg(t("publish.connected", { provider, account: r.account_id }));
       loadAccounts();
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); setPasteFlow(null); }
+    } catch (e) {
+      const canceled = await closingSignIn.current?.then((r) => r.canceled, () => false);
+      if (!canceled) setErr(errText(e));
+    } finally {
+      closingSignIn.current = null;
+      setBusy(false);
+      setSignIn(null);
+    }
   }
 
-  /** Finish a login whose callback never arrived, from what the user copied out
-   *  of the browser's address bar. The daemon takes it from there — the poll in
-   *  `connect` above is still running and picks up the result. */
-  async function submitPastedCode() {
-    if (!pasteFlow || !pasteDraft.trim()) return;
-    setErr("");
-    try {
-      await submitOAuthCode(pasteFlow.flowId, pasteDraft.trim());
-      setPasteDraft("");
-    } catch (e) { setErr(errText(e)); }
-  }
-
-  /** Device-code login. Identical two-step flow, except the user confirms a
-   *  short code rather than being redirected back — so the code has to stay on
-   *  screen for the whole wait, not just be opened and forgotten. */
-  async function connectDevice(provider: string) {
-    setErr(""); setMsg(""); setBusy(true); setDeviceCode(null);
-    try {
-      const r = await runOAuthFlow<{ account_id: string }>(
-        "oauth_device_login",
-        { provider },
-        (start) => setDeviceCode({ provider, code: start.user_code ?? "", url: start.auth_url }),
-      );
-      setMsg(t("publish.connected", { provider, account: r.account_id }));
-      loadAccounts();
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); setDeviceCode(null); }
+  async function closeSignIn(flowId: string) {
+    const cancel = invoke<{ canceled: boolean }>("cancel_sell_oauth", { flowId });
+    closingSignIn.current = cancel;
+    await cancel;
+    setSignIn((current) => current?.flow.flow_id === flowId ? null : current);
   }
 
   /** Whether this family can be signed in to again from here. Everything drawn
@@ -1606,8 +1757,9 @@ export function Publish() {
    *  not survive a restart. */
   function reconnect(a: AccountStatus) {
     const cred = ALL_PROVIDERS.find((p) => p.id === a.provider)?.credential;
-    if (cred === "oauth") return void connect(a.provider);
-    if (cred === "device_flow") return void connectDevice(a.provider);
+    if (cred === "oauth" || cred === "device_flow") {
+      return void connect(a.provider, cred === "device_flow", a.sell_proxy ?? DEFAULT_SELL_PROXY);
+    }
     // Key families: the form lives in the connect card above this one, so the
     // button has to bring it into view as well as open it. A family that
     // arrived as a described form goes back through *that* form rather than the
@@ -1769,8 +1921,8 @@ export function Publish() {
         {offered(DEVICE_PROVIDERS).map((p) => (
           <button
             key={p.id}
-            className={`pick ${deviceCode?.provider === p.id ? "active" : ""}`}
-            onClick={() => connectDevice(p.id)}
+            className={`pick ${signIn?.flow.provider === p.id ? "active" : ""}`}
+            onClick={() => connect(p.id, true)}
             disabled={busy || !inTauri}
           >
             <span className="pick-ico"><Mark id={p.id} /></span>
@@ -2088,6 +2240,16 @@ export function Publish() {
                         aria-label={t("publish.reconnect")}
                       >
                         <IconRefresh />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        onClick={() => setProxyAccount(a)}
+                        disabled={!inTauri || busy}
+                        title={t("publish.proxy.edit")}
+                        aria-label={t("publish.proxy.edit")}
+                      >
+                        <IconGlobe />
                       </button>
                       <button className="icon-btn ghost-danger" onClick={() => removeAccount(a)} title={t("publish.remove")}>
                         <IconTrash />
@@ -2582,22 +2744,22 @@ export function Publish() {
         />
       )}
 
-      {/* Rendered here, beside the other dialogs, rather than inside the
-          connect panel it used to live in: the flow it belongs to can be
-          started from an account row far down the page, and a panel the page
-          never scrolls to is a step nobody takes. */}
-      {(pasteFlow || deviceCode) && (
+      {signIn && (
         <SignInDialog
-          provider={(deviceCode ?? pasteFlow)!.provider}
-          code={deviceCode ? { code: deviceCode.code, url: deviceCode.url } : undefined}
-          url={pasteFlow?.authUrl}
-          draft={pasteDraft}
-          onDraft={setPasteDraft}
-          onSubmit={submitPastedCode}
-          // Abandoning the attempt. The poll behind it is still running and
-          // will report whatever it ends up with — a login that completes in
-          // the browser after this is closed still lands.
-          onClose={() => { setPasteFlow(null); setDeviceCode(null); }}
+          key={signIn.flow.flow_id}
+          flow={signIn.flow}
+          initialProxy={signIn.proxy}
+          onClose={() => closeSignIn(signIn.flow.flow_id)}
+        />
+      )}
+      {proxyAccount && (
+        <AccountProxyDialog
+          account={proxyAccount}
+          onClose={() => setProxyAccount(null)}
+          onSave={(value) => {
+            setAccounts((list) => list.map((a) => keyOf(a) === keyOf(proxyAccount) ? { ...a, sell_proxy: value } : a));
+            loadAccounts();
+          }}
         />
       )}
     </div>

@@ -266,10 +266,9 @@ export interface OAuthFlowStart {
 }
 
 /**
- * Run a browser OAuth flow end to end. The daemon starts the loopback
- * callback and returns the authorize URL; in the desktop shell the daemon
- * opens the system browser itself (`openLocal`), in a plain browser we open
- * a new tab. Then poll until the callback + token exchange finish.
+ * Get the authorization URL and poll until authorization finishes.
+ * Platform sign-in opens the browser automatically. The Sell page presents
+ * the URL in its sign-in dialog.
  */
 export async function runOAuthFlow<T = unknown>(
   cmd: "oauth_login" | "oauth_device_login" | "platform_oauth_login",
@@ -279,9 +278,10 @@ export async function runOAuthFlow<T = unknown>(
    *  this screen and confirms it in the browser. */
   onStart?: (start: OAuthFlowStart) => void,
 ): Promise<T> {
-  const start = await invoke<OAuthFlowStart>(cmd, { ...args, openLocal: realTauri });
+  const autoOpen = cmd === "platform_oauth_login";
+  const start = await invoke<OAuthFlowStart>(cmd, { ...args, openLocal: autoOpen && realTauri });
   onStart?.(start);
-  if (!realTauri) {
+  if (autoOpen && !realTauri) {
     window.open(start.auth_url, "_blank", "noopener");
   }
   const deadline = Date.now() + 300_000;
@@ -634,7 +634,13 @@ export interface SupplyTest {
   error?: { error?: string; key?: string; params?: Record<string, string | number | boolean> };
 }
 
+export interface SellProxy {
+  mode: "auto" | "off" | "manual";
+  url: string;
+}
+
 export interface AccountStatus {
+  sell_proxy?: SellProxy;
   login_expired?: boolean;
   provider: string;
   account_id: string;

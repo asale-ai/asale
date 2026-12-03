@@ -24,7 +24,8 @@
 //! Both exclude loopback unconditionally. Left to itself reqwest sends even
 //! `127.0.0.1` through `http_proxy`, which is never what anyone means.
 
-use std::sync::RwLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 /// Explicit upstream proxy override, e.g. `http://127.0.0.1:7890`. The values
@@ -103,6 +104,8 @@ static SYSTEM: RwLock<Option<Option<String>>> = RwLock::new(None);
 /// Cached clients, each tagged with the proxy it was built for so a preference
 /// change rebuilds instead of serving a stale route.
 static UPSTREAM: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
+type SaleClients = HashMap<Option<String>, reqwest::Client>;
+static SALE: LazyLock<RwLock<SaleClients>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 static PLAIN: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
 
 /// Apply a preference (the daemon calls this at startup and on every save).
@@ -181,6 +184,25 @@ pub fn upstream() -> reqwest::Client {
     cached(&UPSTREAM, upstream_proxy(), false)
 }
 
+/// Choose the upstream client for a market lease. Explicit account settings
+/// apply independently, while Auto uses the environment and OS proxy.
+pub fn for_sale(pref: &ProxyPref) -> reqwest::Client {
+    let proxy = match pref {
+        ProxyPref::Auto => ambient_proxy(),
+        ProxyPref::Direct => None,
+        ProxyPref::Manual(url) => Some(url.clone()),
+    };
+    if let Some(client) = SALE.read().unwrap().get(&proxy) {
+        return client.clone();
+    }
+    let mut clients = SALE.write().unwrap();
+    // Bound the number of retained clients when an operator rotates proxy URLs.
+    if clients.len() >= 32 && !clients.contains_key(&proxy) {
+        clients.clear();
+    }
+    clients.entry(proxy).or_insert_with_key(|url| build(url.as_deref())).clone()
+}
+
 /// The shared client for asale's own server and loopback services.
 pub fn plain() -> reqwest::Client {
     cached(&PLAIN, plain_proxy(), true)
@@ -230,7 +252,7 @@ fn build_inner(proxy: Option<&str>, identify_to_asale: bool) -> reqwest::Client 
             Ok(p) => b = b.proxy(p.no_proxy(no_proxy())),
             // A bad proxy string must not take the daemon down: fall back to
             // direct and say so, since that is the state that then fails.
-            Err(e) => tracing::warn!("ignoring invalid proxy {url:?}: {e}"),
+            Err(_) => tracing::warn!("ignoring an invalid proxy address"),
         }
     }
     b.build().unwrap_or_else(|e| {
@@ -250,7 +272,7 @@ pub fn validate(url: &str) -> Result<(), String> {
     if !url.contains("://") || !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
         return Err("proxy address must start with http://, https:// or socks5://".into());
     }
-    reqwest::Proxy::all(url).map(|_| ()).map_err(|e| e.to_string())
+    reqwest::Proxy::all(url).map(|_| ()).map_err(|_| "proxy address is invalid".into())
 }
 
 /// Loopback plus whatever the environment excludes.

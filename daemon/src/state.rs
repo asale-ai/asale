@@ -15,6 +15,11 @@ use tokio::task::JoinHandle;
 #[derive(Clone)]
 pub enum FlowStatus {
     Pending,
+    PendingSell {
+        proxy: Option<asale_client_core::http::ProxyPref>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    },
+    Saving,
     Done(serde_json::Value),
     /// Keeps the failure's translation key, not just its English text — the
     /// frontend renders an async flow's error the same way it renders a

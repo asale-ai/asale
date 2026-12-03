@@ -165,15 +165,15 @@ pub fn proxy_settings() -> Value {
     })
 }
 
-/// Persist a proxy preference and apply it immediately — no restart, because a
-/// user fixing a blocked connection should not have to guess whether it took.
-pub async fn set_proxy_settings(state: &AppState, mode: String, url: String) -> R<Value> {
-    let pref = match mode.as_str() {
+pub(crate) fn parse_proxy_pref(mode: &str, url: &str) -> R<http::ProxyPref> {
+    Ok(match mode {
         "auto" => http::ProxyPref::Auto,
         "off" => http::ProxyPref::Direct,
         "manual" => {
             let url = url.trim().to_string();
-            http::validate(&url)?;
+            http::validate(&url).map_err(|_| cmd_err!(
+                "errors.settings.invalidProxyUrl", "Enter a valid HTTP, HTTPS or SOCKS5 proxy address."
+            ))?;
             http::ProxyPref::Manual(url)
         }
         other => {
@@ -183,10 +183,16 @@ pub async fn set_proxy_settings(state: &AppState, mode: String, url: String) -> 
                 value = other
             ))
         }
-    };
+    })
+}
+
+/// Persist and apply the preference for non-market provider traffic.
+pub async fn set_proxy_settings(state: &AppState, mode: String, url: String) -> R<Value> {
+    let pref = parse_proxy_pref(&mode, &url)?;
     state.store.set_setting(PROXY_KEY, &pref.to_setting()).await.map_err(err)?;
+    let pref_mode = pref.mode();
     http::set_preference(pref);
-    tracing::info!("upstream proxy set to {:?}", http::upstream_proxy());
+    tracing::info!(mode = pref_mode, "upstream proxy preference changed");
     Ok(proxy_settings())
 }
 

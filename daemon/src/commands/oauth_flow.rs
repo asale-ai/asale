@@ -6,9 +6,10 @@ use crate::keychain;
 use crate::oauth;
 use crate::publisher;
 use crate::state::{AppState, FlowStatus};
-use asale_client_core::{cli_import, device_flow, Provider};
+use asale_client_core::{cli_import, device_flow, http::ProxyPref, Provider};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio::sync::watch;
 use super::sell::{accounts_changed, credential_replaced};
 use super::server_client::{finish_auth, resp_json};
 use super::{CmdError, R, err, err_keyed, now_secs};
@@ -24,7 +25,7 @@ pub async fn oauth_result(state: &AppState, flow_id: String) -> R<Value> {
     let mut flows = state.oauth_flows.write().await;
     match flows.get(&flow_id) {
         None => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
-        Some(FlowStatus::Pending) => Ok(json!({ "status": "pending" })),
+        Some(FlowStatus::Pending | FlowStatus::PendingSell { .. } | FlowStatus::Saving) => Ok(json!({ "status": "pending" })),
         Some(FlowStatus::Done(v)) => {
             let v = v.clone();
             flows.remove(&flow_id);
@@ -56,6 +57,57 @@ pub(crate) fn open_local_browser(url: &str) {
     let _ = open::that_detached(url);
 }
 
+/// Stage a selling preference before the provider account is known.
+pub async fn set_oauth_sell_proxy(state: &AppState, flow_id: String, mode: String, url: String) -> R<Value> {
+    let pref = super::settings::parse_proxy_pref(&mode, &url)?;
+    let mut flows = state.oauth_flows.write().await;
+    match flows.get_mut(&flow_id) {
+        Some(FlowStatus::PendingSell { proxy, .. }) => {
+            *proxy = Some(pref);
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
+    }
+}
+
+/// Stop a sell login that has not begun persisting its credentials.
+pub async fn cancel_sell_oauth(state: &AppState, flow_id: String) -> R<Value> {
+    let pending = {
+        let mut flows = state.oauth_flows.write().await;
+        if !matches!(flows.get(&flow_id), Some(FlowStatus::PendingSell { .. })) {
+            return Ok(json!({ "canceled": false }));
+        }
+        flows.remove(&flow_id)
+    };
+    if let Some(FlowStatus::PendingSell { cancel, .. }) = pending {
+        let _ = cancel.send(true);
+        cancel.closed().await;
+    }
+    Ok(json!({ "canceled": true }))
+}
+
+async fn take_sell_proxy(state: &AppState, flow_id: &str) -> R<Option<ProxyPref>> {
+    let mut flows = state.oauth_flows.write().await;
+    match flows.get_mut(flow_id) {
+        Some(entry @ FlowStatus::PendingSell { .. }) => {
+            let FlowStatus::PendingSell { proxy, .. } = std::mem::replace(entry, FlowStatus::Saving) else {
+                unreachable!();
+            };
+            Ok(proxy)
+        }
+        _ => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
+    }
+}
+
+async fn finish_sell_flow(state: &AppState, flow_id: &str, result: R<Value>) {
+    if let Some(status) = state.oauth_flows.write().await.get_mut(flow_id) {
+        *status = match result {
+            Ok(value) => FlowStatus::Done(value),
+            Err(error) => FlowStatus::Failed(error),
+        };
+    }
+}
+
 /// Begin an OAuth login for a provider. Starts the loopback callback listener,
 /// returns `{flow_id, auth_url}` right away, and finishes the exchange in the
 /// background; the frontend polls `oauth_result`. `open_local=true` also opens
@@ -79,7 +131,8 @@ pub async fn oauth_login(state: &Arc<AppState>, provider: String, open_local: bo
     })?;
     let (url, fut) = oauth::begin(&p).await.map_err(err)?;
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
-    flow_set(state, &flow_id, FlowStatus::Pending).await;
+    let (cancel, mut canceled) = watch::channel(false);
+    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy: None, cancel }).await;
     // Taken before the future is moved into the task below; this is what
     // `oauth_submit_code` needs when the callback cannot be reached.
     state.oauth_submitters.write().await.insert(flow_id.clone(), fut.submitter());
@@ -92,12 +145,20 @@ pub async fn oauth_login(state: &Arc<AppState>, provider: String, open_local: bo
     let fid = flow_id.clone();
     let prov = provider.clone();
     tokio::spawn(async move {
-        let outcome = finish_provider_oauth(&st, &p, &prov, fut).await;
+        let code = tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_secs(300), fut.wait()) => {
+                result.map_err(|_| cmd_err!("errors.oauth.timedOut", "authorization timed out"))
+                    .and_then(|code| code.map_err(err))
+            }
+            _ = canceled.changed() => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
+        };
         st.oauth_submitters.write().await.remove(&fid);
-        match outcome {
-            Ok(v) => flow_set(&st, &fid, FlowStatus::Done(v)).await,
-            Err(e) => flow_set(&st, &fid, FlowStatus::Failed(e)).await,
-        }
+        drop(canceled);
+        let outcome = match code {
+            Ok(code) => finish_provider_oauth(&st, &fid, &p, &prov, code).await,
+            Err(error) => Err(error),
+        };
+        finish_sell_flow(&st, &fid, outcome).await;
     });
 
     Ok(json!({ "flow_id": flow_id, "auth_url": url, "provider": provider }))
@@ -135,16 +196,13 @@ pub async fn oauth_submit_code(state: &Arc<AppState>, flow_id: String, input: St
 }
 
 /// Wait for the provider callback, exchange the code, persist tokens + tool row.
-pub(crate) async fn finish_provider_oauth(
+async fn finish_provider_oauth(
     state: &Arc<AppState>,
+    flow_id: &str,
     p: &oauth::OAuthProvider,
     provider: &str,
-    fut: oauth::AuthCodeFuture,
+    code: oauth::AuthCode,
 ) -> R<Value> {
-    let code = tokio::time::timeout(std::time::Duration::from_secs(300), fut.wait())
-        .await
-        .map_err(|_| "authorization timed out".to_string())?
-        .map_err(err)?;
     let mut tokens = oauth::exchange(p, &code).await.map_err(err)?;
     if provider == "antigravity" {
         let access = tokens["access_token"].as_str().filter(|s| !s.is_empty())
@@ -215,6 +273,7 @@ pub(crate) async fn finish_provider_oauth(
         Some(asale_client_core::antigravity::discover(&asale_client_core::http::upstream(), access).await.map_err(err)?)
     } else { None };
 
+    let proxy = take_sell_proxy(state, flow_id).await?;
     // Persist tokens in the secret store; the store only holds references (§3.4).
     keychain::set(&keychain::token_ref(provider, &account_id), access).map_err(err)?;
     if let Some(refresh) = tokens["refresh_token"].as_str() {
@@ -228,7 +287,9 @@ pub(crate) async fn finish_provider_oauth(
     // resulting refresh token — no rotation conflict with a local CLI (§4).
     state
         .store
-        .upsert_tool(provider, &account_id, &keychain::token_ref(provider, &account_id), &["oauth"], "oauth")
+        .upsert_tool_with_sell_proxy(
+            provider, &account_id, &keychain::token_ref(provider, &account_id), &["oauth"], "oauth", proxy.as_ref(),
+        )
         .await
         .map_err(err)?;
     if let Some(account) = antigravity {
@@ -518,7 +579,8 @@ pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_lo
 
     let code = device_flow::begin(p).await.map_err(err_keyed)?;
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
-    flow_set(state, &flow_id, FlowStatus::Pending).await;
+    let (cancel, mut canceled) = watch::channel(false);
+    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy: None, cancel }).await;
 
     // Read out what the user has to see before the polling task takes the code.
     let auth_url = code.verification_uri.clone();
@@ -533,11 +595,16 @@ pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_lo
     let fid = flow_id.clone();
     let prov = provider.clone();
     tokio::spawn(async move {
-        let outcome = finish_device_login(&st, p, &prov, code).await;
-        match outcome {
-            Ok(v) => flow_set(&st, &fid, FlowStatus::Done(v)).await,
-            Err(e) => flow_set(&st, &fid, FlowStatus::Failed(e)).await,
-        }
+        let tokens = tokio::select! {
+            result = device_flow::poll(p, &code) => result.map_err(err_keyed),
+            _ = canceled.changed() => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
+        };
+        drop(canceled);
+        let outcome = match tokens {
+            Ok(tokens) => finish_device_login(&st, &fid, &prov, tokens).await,
+            Err(error) => Err(error),
+        };
+        finish_sell_flow(&st, &fid, outcome).await;
     });
 
     Ok(json!({
@@ -556,12 +623,10 @@ pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_lo
 /// `oauth` and no shared-rotation warning applies.
 async fn finish_device_login(
     state: &AppState,
-    p: Provider,
+    flow_id: &str,
     provider: &str,
-    code: device_flow::DeviceCode,
+    tokens: device_flow::DeviceTokens,
 ) -> R<Value> {
-    let tokens = device_flow::poll(p, &code).await.map_err(err_keyed)?;
-
     // An OIDC id_token names the account; Kimi issues none, so those accounts
     // fall back to a digest of the refresh token — stable across refreshes and
     // distinct per login, the same rule the CLI import uses.
@@ -590,6 +655,7 @@ async fn finish_device_login(
             format!("{provider}-{}", cli_import::token_fingerprint(&cred))
         });
 
+    let proxy = take_sell_proxy(state, flow_id).await?;
     keychain::set(&keychain::token_ref(provider, &account_id), &tokens.access_token).map_err(err)?;
     if let Some(refresh) = &tokens.refresh_token {
         keychain::set(&keychain::refresh_ref(provider, &account_id), refresh).map_err(err)?;
@@ -603,7 +669,9 @@ async fn finish_device_login(
     }
     state
         .store
-        .upsert_tool(provider, &account_id, &keychain::token_ref(provider, &account_id), &["oauth"], "oauth")
+        .upsert_tool_with_sell_proxy(
+            provider, &account_id, &keychain::token_ref(provider, &account_id), &["oauth"], "oauth", proxy.as_ref(),
+        )
         .await
         .map_err(err)?;
     credential_replaced(state, provider, &account_id).await;

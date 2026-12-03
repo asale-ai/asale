@@ -327,7 +327,7 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
     // until a request actually carries a code — a browser will happily spend
     // the first connection on a favicon or a probe, and taking that one as
     // "the callback" would fail the login with an empty code.
-    tokio::spawn(async move {
+    let listen = async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
             let accepted = match &listener_v6 {
@@ -368,11 +368,14 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
             }
             break;
         }
-    });
+    };
 
     Ok((
         url,
-        AuthCodeFuture { rx, redirect_uri: redirect2, verifier, submitter: CodeSubmitter(tx2, state2.clone()), state: state2 },
+        AuthCodeFuture {
+            rx, redirect_uri: redirect2, verifier, state: state2.clone(),
+            submitter: CodeSubmitter(tx2, state2), listen: Box::pin(listen),
+        },
     ))
 }
 
@@ -383,6 +386,9 @@ pub struct AuthCodeFuture {
     verifier: String,
     state: String,
     submitter: CodeSubmitter,
+    // Owned by the login: pasting a code, timing out or closing the dialog
+    // all release the callback port when the wait ends.
+    listen: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 }
 
 impl AuthCodeFuture {
@@ -393,8 +399,12 @@ impl AuthCodeFuture {
         self.submitter.clone()
     }
 
-    pub async fn wait(self) -> anyhow::Result<AuthCode> {
-        let (code, echoed_state) = self.rx.await.map_err(|_| anyhow::anyhow!("callback closed"))?;
+    pub async fn wait(mut self) -> anyhow::Result<AuthCode> {
+        let result = tokio::select! {
+            result = &mut self.rx => result.ok(),
+            _ = self.listen => self.rx.try_recv().ok(),
+        };
+        let (code, echoed_state) = result.ok_or_else(|| anyhow::anyhow!("callback closed"))?;
         if code.is_empty() {
             anyhow::bail!("no code in callback");
         }
@@ -778,6 +788,7 @@ mod tests {
                 redirect_uri: "http://localhost:1/callback".into(),
                 verifier: "verifier".into(),
                 state: state.into(),
+                listen: Box::pin(std::future::pending()),
                 // Unused here: these cases drive the callback half directly.
                 submitter: CodeSubmitter(Arc::new(std::sync::Mutex::new(None)), state.into()),
             };

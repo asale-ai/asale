@@ -307,9 +307,22 @@
     "lanesHint": "市场最多同时向该账号派发 {{n}} 个请求。想让一个订阅多赚就调高；上游开始限流就调低。",
     "signIn": {
       "title": "完成登录",
-      "cancel": "放弃这次登录",
-      "reopen": "重新打开授权页面",
+      "address": "授权地址",
+      "copy": "复制地址",
+      "open": "在浏览器打开",
+      "copyFailed": "无法访问剪贴板，请手动选中并复制地址。",
+      "close": "关闭",
+      "finishing": "正在完成登录…",
       "waiting": "仍在等待回调——如果它自己回来了，这个窗口会自动关闭。"
+    },
+    "proxy": {
+      "title": "卖出代理",
+      "edit": "代理设置",
+      "scope": "仅用于该账号的卖出请求。浏览器授权页面使用浏览器自己的网络设置。",
+      "apply": "应用代理设置",
+      "applyHint": "应用后即可继续授权。",
+      "saved": "已应用",
+      "save": "保存代理设置"
     },
     "pasteHint": "已授权，但回调页面打不开？那个地址指向的是运行浏览器的这台机器，不是运行 Asale 的那台。从地址栏复制过来粘贴到下面即可。",
     "pasteHintDesktop": "已授权，但迟迟没跳回来？把浏览器地址栏里的回调地址复制过来粘贴到下面，即可手动完成登录。",
@@ -1061,7 +1074,7 @@
     "daemonUnreachable": "无法连接守护进程：{{msg}}",
     "shellOnlyNote": "开机自启与应用内更新由桌面壳提供；浏览器模式下请用系统工具（如 systemd）管理 asaled 服务。",
     "proxyTitle": "上游代理",
-    "proxyDesc": "Asale 访问 Claude / Codex / Gemini 官方接口时使用的代理。部分地区直连会被对方以 403 拒绝，导致令牌刷新和直连模式失败。此设置只影响服务商流量，不影响 Asale 自身通信。",
+    "proxyDesc": "用于令牌刷新、本机直连等服务商请求。各订阅的卖出代理可在「卖出」页面单独设置。",
     "proxyMode": "代理方式",
     "proxyModeAuto": "自动（跟随环境变量与系统代理）",
     "proxyModeOff": "不使用代理（强制直连）",
@@ -1322,6 +1335,7 @@
     },
     "settings": {
       "invalidClientName": "名称最多 100 个字符，且不能包含控制字符。",
+      "invalidProxyUrl": "请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址。",
       "unknownProxyMode": "未知的代理模式：{{value}}。",
       "badConsumeMode": "模式必须是 direct、market 或 auto。"
     },

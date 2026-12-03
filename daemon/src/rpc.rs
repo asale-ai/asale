@@ -476,6 +476,11 @@ rpc_args! {
     EmailArgs      { email: String }
     ProviderArgs   { provider: String }
     OauthLoginArgs { provider: String, #[serde(default, alias = "open_local")] open_local: Option<bool> }
+    OauthSellProxyArgs {
+        #[serde(alias = "flow_id")] flow_id: String,
+        mode: String,
+        #[serde(default)] url: String,
+    }
     OauthResultArgs{ #[serde(alias = "flow_id")] flow_id: String }
     // `input` is whatever the user had in hand: the redirect URL, its query, or
     // the bare code. Aliased to `code` so a caller that already split it out —
@@ -500,6 +505,12 @@ rpc_args! {
     GetSettingArgs { key: String }
     SetSettingArgs { key: String, value: String }
     AccountArgs    { provider: String, #[serde(alias = "account_id")] account_id: String }
+    AccountSellProxyArgs {
+        provider: String,
+        #[serde(alias = "account_id")] account_id: String,
+        mode: String,
+        #[serde(default)] url: String,
+    }
     // The consumer API key list (`commands::apikeys`). `applyToTools` is the
     // answer to the prompt the UI shows before it moves the default: rewrite
     // the configs of the CLIs that are buying right now, or leave them holding
@@ -802,6 +813,14 @@ async fn rpc(
             let p: OauthLoginArgs = args(&a)?;
             commands::oauth_login(st, p.provider, p.open_local.unwrap_or(false)).await?
         },
+        "set_oauth_sell_proxy" => {
+            let p: OauthSellProxyArgs = args(&a)?;
+            commands::set_oauth_sell_proxy(st, p.flow_id, p.mode, p.url).await?
+        }
+        "cancel_sell_oauth" => {
+            let p: OauthResultArgs = args(&a)?;
+            commands::cancel_sell_oauth(st, p.flow_id).await?
+        }
         "oauth_result" => {
             let p: OauthResultArgs = args(&a)?;
             commands::oauth_result(st, p.flow_id).await?
@@ -847,6 +866,10 @@ async fn rpc(
         },
         // Sell side: one switch + daily cap + price band + concurrency ceiling,
         // per subscription account.
+        "set_account_sell_proxy" => {
+            let p: AccountSellProxyArgs = args(&a)?;
+            commands::set_account_sell_proxy(st, p.provider, p.account_id, p.mode, p.url).await?
+        }
         "set_account_sell" => {
             let p: SellArgs = args(&a)?;
             commands::set_account_sell(
