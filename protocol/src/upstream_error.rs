@@ -84,6 +84,23 @@ fn param(value: &str) -> Option<String> {
     Some(out)
 }
 
+pub const TOS_VIOLATION: &str = "tos_violation";
+
+fn reports_account_tos_suspension(message: &str) -> bool {
+    let message = message.trim_start().to_ascii_lowercase();
+    message.starts_with("this service has been disabled in this account for violation of terms of service")
+        || message.starts_with("your access to antigravity has been temporarily suspended due to violating the terms of service")
+}
+
+fn has_google_tos_reason(error: &Value) -> bool {
+    error["details"].as_array().is_some_and(|details| {
+        details.iter().any(|detail| {
+            detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+                && detail["reason"] == "TOS_VIOLATION"
+        })
+    })
+}
+
 const REASONS: &[(&str, &str)] = &[
     ("client_version", "The upstream requires a newer Claude Code version"),
     ("context_length", "The request exceeds the model context limit"),
@@ -101,6 +118,7 @@ const REASONS: &[(&str, &str)] = &[
     ("beta_header", "The upstream rejected an Anthropic beta header"),
     ("prefill", "The model does not accept an assistant prefill: the conversation must end with a user message"),
     ("image_dimensions", "An input image exceeds the upstream's size limit"),
+    (TOS_VIOLATION, "The upstream suspended this account's access to the service for a Terms of Service violation"),
     ("content_policy", "The upstream blocked the request under its content policy"),
     // A label only: the vendor's own words travel beside it, and a sentence
     // saying that nothing matched explains nothing to whoever reads the error.
@@ -109,7 +127,9 @@ const REASONS: &[(&str, &str)] = &[
 
 fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
-    Some(if code == Some("claude_code_version_too_old") || (m.contains("claude code") && m.contains("or newer is required")) {
+    Some(if reports_account_tos_suspension(message) {
+        TOS_VIOLATION
+    } else if code == Some("claude_code_version_too_old") || (m.contains("claude code") && m.contains("or newer is required")) {
         "client_version"
     } else if code == Some("context_length_exceeded") || m.contains("prompt is too long") || m.contains("maximum context length") {
         "context_length"
@@ -158,16 +178,21 @@ fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
 
 impl Diagnostic {
     pub fn from_body(body: &str) -> Self {
-        let Ok(value) = serde_json::from_str::<Value>(body) else { return Self::default() };
-        let e = value.get("error").filter(|e| e.is_object()).unwrap_or(&value);
+        let Ok(value) = serde_json::from_str::<Value>(body) else {
+            return Self { reason: reports_account_tos_suspension(body.trim()).then_some(TOS_VIOLATION), ..Self::default() };
+        };
+        let value = value.as_array().and_then(|items| items.first()).unwrap_or(&value);
+        let value = value.get("response").filter(|response| response.get("error").is_some()).unwrap_or(value);
+        let e = value.get("error").filter(|e| e.is_object()).unwrap_or(value);
         let code = [e["code"].as_str(), e["details"]["error_code"].as_str()]
             .into_iter().flatten().find_map(code);
-        let message = raw_message(&value).unwrap_or_default();
+        let message = raw_message(value).unwrap_or_default();
         let path = e["param"].as_str().and_then(param).or_else(|| {
             // Anthropic often puts the field path before a colon, not in `param`.
             message.split_once(':').and_then(|(path, _)| param(path.trim()))
         });
-        Self { kind: e["type"].as_str().and_then(kind), code, param: path, reason: classify_message(message, code) }
+        let reason = if has_google_tos_reason(e) { Some(TOS_VIOLATION) } else { classify_message(message, code) };
+        Self { kind: e["type"].as_str().and_then(kind), code, param: path, reason }
     }
 
     /// Text format understood by existing gateway versions. Validate again on
@@ -229,7 +254,7 @@ fn known_reason(value: &str) -> Option<&'static str> {
 /// here, by the reader's table: a refusal learned about after a seller was
 /// installed is recognised as soon as the gateway knows it.
 pub fn diagnostic(status: u16, detail: &str) -> Diagnostic {
-    if detail.trim_start().starts_with('{') {
+    if detail.trim_start().starts_with(['{', '[']) {
         return Diagnostic::from_body(detail);
     }
     let mut lines = detail.lines();
@@ -453,6 +478,23 @@ mod tests {
         assert_eq!(diagnostic(400, &detail).reason, Some("not_classified"));
         assert_eq!(vendor_message(&detail), Some(text));
         assert!(vendor_message("400 invalid_request_error").is_none());
+    }
+
+    #[test]
+    fn classifies_google_tos_refusals_without_calling_every_403_a_suspension() {
+        let text = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+        let typed = json!({"error": {"details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "TOS_VIOLATION"
+        }]}});
+        for body in [typed.to_string(), json!([{"response": typed}]).to_string(), json!({"error": {"message": text}}).to_string(), text.to_owned()] {
+            assert_eq!(Diagnostic::from_body(&body).summary(403), "403 reason=tos_violation");
+        }
+        assert_eq!(diagnostic(403, &format!("403 reason=not_classified\n{text}")).reason, Some(TOS_VIOLATION));
+        for body in [r#"{"error":{"message":"Request not allowed"}}"#,
+                     r#"{"error":{"details":[{"reason":"TOS_VIOLATION"}]}}"#,
+                     r#"{"error":{"message":"The submitted prompt violates the Terms of Service."}}"#] {
+            assert_ne!(Diagnostic::from_body(body).reason, Some(TOS_VIOLATION));
+        }
     }
 
     #[test]

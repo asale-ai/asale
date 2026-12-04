@@ -125,15 +125,9 @@ pub enum PauseReason {
     /// 401 (or a 403 the upstream framed as a credential problem) — the
     /// operator has to sign in again.
     Auth,
-    /// The upstream refuses this machine's requests for a reason that is not
-    /// about the credential: a region block, a network middlebox, a CDN rule.
-    ///
-    /// Kept apart from [`PauseReason::Auth`] because the two need opposite
-    /// actions from the operator. Anthropic answers a request from a region it
-    /// does not serve with `403 {"type":"forbidden","message":"Request not
-    /// allowed"}` — the login is fine and signing in again changes nothing, so
-    /// telling somebody to re-authenticate sends them to fix the one thing that
-    /// is not broken while their subscription sits off the market.
+    /// The upstream refused a request. The diagnostic carries the reason when
+    /// the provider supplied one. Kept apart from an invalid credential so
+    /// the operator can act on the provider's notice.
     Blocked,
     /// Too many consecutive failures; the operator has to look at it.
     Breaker,
@@ -143,6 +137,8 @@ pub enum PauseReason {
     /// disabled it). Nothing the seller can fix locally, and nothing to wait
     /// out either — it clears when the catalog lists the model again.
     Untradable,
+    /// Antigravity suspended the account under its Terms of Service.
+    TosViolation,
     /// The *upstream* does not serve this model to this account: the vendor
     /// answered "no such model" for an id this device was advertising.
     ///
@@ -183,6 +179,7 @@ impl PauseReason {
             PauseReason::Quota => "quota",
             PauseReason::Auth => "auth",
             PauseReason::Blocked => "blocked",
+            PauseReason::TosViolation => asale_protocol::upstream_error::TOS_VIOLATION,
             PauseReason::Breaker => "breaker",
             PauseReason::Manual => "manual",
             PauseReason::Untradable => "untradable",
@@ -199,6 +196,7 @@ impl PauseReason {
             "quota" => PauseReason::Quota,
             "auth" => PauseReason::Auth,
             "blocked" => PauseReason::Blocked,
+            asale_protocol::upstream_error::TOS_VIOLATION => PauseReason::TosViolation,
             "breaker" => PauseReason::Breaker,
             "manual" => PauseReason::Manual,
             "untradable" => PauseReason::Untradable,
@@ -215,7 +213,7 @@ impl PauseReason {
     pub fn requires_user(self) -> bool {
         matches!(
             self,
-            PauseReason::Auth | PauseReason::Blocked | PauseReason::Breaker | PauseReason::Manual | PauseReason::ClientUnsupported
+            PauseReason::Auth | PauseReason::Blocked | PauseReason::Breaker | PauseReason::Manual | PauseReason::ClientUnsupported | PauseReason::TosViolation
         )
     }
 }
@@ -372,12 +370,10 @@ pub enum UpstreamErrorKind {
     ServerError,
     /// 401/403 — the token is bad; keep the account out until it is refreshed.
     AuthFailed,
-    /// The upstream refused this machine rather than this credential — a region
-    /// block, a middlebox, a CDN rule. Backed off on the same ladder as a 5xx,
-    /// because the cheap case is a proxy hiccup, and parked on
-    /// [`PauseReason::Blocked`] rather than the breaker when it persists, so the
-    /// operator is told what to actually go and fix.
+    /// An upstream 403 without an identified credential failure. Uses the
+    /// lane's cooldown ladder before pausing for operator attention.
     Blocked,
+    AntigravityTosViolation,
     /// The upstream does not know this model id (`404 not_found_error`, or the
     /// Codex backend's `400 … is not supported when using Codex`). Not a
     /// failure of the lane so much as proof it should never have been offered:
@@ -485,6 +481,8 @@ pub struct AccountRuntime {
     pub cooldown_until: Option<i64>,
     /// Set on 401/403; cleared when a rebuild sees a newer expiry (refreshed).
     pub auth_failed: bool,
+    /// Account-wide, independent of the model catalog and each lane’s own pause.
+    pub antigravity_suspended: bool,
     throttle_revision: u64,
     pub last_used: i64,
     pub in_use: u32,
@@ -574,6 +572,7 @@ impl AccountRuntime {
             sell_max_ratio: crate::store::RATIO_BAND_FULL.1,
             cooldown_until: None,
             auth_failed: false,
+            antigravity_suspended: false,
             throttle_revision: 0,
             last_used: 0,
             in_use: 0,
@@ -620,7 +619,9 @@ impl AccountRuntime {
     }
 
     fn local_status(&self, now: i64) -> &'static str {
-        if self.auth_failed || self.lanes.values().any(|l| l.paused == Some(PauseReason::ClientUnsupported)) || self.expires_at.is_some_and(|e| e <= now) {
+        if self.antigravity_suspended {
+            "suspended"
+        } else if self.auth_failed || self.lanes.values().any(|l| l.paused == Some(PauseReason::ClientUnsupported)) || self.expires_at.is_some_and(|e| e <= now) {
             "expired"
         } else if self.cooldown_until.is_some_and(|c| c > now) {
             "cooldown"
@@ -830,6 +831,7 @@ impl AccountPool {
                 {
                     a.cooldown_until = prev.cooldown_until;
                     a.throttle_revision = prev.throttle_revision;
+                    a.antigravity_suspended = prev.antigravity_suspended;
                     a.last_used = prev.last_used;
                     a.in_use = prev.in_use;
                     let refreshed = prev.expires_at != a.expires_at;
@@ -1165,6 +1167,13 @@ impl AccountPool {
         let a = self.find(provider, account_id)?;
         a.in_use = a.in_use.saturating_sub(1);
         match kind {
+            UpstreamErrorKind::AntigravityTosViolation => {
+                if provider != "antigravity" {
+                    return None;
+                }
+                a.antigravity_suspended = true;
+                Some(PauseReason::TosViolation)
+            }
             UpstreamErrorKind::RateLimited { reset_at } | UpstreamErrorKind::ModelCapacity { reset_at } => {
                 a.throttle_revision = a.throttle_revision.wrapping_add(1);
                 let model_capacity = matches!(kind, UpstreamErrorKind::ModelCapacity { .. });
@@ -1326,6 +1335,27 @@ impl AccountPool {
         }
     }
 
+    pub fn set_antigravity_suspended(&mut self, account_id: &str, suspended: bool) {
+        if let Some(account) = self.find("antigravity", account_id) {
+            account.antigravity_suspended = suspended;
+        }
+    }
+
+    pub fn antigravity_suspended(&self, account_id: &str) -> bool {
+        self.accounts.iter().any(|a| a.provider == "antigravity" && a.account_id == account_id && a.antigravity_suspended)
+    }
+
+    /// Restore a stored refusal and its diagnostic after a restart.
+    pub fn restore_blocked_lane(&mut self, provider: &str, account_id: &str, model: &str, detail: &str) {
+        self.pause_lane(provider, account_id, model, PauseReason::Blocked, 0);
+        if let Some(lane) = self.find(provider, account_id).and_then(|account| account.lanes.get_mut(model)) {
+            // A newer failure in this process already has its own diagnostic.
+            if lane.last_error.is_empty() {
+                lane.last_error = detail.to_owned();
+            }
+        }
+    }
+
     /// End a pause held for `reason`, and only that one — what a recovery
     /// signal is allowed to clear. Returns whether anything was lifted.
     ///
@@ -1348,7 +1378,7 @@ impl AccountPool {
     /// A recovery check targets the exact lane that reported a limit.
     pub fn antigravity_recovery(&mut self, account_id: &str, model: &str, now: i64) -> Option<AntigravityRecovery> {
         let account = self.find("antigravity", account_id)?;
-        if !account.sell_enabled || !account.sells_model(model) || account.auth_failed
+        if account.antigravity_suspended || !account.sell_enabled || !account.sells_model(model) || account.auth_failed
             || account.expires_at.is_some_and(|at| at <= now)
             || account.quota_remaining == 0 || account.sell_window_pause_until.is_some()
         {
@@ -1511,7 +1541,9 @@ impl AccountPool {
         for a in &self.accounts {
             for (model, lane) in &a.lanes {
                 let quota_pause = a.model_quota_pause(model, now);
-                let (status, reason) = if let Some(r) = lane.pause_at(now) {
+                let (status, reason) = if a.antigravity_suspended {
+                    ("paused", Some(PauseReason::TosViolation))
+                } else if let Some(r) = lane.pause_at(now) {
                     ("paused", Some(r))
                 } else if lane.cooldown_until.is_some_and(|c| c > now) {
                     ("cooldown", None)
@@ -1555,6 +1587,7 @@ impl AccountPool {
                     // countdown both the sell page and the gateway's paused-lane
                     // record should carry.
                     resume_at: match (lane.resume_at > now, status) {
+                        _ if a.antigravity_suspended => 0,
                         (true, _) => lane.resume_at,
                         (false, "exhausted") => match (a.quota_reset_at, a.sell_window_pause_until) {
                             (_, Some(0)) => 0,
@@ -1564,9 +1597,13 @@ impl AccountPool {
                         _ => 0,
                     },
                     cooldown_until: lane.cooldown_until.into_iter()
-                        .chain(a.cooldown_until).filter(|c| *c > now).max(),
+                        .chain(a.cooldown_until).filter(|c| !a.antigravity_suspended && *c > now).max(),
                     fail_streak: lane.fail_streak,
-                    last_error: lane.last_error.clone(),
+                    last_error: if a.antigravity_suspended {
+                        crate::antigravity::TOS_DIAGNOSTIC.to_owned()
+                    } else {
+                        lane.last_error.clone()
+                    },
                     // The lane's own switch, not the account's: a model the
                     // operator has left out of the selection is not for sale,
                     // and this is the field the supply declaration reads.

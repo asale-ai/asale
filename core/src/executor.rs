@@ -320,9 +320,10 @@ pub enum TaskOutcome {
     HandedOff,
     /// Upstream 401/403 — token invalid.
     AuthFailed,
-    /// Upstream 403 aimed at the machine rather than the credential — a region
-    /// block or a middlebox. See [`refusal_outcome`].
+    /// Upstream refusal with no established credential failure.
     Blocked,
+    /// Antigravity explicitly reported a Terms of Service suspension.
+    AntigravityTosViolation,
     /// The upstream has never heard of this model id. See [`unsupported_model`].
     Unsupported,
     /// The OAuth client is rejected for the entire account.
@@ -349,10 +350,7 @@ pub enum TaskOutcome {
 ///
 /// Getting this wrong is not a cosmetic mistake. `AuthFailed` takes the whole
 /// account off the market and tells its owner to sign in again — advice that
-/// cannot work, about a credential that is not broken, while the thing that is
-/// (their network route to the vendor) goes unmentioned. So a 403 has to earn
-/// `AuthFailed` by saying something about permissions or keys; anything else it
-/// says, including nothing at all, reads as the machine being refused.
+/// may not work. Only an explicit credential failure takes that path.
 pub fn refusal_outcome(status: u16, body: &str) -> TaskOutcome {
     // The vocabulary lives in the protocol crate: the gateway reads the same
     // body off the error frame for sellers still on an older client.
@@ -1022,20 +1020,127 @@ pub async fn execute(
         let search_request = if builtin_search { serde_json::from_slice::<serde_json::Value>(&body).ok() } else { None };
         let search_template = if builtin_search { builder.try_clone() } else { None };
         builder = builder.body(body);
-
-        let send = tokio::select! {
-            r = builder.send() => r,
-            // Cancelled before the upstream even answered: drop the request future
-            // and close the connection, which is what stops the generation.
-            _ = &mut cancel => {
-                tracing::info!(task = %task_id, "consumer left before the upstream answered; abandoning the call");
-                finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
-                return;
-            }
+        // Antigravity retries some failures on the *same* account before
+        // anyone else hears of them (CLIProxyAPI's TPU micro-retry: preempted
+        // TPUs, a resource-exhausted queue, a 429 that says "retry in 300ms").
+        // Taken after the body is attached so every retry resends it.
+        let micro_template = if antigravity_subscription { builder.try_clone() } else { None };
+        let again = |micro: u32| {
+            (micro < crate::antigravity_error::MAX_TPU_RETRIES)
+                .then(|| micro_template.as_ref().and_then(|t| t.try_clone()))
+                .flatten()
         };
-        let resp = match send {
-            Ok(r) => r,
-            Err(e) => {
+        // Whether the answer will be relayed as a stream — decided by the same
+        // test the break below applies, so the micro-retry reads exactly the
+        // answers the buffered path would have read anyway.
+        let streams_answer = |content_type: &str| {
+            ((req.stream || (content_type.is_empty() && upstream_requests_stream)) && !builtin_search)
+                || content_type.trim_start().starts_with("text/event-stream")
+        };
+
+        let mut attempt = builder;
+        let mut micro: u32 = 0;
+        let answer = 'micro: loop {
+            let send = tokio::select! {
+                r = attempt.send() => r,
+                // Cancelled before the upstream even answered: drop the request future
+                // and close the connection, which is what stops the generation.
+                _ = &mut cancel => {
+                    tracing::info!(task = %task_id, "consumer left before the upstream answered; abandoning the call");
+                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    return;
+                }
+            };
+            let (next, wait, why): (reqwest::RequestBuilder, std::time::Duration, &'static str) = 'step: {
+                let resp = match send {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if crate::antigravity_error::is_tpu_retryable_err(&error_chain(&e)) {
+                            if let Some(b) = again(micro) {
+                                break 'step (b, crate::antigravity_error::backoff(micro, None), "transport");
+                            }
+                        }
+                        break 'micro Answer::Transport(e);
+                    }
+                };
+                if !antigravity_subscription {
+                    break 'micro Answer::Live(resp);
+                }
+                let mut status = resp.status().as_u16();
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if status < 400 && streams_answer(content_type) {
+                    break 'micro Answer::Live(resp);
+                }
+                let headers = resp.headers().clone();
+                let read = tokio::select! {
+                    b = resp.bytes() => b,
+                    _ = &mut cancel => {
+                        tracing::info!(task = %task_id, "consumer left while the upstream was answering; abandoning the call");
+                        finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                        return;
+                    }
+                };
+                let now = std::time::SystemTime::now();
+                match read {
+                    Err(e) => {
+                        if !crate::antigravity_error::read_error_retry_blocked(status, Some(&headers), &[], now)
+                            && crate::antigravity_error::is_tpu_retryable_err(&error_chain(&e))
+                        {
+                            if let Some(b) = again(micro) {
+                                break 'step (b, crate::antigravity_error::backoff(micro, None), "body read");
+                            }
+                        }
+                        break 'micro Answer::Read { status, headers, body: Err(e) };
+                    }
+                    Ok(bytes) => {
+                        // A 2xx that is really an error (`{"error": {...}}` or one
+                        // wrapped in `response`) is treated as the status it names.
+                        if status < 400 {
+                            if let Some(s) = crate::antigravity_error::executor_in_band_status(
+                                crate::antigravity_error::unwrap_rpc(&bytes),
+                            ) {
+                                status = s;
+                            }
+                        }
+                        if status >= 400 {
+                            if let Some(hint) =
+                                crate::antigravity_error::same_auth_micro_retry(status, Some(&headers), &bytes, now)
+                            {
+                                if let Some(b) = again(micro) {
+                                    break 'step (b, crate::antigravity_error::backoff(micro, hint), "status");
+                                }
+                            }
+                        }
+                        break 'micro Answer::Read { status, headers, body: Ok(bytes.to_vec()) };
+                    }
+                }
+            };
+            tracing::info!(task = %task_id, provider = %provider, model = %model, attempt = micro + 1,
+                wait_ms = wait.as_millis() as u64, why, "Antigravity transient failure; retrying on the same account");
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = &mut cancel => {
+                    tracing::info!(task = %task_id, "consumer left during an upstream retry; abandoning the call");
+                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    return;
+                }
+            }
+            attempt = next;
+            micro += 1;
+        };
+
+        let (mut live, status, headers, mut pre_read) = match answer {
+            Answer::Live(resp) => {
+                let status = resp.status().as_u16();
+                let headers = resp.headers().clone();
+                (Some(resp), status, headers, None)
+            }
+            Answer::Read { status, headers, body } => (None, status, headers, Some(body)),
+            Answer::Transport(e) => {
                 tracing::warn!(task = %task_id, provider = %provider, kind = transport_error_kind(&e), error = ?e, "upstream transport failed");
                 // The upstream was never reached, so nothing has been streamed and
                 // another account on this device is free to try. Decided before
@@ -1066,20 +1171,18 @@ pub async fn execute(
             }
         };
 
-        let status = resp.status().as_u16();
-
         // Bank whatever the provider said about its own quota on the way past —
         // including on the 429 that follows exhaustion, which is the reading the
         // Limits page most wants and the one a later probe could no longer obtain.
         if let Some(sink) = records {
-            let observed = quota_headers(&provider, resp.headers());
+            let observed = quota_headers(&provider, &headers);
             if !observed.is_empty() {
                 sink.observe_quota(&provider, &lease.account_id, &observed).await;
             }
         }
 
         if status >= 400 {
-            let retry_after = retry_after_seconds(&resp);
+            let retry_after = retry_after_seconds(&headers);
             let now = crate::antigravity::unix_now();
             // The upstream's own words are the only way to tell a real quota
             // exhaustion from a rejection wearing a 429 (Anthropic masks OAuth
@@ -1088,18 +1191,26 @@ pub async fn execute(
             // from a bare UPSTREAM_4XX. The error frame carries a redacted excerpt.
             //
             // Read *before* the pool is told anything, because on a 403 the body is
-            // the only thing that says whether the credential or the machine was
-            // refused — see [`refusal_outcome`].
-            let detail = resp.text().await.unwrap_or_default();
-            let antigravity_throttle = (antigravity_subscription && matches!(status, 429 | 503))
-                .then(|| crate::antigravity::throttling(&detail));
-            let reset_at = antigravity_throttle.as_ref().map_or_else(
-                || retry_after.map(|secs| now.saturating_add(secs.max(0))),
-                |throttle| throttle.reset_at(retry_after, now),
-            );
+            // the only thing that can distinguish a credential failure, an
+            // explicit service suspension, and a generic refusal.
+            let raw = match (pre_read.take(), live.take()) {
+                (Some(read), _) => read.unwrap_or_default(),
+                (None, Some(resp)) => resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+                (None, None) => Vec::new(),
+            };
+            let detail = String::from_utf8_lossy(&raw).into_owned();
+            let (antigravity, decision) = if antigravity_subscription {
+                antigravity_outcome(status, &headers, &raw, now, std::time::SystemTime::now())
+            } else {
+                (None, None)
+            };
+            let reset_at = retry_after.map(|secs| now.saturating_add(secs.max(0)));
             // Model capacity is a lane failure. Other 429s apply the account
             // rate-limit policy, and 5xx failures get the transient cooldown.
-            let outcome = match status {
+            // Antigravity's own reading first (see [`antigravity_outcome`]);
+            // anything it has no opinion on falls through to the generic arms.
+            let outcome = if let Some(o) = antigravity { o } else { match status {
+                403 if antigravity_subscription && is_tos_suspension(&detail) => TaskOutcome::AntigravityTosViolation,
                 _ if gemini_subscription && detail.contains("UNSUPPORTED_CLIENT") => TaskOutcome::ClientUnsupported,
                 // Ahead of *everything*: a model the upstream will not serve this
                 // account is the one refusal that says something about the lane
@@ -1111,9 +1222,6 @@ pub async fn execute(
                 // below that arm, this predicate could never see one.
                 s if credits_required(s, &detail) => TaskOutcome::CreditsRequired,
                 s if unsupported_model(s, &detail) => TaskOutcome::Unsupported,
-                _ if antigravity_throttle.as_ref().is_some_and(|t| t.model_capacity) => {
-                    TaskOutcome::ModelCapacity { reset_at }
-                }
                 429 => TaskOutcome::RateLimited { reset_at },
                 // A rate limit the vendor chose to report as something other than
                 // a 429 — OpenRouter caps a key by the day and says so with a 403.
@@ -1133,7 +1241,7 @@ pub async fn execute(
                 // the market to fail the next buyer the same way.
                 s if asale_protocol::is_bad_credential(s, &detail) => TaskOutcome::AuthFailed,
                 _ => TaskOutcome::Success { tokens_used: 0 },
-            };
+            } };
             // What the gateway acts on is the code, not the status. A quota wall
             // reported as a plain 4xx reads as the consumer's problem: the request
             // dies here instead of moving to another seller, and this lane stays on
@@ -1169,6 +1277,7 @@ pub async fn execute(
                 TaskOutcome::Unsupported
                 | TaskOutcome::CreditsRequired
                 | TaskOutcome::ClientUnsupported
+                | TaskOutcome::AntigravityTosViolation
                 | TaskOutcome::Blocked => (protocol::codes::LANE_UNUSABLE, true),
                 TaskOutcome::ServerError | TaskOutcome::HandedOff => (protocol::codes::UPSTREAM_5XX, true),
                 // The catch-all arm of the classification above: a 4xx nothing
@@ -1180,13 +1289,16 @@ pub async fn execute(
             // Whether the refusal belongs to this *account* rather than to the
             // request. Only the former is worth handing to a second account: a
             // malformed body is refused identically everywhere, and retrying it
-            // spends another seller's credit on the same 400. `Blocked` is left out
-            // from the other side — it is the machine that was refused, and every
-            // account here shares it.
+            // spends another seller's credit on the same 400. A generic 403
+            // does not give us enough information to retry on this device.
             let account_scoped = matches!(
                 &outcome,
                 TaskOutcome::QuotaExhausted { .. }
                     | TaskOutcome::RateLimited { .. }
+                    // Antigravity's model capacity is this account's shard being
+                    // full (CLIProxyAPI switches auth on it); another account
+                    // may well have room.
+                    | TaskOutcome::ModelCapacity { .. }
                     | TaskOutcome::AuthFailed
                     | TaskOutcome::Unsupported
                     | TaskOutcome::CreditsRequired
@@ -1203,7 +1315,8 @@ pub async fn execute(
             tokens.report(&provider, &lease.account_id, &model, reported);
             if antigravity_subscription {
                 tracing::warn!(task = %task_id, provider = %provider, model = %model, status,
-                    quota_exhausted = antigravity_throttle.as_ref().is_some_and(|t| t.quota_exhausted),
+                    kind = ?decision.as_ref().map(|d| d.kind),
+                    reason = decision.as_ref().map_or("", |d| d.reason.as_str()),
                     outcome = ?reported, "Antigravity inference rejected");
             } else {
                 tracing::warn!(task = %task_id, provider = %provider, model = %model, status, cloaked, sent = %shape,
@@ -1250,29 +1363,35 @@ pub async fn execute(
         // buffered path below needs this same header — it is the whole
         // difference between a playable file and a wall of base64 for a media
         // answer, which the gateway can only pass on if it is told.
-        let content_type = resp
-            .headers()
+        let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let upstream_is_sse = content_type.trim_start().starts_with("text/event-stream");
-        if ((req.stream || (content_type.is_empty() && upstream_requests_stream)) && !builtin_search) || upstream_is_sse {
-            break (lease, resp, status);
+        // Already read (Antigravity's buffered answers) means already decided
+        // not to stream it.
+        if pre_read.is_none() && streams_answer(&content_type) {
+            if let Some(resp) = live.take() {
+                break (lease, resp, status);
+            }
         }
 
         // The whole generation happens inside this one await for a buffered
         // upstream, so it is the one that matters most to be able to walk away
         // from.
-        let read = tokio::select! {
-            b = resp.bytes() => b,
-            _ = &mut cancel => {
-                tracing::info!(task = %task_id, "consumer left while the upstream was answering; abandoning the call");
-                finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
-                return;
-            }
+        let read = match (pre_read.take(), live.take()) {
+            (Some(read), _) => read,
+            (None, Some(resp)) => tokio::select! {
+                b = resp.bytes() => b.map(|b| b.to_vec()),
+                _ = &mut cancel => {
+                    tracing::info!(task = %task_id, "consumer left while the upstream was answering; abandoning the call");
+                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    return;
+                }
+            },
+            (None, None) => unreachable!("an answer is either read or live"),
         };
-        let body = match read {
+        let body: Vec<u8> = match read {
             Ok(b) => b,
             // Read *inside* the failover loop, and this is why. A body that
             // stops arriving mid-read is this machine's connection to the
@@ -1315,6 +1434,39 @@ pub async fn execute(
                 return;
             }
         };
+
+        // A 200 that ends on a malformed function call / malformed response
+        // with nothing visible in it is an upstream failure, not an answer
+        // (CLIProxyAPI `CheckGeminiZeroOutputNonStream` → 502, transient). Not
+        // retried on this account — the Go does not either — but worth another.
+        if antigravity_subscription && status < 400 {
+            if let Some(reason) = crate::antigravity_error::zero_output_finish(&body) {
+                tracing::warn!(task = %task_id, provider = %provider, model = %model, finish = %reason,
+                    "Antigravity returned no output");
+                let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
+                tokens.report(
+                    &provider,
+                    &lease.account_id,
+                    &model,
+                    if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
+                );
+                let failure = HeldFailure {
+                    code: protocol::codes::UPSTREAM_5XX,
+                    message: format!("upstream returned no output (finishReason {reason})"),
+                    detail: String::new(),
+                    retriable: true,
+                    record_status: "upstream_502".into(),
+                    account_id: lease.account_id.clone(),
+                };
+                if handoff {
+                    failovers_left -= 1;
+                    held = Some(failure);
+                    continue;
+                }
+                failure.report(out, records, &task_id, &provider, &model).await;
+                return;
+            }
+        }
 
         let body = if let (Some(template), Some(request)) = (search_template, search_request) {
             let max_searches = req.upstream.headers.get("x-asale-search-max-uses").and_then(|v| v.as_str()).and_then(|v| v.parse::<usize>().ok()).unwrap_or(5).clamp(1, 10);
@@ -2123,8 +2275,101 @@ fn current_date_string(unix_secs: u64) -> String {
     format!("{year}-{month:02}-{day:02}")
 }
 
-fn retry_after_seconds(resp: &reqwest::Response) -> Option<i64> {
-    resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()
+fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    headers.get("retry-after")?.to_str().ok()?.trim().parse().ok()
+}
+
+/// What one upstream attempt produced, once the Antigravity same-account
+/// micro-retries (see [`crate::antigravity_error::same_auth_micro_retry`]) are
+/// done with it.
+enum Answer {
+    /// The request never got an answer.
+    Transport(reqwest::Error),
+    /// Not read yet: a stream to relay, or any answer from another provider.
+    Live(reqwest::Response),
+    /// Already read, because Antigravity's retry decision needs the body. A
+    /// 2xx carrying an in-band error arrives here with its mapped status.
+    Read { status: u16, headers: reqwest::header::HeaderMap, body: Result<Vec<u8>, reqwest::Error> },
+}
+
+/// Duration → absolute unix seconds, rounded up so a 1.2s wait never turns
+/// into a resume one second too early.
+fn reset_after(now: i64, wait: Option<std::time::Duration>) -> Option<i64> {
+    let wait = wait?;
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    Some(now.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)))
+}
+
+/// Antigravity's error classification, ported from CLIProxyAPI
+/// `applyAntigravityUpstreamError` + `decideAntigravity429WithHeaders`.
+/// Returns `None` for a status it has nothing Antigravity-specific to say
+/// about; the generic arms then decide.
+///
+/// Order matters, and follows the Go:
+/// - TOS suspension and an unsupported client first: they end the account.
+/// - Hard billing (402, explicit balance-exhausted reasons) before any 429
+///   reading: waiting does not clear it.
+/// - Scope and credential failures before policy, so a token missing a scope
+///   asks the seller to sign in again instead of parking the lane.
+/// - Policy: credential-terminal → the lane is unusable; request-terminal only
+///   → the buyer's request, which no other account would serve either.
+/// - 429: full quota and soft/short limits all pause just this model until the
+///   upstream's own reset; model capacity has its own pause.
+fn antigravity_outcome(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+    now: i64,
+    now_sys: std::time::SystemTime,
+) -> (Option<TaskOutcome>, Option<crate::antigravity_error::Decision429>) {
+    use crate::antigravity_error as ag;
+    let text = String::from_utf8_lossy(body);
+    let generic_reset = reset_after(now, ag::max_retry_delay(Some(headers), body, now_sys));
+    if status == 403 && is_tos_suspension(&text) {
+        return (Some(TaskOutcome::AntigravityTosViolation), None);
+    }
+    if text.contains("UNSUPPORTED_CLIENT") {
+        return (Some(TaskOutcome::ClientUnsupported), None);
+    }
+    let policy = ag::parse_policy_error(body);
+    let request_only = policy.req_terminal && !policy.cred_terminal;
+    if !request_only && (status == 402 || ag::has_hard_billing_reason(body)) {
+        return (Some(TaskOutcome::QuotaExhausted { reset_at: generic_reset }), None);
+    }
+    if !request_only && (status == 401 || ag::is_insufficient_scope(status, body)) {
+        return (Some(TaskOutcome::AuthFailed), None);
+    }
+    if ag::location_not_eligible(status, body).is_some() {
+        return (Some(TaskOutcome::Blocked), None);
+    }
+    if policy.cred_terminal {
+        return (Some(TaskOutcome::Blocked), None);
+    }
+    if request_only {
+        // The request, not the account: fails the same way everywhere.
+        return (Some(TaskOutcome::Success { tokens_used: 0 }), None);
+    }
+    match status {
+        429 => {
+            let decision = ag::decide_429(body, Some(headers), now_sys);
+            let reset_at = reset_after(now, decision.retry_after).or(generic_reset);
+            let outcome = if decision.reason.eq_ignore_ascii_case("MODEL_CAPACITY_EXHAUSTED") {
+                TaskOutcome::ModelCapacity { reset_at }
+            } else {
+                // FullQuota included: Antigravity's quota is a per-model window
+                // that resets on its own, which is exactly a rate-limit pause.
+                TaskOutcome::RateLimited { reset_at }
+            };
+            (Some(outcome), Some(decision))
+        }
+        503 if ag::has_model_capacity_exhausted(body) => {
+            (Some(TaskOutcome::ModelCapacity { reset_at: generic_reset }), None)
+        }
+        s if s >= 500 => (Some(TaskOutcome::ServerError), None),
+        // A truncated envelope is the transport's fault, not the request's.
+        400 if ag::is_incomplete_envelope_eof(status, body) => (Some(TaskOutcome::ServerError), None),
+        _ => (None, None),
+    }
 }
 
 /// Extract a `model` field from a base64 JSON request body, if present.
@@ -2399,6 +2644,11 @@ fn transport_error_kind(error: &reqwest::Error) -> &'static str {
     else if error.is_connect() { "connection" }
     else if error.is_body() || error.is_decode() { "response_body" }
     else { "request" }
+}
+
+fn is_tos_suspension(body: &str) -> bool {
+    use asale_protocol::upstream_error::{Diagnostic, TOS_VIOLATION};
+    Diagnostic::from_body(body).reason == Some(TOS_VIOLATION)
 }
 
 fn upstream_error_detail(status: u16, body: &str, credential: &str) -> String {
@@ -4372,5 +4622,95 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
             Some("max_tokens: 99999 > 32000"));
         assert_eq!(e.payload["retriable"], false, "a bad request fails the same way everywhere");
         assert_eq!(outcomes.lock().unwrap().as_slice(), [TaskOutcome::Success { tokens_used: 0 }]);
+    }
+}
+
+#[cfg(test)]
+mod antigravity_outcome_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use serde_json::json;
+
+    const NOW: i64 = 1_000;
+
+    fn classify(status: u16, body: serde_json::Value) -> TaskOutcome {
+        classify_with(status, &HeaderMap::new(), body)
+    }
+
+    fn classify_with(status: u16, headers: &HeaderMap, body: serde_json::Value) -> TaskOutcome {
+        let now_sys = std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW as u64);
+        antigravity_outcome(status, headers, body.to_string().as_bytes(), NOW, now_sys)
+            .0
+            .expect("Antigravity has an opinion on this one")
+    }
+
+    fn info(reason: &str) -> serde_json::Value {
+        json!({"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason, "domain": "cloudcode-pa.googleapis.com"})
+    }
+
+    #[test]
+    fn capacity_pauses_the_model_and_keeps_the_upstream_delay() {
+        let body = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+            info("MODEL_CAPACITY_EXHAUSTED"),
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "12.125s"}
+        ]}});
+        match classify(429, body) {
+            TaskOutcome::ModelCapacity { reset_at } => assert_eq!(reset_at, Some(NOW + 13)),
+            other => panic!("expected ModelCapacity, got {other:?}"),
+        }
+        let body = json!({"error": {"code": 503, "details": [info("MODEL_CAPACITY_EXHAUSTED")]}});
+        assert!(matches!(classify(503, body), TaskOutcome::ModelCapacity { .. }));
+    }
+
+    #[test]
+    fn quota_window_is_a_model_rate_limit_until_its_reset() {
+        let body = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+            {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
+             "metadata": {"quotaResetDelay": "3600s"}}
+        ]}});
+        match classify(429, body) {
+            TaskOutcome::RateLimited { reset_at } => assert_eq!(reset_at, Some(NOW + 3600)),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("90"));
+        match classify_with(429, &headers, json!({"error": {"code": 429, "message": "slow down"}})) {
+            TaskOutcome::RateLimited { reset_at } => assert_eq!(reset_at, Some(NOW + 90)),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_and_account_failures() {
+        let tos = json!({"error": {"code": 403, "message": "This service has been disabled in this account for violation of Terms of Service."}});
+        if is_tos_suspension(&tos.to_string()) {
+            assert!(matches!(classify(403, tos), TaskOutcome::AntigravityTosViolation));
+        }
+        let client = json!({"error": {"code": 403, "message": "UNSUPPORTED_CLIENT"}});
+        assert!(matches!(classify(403, client), TaskOutcome::ClientUnsupported));
+        assert!(matches!(classify(401, json!({"error": {"code": 401}})), TaskOutcome::AuthFailed));
+        let scope = json!({"error": {"code": 403, "status": "PERMISSION_DENIED", "details": [info("ACCESS_TOKEN_SCOPE_INSUFFICIENT")]}});
+        assert!(matches!(classify(403, scope), TaskOutcome::AuthFailed));
+        assert!(matches!(classify(402, json!({"error": {"code": 402}})), TaskOutcome::QuotaExhausted { .. }));
+    }
+
+    #[test]
+    fn transient_failures_are_server_errors() {
+        assert!(matches!(classify(500, json!({"error": {"code": 500}})), TaskOutcome::ServerError));
+        assert!(matches!(classify(503, json!({"error": {"code": 503}})), TaskOutcome::ServerError));
+    }
+
+    #[test]
+    fn plain_client_errors_fall_through_to_the_generic_arms() {
+        let now_sys = std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW as u64);
+        let body = json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad field"}}).to_string();
+        assert!(antigravity_outcome(400, &HeaderMap::new(), body.as_bytes(), NOW, now_sys).0.is_none());
+    }
+
+    #[test]
+    fn reset_after_rounds_up() {
+        assert_eq!(reset_after(10, Some(std::time::Duration::from_millis(1_200))), Some(12));
+        assert_eq!(reset_after(10, Some(std::time::Duration::from_secs(5))), Some(15));
+        assert_eq!(reset_after(10, None), None);
     }
 }

@@ -261,6 +261,11 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     // and a machine that is offline must still start (see `version_gate`).
     version_gate::spawn_loop(app_state.cfg.server_api_base.clone());
 
+    // Advertise the Antigravity Hub release Google currently ships (CLIProxyAPI
+    // refreshes the updater manifest the same way); the UA falls back to the
+    // pinned floor until the first fetch lands.
+    asale_client_core::antigravity::spawn_version_updater();
+
     // Keep the identity of signed-in installs current, including buy-only
     // daemons that never open a WebSocket. An offline save retries here.
     {

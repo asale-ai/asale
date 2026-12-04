@@ -958,6 +958,28 @@ async fn invalid_input_is_rejected_before_touching_anything() {
     assert!(!store.set_tool_sell("claude", "ghost", true, 1).await.unwrap(), "no row to update");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn resuming_an_antigravity_suspension_preserves_independent_model_pauses() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let _sb = Sandbox::new("antigravity-resume");
+    let state = signed_in_state().await;
+    let provider = "antigravity";
+    let account = "seller";
+    let model = "gemini-3.5-flash";
+    state.store.upsert_tool(provider, account, "unused", &["oauth"], "oauth").await.unwrap();
+    state.store.set_lane_pause(provider, account, model, "manual", "", 1).await.unwrap();
+    state.store.set_lane_pause(provider, account, "", "tos_violation", "403 reason=tos_violation", 1).await.unwrap();
+    asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
+    assert!(state.pool.lock().unwrap().antigravity_suspended(account));
+
+    commands::resume_lane(&state, provider.into(), account.into(), model.into()).await.unwrap();
+    asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
+    assert!(!state.pool.lock().unwrap().antigravity_suspended(account));
+    let rows = state.store.list_lane_pauses().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].2.as_str(), rows[0].3.as_str()), (model, "manual"));
+}
+
 /// A model that keeps failing must stop being sold on its own, without taking
 /// the account's other models with it, and must stay stopped across a pool
 /// rebuild until the operator resumes it (spec §4.5).

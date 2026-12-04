@@ -245,6 +245,9 @@ CREATE TABLE IF NOT EXISTS buy_tools (
 /// existing table untouched, so bring older databases forward with `ALTER TABLE`;
 /// a "duplicate column name" error just means this one already landed.
 const MIGRATIONS: &[&str] = &[
+    // Promote the previous client's explicit Antigravity suspension diagnostic on upgrade.
+    "UPDATE OR REPLACE lane_state SET model = '', reason = 'tos_violation'
+     WHERE provider = 'antigravity' AND reason = 'blocked' AND last_error = '403 reason=tos_violation'",
     "ALTER TABLE tools ADD COLUMN origin TEXT",
     "ALTER TABLE tools ADD COLUMN sell_enabled INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_daily_limit INTEGER NOT NULL DEFAULT 0",

@@ -76,7 +76,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "asale"
-version = "1.5.9"
+version = "1.6.0"
 dependencies = [
  "asale-client-core",
  "asale-daemon",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "asale-cli"
-version = "1.5.9"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "asale-client-core"
-version = "1.5.9"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "asale-protocol",
@@ -117,7 +117,9 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "futures-util",
+ "httpdate",
  "rand 0.8.7",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -133,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "asale-daemon"
-version = "1.5.9"
+version = "1.6.0"
 dependencies = [
  "agent-firewall",
  "anyhow",

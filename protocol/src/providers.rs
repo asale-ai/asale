@@ -357,7 +357,8 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         api_base: "https://daily-cloudcode-pa.googleapis.com",
         // The publisher wraps the native Gemini body with its account's project.
         chat_url: "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-        user_agent: "antigravity/hub/2.23.0 darwin/arm64",
+        // Fallback only: the core advertises the live Hub release from its manifest.
+        user_agent: "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=arm64; cl=1033035865)",
         extra_headers: &[],
         verify_hosts: &[],
         verify_path: "/models",

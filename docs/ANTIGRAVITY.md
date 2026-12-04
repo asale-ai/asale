@@ -25,6 +25,25 @@ A missing model list publishes no supply. Entitlements refresh in the background
 and model aliases retain the upstream's spelling. Transient discovery failures
 keep the last catalog; an explicit `UNSUPPORTED_CLIENT` clears it.
 
+Catalog filtering follows CLIProxyAPI:
+
+- Model IDs are trimmed and lowercased. IDs longer than 256 bytes or containing
+  characters outside `[a-z0-9._-]` are dropped. Asale also strips a leading
+  `models/` prefix; CLIProxyAPI does not.
+- If any spelling of an ID is unavailable, every spelling is withheld. Only
+  object entries can mark an ID unavailable.
+- The whole catalog is rejected as malformed if it has more than 1024 models,
+  if `webSearchModelIds` is not an array of at most 1024 strings, or if
+  `deprecatedModelIds` is not an object. A rejected catalog keeps the last good
+  one.
+- Business-only orchestrator IDs (`gemini-pro-orchestrator*`,
+  `gemini-flash-worker-agy`) are always excluded because Asale has no business
+  auth mode.
+- Deprecated IDs (`deprecatedModelIds[*].newModelId`) are followed through
+  their reroute chain; a cycle resolves to nothing. A retired ID is sold under
+  its own market ID only when the ID is valid and not already served, and the
+  final target is served. Requests for it are sent upstream as the target ID.
+
 Inference uses the daily Antigravity endpoint and its project/session envelope.
 Responses and SSE are unwrapped into the Gemini wire format before normal
 market protocol conversion, usage metering, and settlement.
@@ -33,6 +52,28 @@ An `UNSUPPORTED_CLIENT` rejection pauses every model of that account. It does
 not retry on a daily timer or recover merely because an access token refreshed.
 An explicit resume, or a successful Antigravity login/eligibility check, can
 clear that pause.
+
+OAuth matches CLIProxyAPI's wire behavior:
+
+- Requests use the Go `Go-http-client/1.1` user agent and the same refresh form.
+- Token responses are capped at 1 MiB, and `expires_in` is capped at 24 hours.
+- A rotated refresh token replaces the stored one.
+- Login requests the `aicode` scope.
+- The PKCE verifier is sent only when it is non-empty.
+- Userinfo must report a verified email and a numeric account ID.
+
+A terminal refresh error pauses the whole account with reason `auth` until the
+user signs in again. Terminal errors are a 4xx response other than 429 with
+`invalid_client`, `unauthorized_client`, `invalid_rapt`, a revoked or expired
+refresh token, or `invalid_grant` whose description says the token expired or
+was revoked. Any other refresh failure is retried.
+
+When an inference request returns HTTP 403 with Google's explicit account ToS
+suspension reason or suspension message, Asale immediately pauses selling all
+models on that account. The stored reason is `tos_violation` and applies across
+restarts and model catalog changes. After Google restores access, use **Resume
+selling** on a model to lift the account suspension. Independent model pauses
+still apply.
 
 Both the client and server must be updated for the new provider to be available.
 No new database migration is required.

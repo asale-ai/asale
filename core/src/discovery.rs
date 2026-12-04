@@ -724,7 +724,13 @@ pub struct AntigravityAdapter(pub GeminiAdapter);
 
 impl AntigravityAdapter {
     pub async fn refresh_for_sale(&self, refresh_token: &str, proxy: &crate::http::ProxyPref) -> anyhow::Result<RefreshedToken> {
-        self.0.refresh_with_client(&crate::http::for_sale(proxy), "antigravity", refresh_token).await
+        self.refresh_with(&crate::http::for_antigravity(proxy), refresh_token).await
+    }
+
+    /// Antigravity 专用刷新（UA、状态码、in-band 错误、expires_in 校验与上限、
+    /// refresh token 作废识别），见 [`crate::antigravity::refresh_token`]。
+    pub async fn refresh_with(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+        crate::antigravity::refresh_token(http, &self.0.client_id, &self.0.client_secret, refresh_token).await
     }
 }
 
@@ -733,7 +739,7 @@ impl ToolAdapter for AntigravityAdapter {
     fn provider(&self) -> Provider { Provider::Antigravity }
 
     async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
-        self.0.refresh_with_client(&crate::http::upstream(), "antigravity", refresh_token).await
+        self.refresh_with(&crate::http::upstream(), refresh_token).await
     }
 
     fn upstream(&self) -> UpstreamSpec {

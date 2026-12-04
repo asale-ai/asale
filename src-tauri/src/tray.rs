@@ -60,6 +60,7 @@ struct TrayStrings {
     attention: &'static str,
     reason_auth: &'static str,
     reason_blocked: &'static str,
+    reason_tos: &'static str,
     reason_breaker: &'static str,
 }
 
@@ -74,7 +75,8 @@ const EN: TrayStrings = TrayStrings {
     state_connecting: "connecting",
     attention: "{account} ({provider}): {reason}. Selling is paused until you fix it in Asale.",
     reason_auth: "sign-in needed",
-    reason_blocked: "upstream refused this machine",
+    reason_blocked: "upstream refused the request",
+    reason_tos: "Google suspended Antigravity access for a Terms of Service violation",
     reason_breaker: "repeated errors",
 };
 
@@ -89,7 +91,8 @@ const ZH: TrayStrings = TrayStrings {
     state_connecting: "连接中",
     attention: "{account}（{provider}）：{reason}，出售已暂停，请打开 Asale 处理。",
     reason_auth: "需重新登录",
-    reason_blocked: "上游拒绝本机",
+    reason_blocked: "上游拒绝请求",
+    reason_tos: "Google 因违反服务条款暂停了该账号的 Antigravity 访问",
     reason_breaker: "连续报错",
 };
 
@@ -104,7 +107,8 @@ const ZH_TW: TrayStrings = TrayStrings {
     state_connecting: "連線中",
     attention: "{account}（{provider}）：{reason}，出售已暫停，請開啟 Asale 處理。",
     reason_auth: "需重新登入",
-    reason_blocked: "上游拒絕本機",
+    reason_blocked: "上游拒絕請求",
+    reason_tos: "Google 因違反服務條款暫停了此帳號的 Antigravity 存取權",
     reason_breaker: "連續報錯",
 };
 
@@ -119,7 +123,8 @@ const JA: TrayStrings = TrayStrings {
     state_connecting: "接続中",
     attention: "{account}（{provider}）：{reason}。Asale で対処するまで販売は停止します。",
     reason_auth: "再ログインが必要",
-    reason_blocked: "上流がこの端末を拒否",
+    reason_blocked: "上流がリクエストを拒否",
+    reason_tos: "利用規約違反により Google が Antigravity へのアクセスを停止",
     reason_breaker: "連続エラー",
 };
 
@@ -145,6 +150,7 @@ impl TrayStrings {
         match reason {
             "auth" => self.reason_auth,
             "blocked" => self.reason_blocked,
+            "tos_violation" => self.reason_tos,
             _ => self.reason_breaker,
         }
     }

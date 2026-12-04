@@ -646,7 +646,7 @@ export interface AccountStatus {
   provider: string;
   account_id: string;
   plan: string | null;
-  status: "available" | "cooldown" | "expired" | "exhausted";
+  status: "available" | "cooldown" | "expired" | "exhausted" | "suspended";
   expires_at: number | null;
   cooldown_until: number | null;
   /** This account's own sell switch (selling is per account, not per provider). */

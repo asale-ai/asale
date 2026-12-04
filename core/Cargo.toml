@@ -29,6 +29,8 @@ uuid.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "macros", "migrate"] }
 thiserror = "1"
+regex = "1"
+httpdate = "1"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

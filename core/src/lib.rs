@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod executor;
 pub mod gemini;
 pub mod antigravity;
+pub mod antigravity_error;
 pub mod http;
 pub mod pool;
 pub mod protocol;

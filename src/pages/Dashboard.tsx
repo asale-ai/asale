@@ -149,7 +149,7 @@ export function Dashboard({ onNavigate, region = "" }: { onNavigate: (t: Tab) =>
                   a.sell_enabled ? (a.status === "available" ? "on" : "warn") : "off",
                   [
                     a.account_id + (a.plan ? ` · ${a.plan}` : ""),
-                    a.sell_enabled ? t(`publish.status${cap(a.status)}`) : t("dashboard.sellOff"),
+                    a.sell_enabled ? t(a.status === "suspended" ? "publish.statusAntigravitySuspended" : `publish.status${cap(a.status)}`) : t("dashboard.sellOff"),
                     `${t("dashboard.usedToday")} ${fmtTokens(a.used_today)}`,
                   ].join(" — "),
                 )

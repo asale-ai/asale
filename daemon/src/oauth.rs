@@ -123,7 +123,7 @@ pub fn provider(name: &str) -> Option<OAuthProvider> {
             token_url: "https://oauth2.googleapis.com/token",
             client_id: antigravity_client_id(),
             client_secret: Some(antigravity_client_secret()),
-            scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs",
+            scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs",
             extra_authorize_params: &[("access_type", "offline"), ("prompt", "consent")],
             anthropic_style: false,
             redirect_port: Some(51121),
@@ -428,6 +428,21 @@ impl PlatformCallback {
 
 /// Exchange an auth code for tokens. Returns the raw token JSON.
 pub async fn exchange(http: &reqwest::Client, p: &OAuthProvider, ac: &AuthCode) -> anyhow::Result<serde_json::Value> {
+    // Antigravity follows CLIProxyAPI's exchange to the byte: status checked,
+    // bodies capped, `code_verifier` only when there is one, and an error that
+    // names the HTTP status instead of a JSON decode failure.
+    if p.name == "antigravity" {
+        return asale_client_core::antigravity::exchange_code(
+            http,
+            p.token_url,
+            &p.client_id,
+            p.client_secret.as_deref().unwrap_or_default(),
+            &ac.code,
+            &ac.redirect_uri,
+            &ac.verifier,
+        )
+        .await;
+    }
     let mut params = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", ac.code.clone()),

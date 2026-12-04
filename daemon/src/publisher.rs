@@ -401,11 +401,13 @@ async fn record_antigravity_refresh(store: &LocalStore, account_id: &str, result
             // Logged here, once per refresh, rather than on every pool rebuild.
             let tradable: Vec<String> = load_catalog(store).await
                 .and_then(|c| c.by_provider.get("antigravity").cloned()).unwrap_or_default();
-            let aliases = index_custom_models(&account.models, &tradable);
+            let aliases = antigravity_aliases(&account, &tradable);
+            let served = account.served_ids();
             tracing::info!(
                 account = %account_id,
-                "antigravity serves {} models, {} sellable {:?}; unmatched {:?}",
-                account.models.len(), aliases.len(), aliases, unmatched_ids(&account.models, &aliases)
+                "antigravity serves {} models ({} retired ids rerouted), {} sellable {:?}; unmatched {:?}",
+                account.models.len(), account.deprecated.len(), aliases.len(), aliases,
+                unmatched_ids(&served, &index_custom_models(&served, &tradable))
             );
             let _ = save_antigravity_listing(store, account_id, &account).await;
         }
@@ -413,7 +415,7 @@ async fn record_antigravity_refresh(store: &LocalStore, account_id: &str, result
             // Transient outages can retain the last known catalog; an explicit
             // client rejection cannot. Otherwise old supply stays advertised.
             if error.to_string().contains("UNSUPPORTED_CLIENT") {
-                let empty = asale_client_core::antigravity::Account { project: String::new(), models: Vec::new() };
+                let empty = asale_client_core::antigravity::Account::default();
                 let _ = save_antigravity_listing(store, account_id, &empty).await;
             }
             if let Some(upstream) = error.downcast_ref::<asale_client_core::antigravity::ApiError>() {
@@ -466,8 +468,19 @@ async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store
     };
     let catalog = load_catalog(store).await;
     let tradable: Vec<String> = catalog.as_ref().map(|c| c.by_provider.get("antigravity").cloned().unwrap_or_default()).unwrap_or_default();
-    let listing = CustomListing { fetched_at: cached.fetched_at, aliases: index_custom_models(&cached.account.models, &tradable) };
+    let listing = CustomListing { fetched_at: cached.fetched_at, aliases: antigravity_aliases(&cached.account, &tradable) };
     (listing, Some(project.to_owned()))
+}
+
+/// Market id -> upstream model. Retired ids still listed in the catalog's
+/// `deprecatedModelIds` are sold under their own market id and sent upstream
+/// as their reroute target, as CLIProxyAPI does.
+fn antigravity_aliases(account: &asale_client_core::antigravity::Account, tradable: &[String]) -> std::collections::BTreeMap<String, String> {
+    let mut aliases = index_custom_models(&account.served_ids(), tradable);
+    for upstream in aliases.values_mut() {
+        *upstream = account.upstream_id(upstream).to_owned();
+    }
+    aliases
 }
 
 /// The provider id a custom endpoint account is stored under.
@@ -1723,15 +1736,17 @@ impl TokenProvider for PoolTokens {
                     };
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::RateLimited { reset_at }, d, now), d.to_string())
                 }
+                TaskOutcome::AntigravityTosViolation => {
+                    let d = asale_client_core::antigravity::TOS_DIAGNOSTIC;
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::AntigravityTosViolation, d, now), d.to_string())
+                }
                 TaskOutcome::Blocked => {
-                    let d = "upstream refused this machine (403 — region block or network filter)";
+                    let d = "upstream refused the request (403)";
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::Blocked, d, now), d.to_string())
                 }
             };
-            // Read back rather than returned from `on_error`: `Blocked` widens
-            // the same way once its ladder runs out, and asking the pool what is
-            // actually paused now covers both without either arm knowing.
-            if matches!(out.0, Some(PauseReason::Auth | PauseReason::Blocked | PauseReason::ClientUnsupported)) {
+            // Persist every lane affected by an account-wide pause.
+            if matches!(out.0, Some(PauseReason::Auth | PauseReason::ClientUnsupported)) {
                 let reason = out.0.map(|r| r.as_str());
                 touched.extend(
                     pool.lane_views(now)
@@ -1784,6 +1799,8 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         // Prefer the gateway's own reason: it distinguishes cases the client
         // cannot infer (a model the platform stopped trading is not a rate
         // limit), and `requires_user` alone would collapse them all into two.
+        // The gateway identifies a device lane. Only the upstream identifies the suspended account.
+        if reason == PauseReason::TosViolation.as_str() { return; }
         let cause = PauseReason::parse(reason)
             .unwrap_or(if requires_user { PauseReason::Breaker } else { PauseReason::RateLimit });
         let mut touched: Vec<(String, String)> = Vec::new();
@@ -2008,7 +2025,22 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
     // Pauses that need a person outlive the process: without this a restart
     // would put a lane the operator was asked to fix straight back on the
     // market, which is exactly the flapping the breaker exists to stop.
-    let persisted = store.list_lane_pauses().await.unwrap_or_default();
+    let persisted = match store.list_lane_pauses().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "pool rebuild could not read persisted pauses");
+            return;
+        }
+    };
+    for (provider, account_id, model, reason, _, _) in &persisted {
+        if provider == "antigravity" && model.is_empty() && reason == PauseReason::TosViolation.as_str() {
+            if let Some(account) = fresh.iter_mut().find(|a| &a.provider == provider && &a.account_id == account_id) {
+                // Seed a cold account. For a live account set_accounts preserves the latest
+                // decision, including an explicit resume while this snapshot was being read.
+                account.antigravity_suspended = true;
+            }
+        }
+    }
     // The poll's reading of each account that has a `Credits` pause: read here
     // because the pool lock below is synchronous.
     let mut credit_signals: std::collections::HashMap<(String, String), CreditsSignal> =
@@ -2032,7 +2064,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
     let ratios = catalog.map(|c| c.ratios).unwrap_or_default();
     if let Ok(mut p) = pool.lock() {
         p.set_accounts(fresh);
-        for (provider, account_id, model, reason, _err, paused_at) in persisted {
+        for (provider, account_id, model, reason, err, paused_at) in persisted {
             match PauseReason::parse(&reason) {
                 // The one persisted pause with a clock: it runs from when the
                 // vendor refused, so a restart (an upgrade, a reboot) neither
@@ -2061,6 +2093,8 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
                         }
                     }
                 }
+                Some(PauseReason::TosViolation) => {} // already applied to the account above
+                Some(PauseReason::Blocked) => p.restore_blocked_lane(&provider, &account_id, &model, &err),
                 Some(r) => p.pause_lane(&provider, &account_id, &model, r, 0),
                 None => {}
             }
@@ -2141,9 +2175,11 @@ pub fn spawn_lane_loop(
                         },
                         ev.last_error
                     );
-                    let _ = store
-                        .set_lane_pause(&ev.provider, &ev.account_id, &ev.model, r.as_str(), &ev.last_error, now_secs())
-                        .await;
+                    // One account-wide row (empty model) also covers future models.
+                    let model = if r == PauseReason::TosViolation { "" } else { &ev.model };
+                    if let Err(error) = store.set_lane_pause(&ev.provider, &ev.account_id, model, r.as_str(), &ev.last_error, now_secs()).await {
+                        tracing::error!(provider = %ev.provider, account = %ev.account_id, %error, "could not persist pause");
+                    }
                 }
                 Some(r) => tracing::info!(
                     provider = %ev.provider, model = %ev.model,
@@ -2432,7 +2468,40 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
                     );
                 }
             }
-            Err(e) => tracing::warn!(provider = %tool.provider, "refresh failed: {e}"),
+            Err(e) => {
+                tracing::warn!(provider = %tool.provider, "refresh failed: {e}");
+                // Google said the refresh token itself is dead (invalid_grant,
+                // revoked, unauthorized_client …): no retry will ever work, so
+                // every lane of the account comes off the market with an `auth`
+                // pause until the operator signs in again — the same verdict
+                // CLIProxyAPI reaches with its terminal-grant classification.
+                // Persisted, so the rebuild at the end of this tick applies it.
+                if let Some(tg) = e.downcast_ref::<asale_client_core::antigravity_error::TerminalGrant>() {
+                    let models: Vec<String> = pool
+                        .lock()
+                        .map(|p| {
+                            p.lane_views(now)
+                                .into_iter()
+                                .filter(|v| v.provider == tool.provider && v.account_id == tool.account_id)
+                                .map(|v| v.model)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let detail = tg.to_string();
+                    for m in &models {
+                        if let Err(error) = store
+                            .set_lane_pause(&tool.provider, &tool.account_id, m, PauseReason::Auth.as_str(), &detail, now)
+                            .await
+                        {
+                            tracing::error!(provider = %tool.provider, account = %tool.account_id, %error, "could not persist auth pause");
+                        }
+                    }
+                    tracing::warn!(
+                        provider = %tool.provider, account = %tool.account_id, lanes = models.len(),
+                        "refresh token rejected ({}) — account paused until it signs in again", tg.code
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -2615,7 +2684,7 @@ mod tests {
     #[tokio::test]
     async fn antigravity_rejection_withdraws_cached_supply_but_timeout_does_not() {
         let store = LocalStore::open_memory().await.unwrap();
-        let account = asale_client_core::antigravity::Account { project: "p".into(), models: vec!["gemini-3.5-flash".into()] };
+        let account = asale_client_core::antigravity::Account { project: "p".into(), models: vec!["gemini-3.5-flash".into()], ..Default::default() };
         save_antigravity_listing(&store, "test", &account).await.unwrap();
         record_antigravity_refresh(&store, "test", Err(anyhow::anyhow!("connection timed out"))).await;
         let raw = store.get_setting("antigravity_models:test").await.unwrap().unwrap();
@@ -2658,12 +2727,29 @@ mod tests {
             let account = asale_client_core::antigravity::Account {
                 project: project.into(),
                 models: vec![model.into()],
+                ..Default::default()
             };
             save_antigravity_listing(&store, "test", &account).await.unwrap();
             rebuild_pool(&store, &pool).await;
             let picked = pool.lock().unwrap().pick_for_sale(provider, model, None, now_secs());
             assert_eq!(picked.and_then(|lease| lease.antigravity_project).as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn antigravity_retired_ids_sell_under_their_own_id_but_route_to_the_target() {
+        let account = asale_client_core::antigravity::Account {
+            project: "p".into(),
+            models: vec!["gemini-3.1-pro".into()],
+            deprecated: std::collections::BTreeMap::from([("gemini-3-pro".into(), "gemini-3.1-pro".into())]),
+        };
+        let tradable = vec!["gemini-3.1-pro".to_string(), "gemini-3-pro".to_string()];
+        assert_eq!(antigravity_aliases(&account, &tradable), std::collections::BTreeMap::from([
+            ("gemini-3-pro".to_string(), "gemini-3.1-pro".to_string()),
+            ("gemini-3.1-pro".to_string(), "gemini-3.1-pro".to_string()),
+        ]));
+        // An unpriced retired id is not offered at all.
+        assert_eq!(antigravity_aliases(&account, &tradable[..1]).len(), 1);
     }
 
     #[test]
@@ -2777,6 +2863,70 @@ mod tests {
         }
         reported.sort();
         assert_eq!(reported, ["claude-haiku-4-5", "claude-opus-5", "claude-sonnet-5"]);
+    }
+
+    #[tokio::test]
+    async fn antigravity_tos_pauses_only_the_named_account_and_survives_catalog_replacement() {
+        let provider = "antigravity";
+        let seller = "seller";
+        let flash = "gemini-3.5-flash";
+        let opus = "claude-opus-5-5";
+        let next = "claude-sonnet-4-5";
+        let store = Arc::new(LocalStore::open_memory().await.unwrap());
+        let catalog = SellableCatalog {
+            fetched_at: now_secs(),
+            by_provider: [(provider.into(), vec![flash.into(), opus.into(), next.into()])].into(),
+            ..Default::default()
+        };
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog).unwrap()).await.unwrap();
+        for id in [seller, "other"] {
+            store.upsert_tool(provider, id, "unused", &["oauth"], "oauth").await.unwrap();
+            store.set_tool_sell(provider, id, true, 0).await.unwrap();
+            save_antigravity_listing(&store, id, &asale_client_core::antigravity::Account {
+                project: "test-project".into(), models: vec![flash.into(), opus.into()], ..Default::default()
+            }).await.unwrap();
+        }
+        let pool = Arc::new(StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst)));
+        rebuild_pool(&store, &pool).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = spawn_lane_loop(store.clone(), Default::default(), rx);
+        let tokens = PoolTokens { pool: pool.clone(), lanes: Some(tx) };
+        tokens.report(provider, seller, flash, TaskOutcome::Blocked);
+        let lanes = pool.lock().unwrap().lane_views(now_secs());
+        let sibling = lanes.iter().find(|l| l.account_id == seller && l.model == opus).unwrap();
+        assert_eq!(sibling.status, "selling");
+
+        tokens.report(provider, seller, opus, TaskOutcome::AntigravityTosViolation);
+        tokens.report(provider, seller, flash, TaskOutcome::Success { tokens_used: 1 });
+        let lanes = pool.lock().unwrap().lane_views(now_secs());
+        assert_eq!(lanes.len(), 4);
+        for lane in lanes {
+            if lane.account_id == seller {
+                assert_eq!(lane.status, "paused");
+                assert_eq!(lane.paused_reason.as_deref(), Some("tos_violation"));
+                assert_eq!(lane.last_error, "403 reason=tos_violation");
+                assert!(lane.requires_user);
+                assert_eq!(lane.resume_at, 0);
+            } else {
+                assert_eq!(lane.status, "selling");
+            }
+        }
+        drop(tokens);
+        writer.await.unwrap();
+        let rows = store.list_lane_pauses().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].0, &*rows[0].1, &*rows[0].2, &*rows[0].3), (provider, seller, "", "tos_violation"));
+
+        save_antigravity_listing(&store, seller, &asale_client_core::antigravity::Account {
+            project: "test-project".into(), models: vec![next.into()], ..Default::default()
+        }).await.unwrap();
+        let restarted = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        rebuild_pool(&store, &restarted).await;
+        let mut restarted = restarted.lock().unwrap();
+        let lane = restarted.lane_views(now_secs()).into_iter().find(|l| l.model == next).unwrap();
+        assert_eq!(lane.last_error, "403 reason=tos_violation");
+        assert!(restarted.pick_for_sale(provider, next, None, now_secs()).is_none());
+        assert_eq!(restarted.pick_for_sale(provider, flash, None, now_secs()).unwrap().account_id, "other");
     }
 
     #[test]
@@ -3515,6 +3665,7 @@ mod tests {
         save_antigravity_listing(&store, account, &asale_client_core::antigravity::Account {
             project: "test-project".into(),
             models: vec!["claude-opus-5-5-high".into(), "gemini-3-flash".into()],
+            ..Default::default()
         }).await.unwrap();
 
         let windows = |opus_used, opus_reset| json!([

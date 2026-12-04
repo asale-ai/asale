@@ -223,13 +223,15 @@ async fn finish_provider_oauth(
         if tokens["refresh_token"].as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err(err("Antigravity OAuth returned no refresh token. Sign in again and grant offline access."));
         }
-        let info: Value = http.get("https://www.googleapis.com/oauth2/v2/userinfo")
-            .bearer_auth(access).timeout(std::time::Duration::from_secs(15))
-            .send().await.and_then(reqwest::Response::error_for_status)
-            .map_err(|e| antigravity_error("Google account verification", proxy, &e))?
-            .json().await.map_err(|e| antigravity_error("Google account verification", proxy, &e))?;
-        let email = info["email"].as_str().filter(|s| !s.trim().is_empty() && info["verified_email"] == true)
-            .ok_or_else(|| err("Antigravity userinfo returned no verified email"))?;
+        // CLIProxyAPI's login-time identity check: Antigravity UA, capped body,
+        // normalized email, and a verified account with a numeric Google id.
+        let (email, _google_id) = asale_client_core::antigravity::fetch_login_identity(
+            &http,
+            asale_client_core::antigravity::USERINFO_ENDPOINT,
+            access,
+        )
+        .await
+        .map_err(|e| antigravity_error("Google account verification", proxy, e.as_ref()))?;
         tokens["email"] = json!(email);
     }
     let access = tokens["access_token"].as_str().unwrap_or_default();
@@ -286,7 +288,7 @@ async fn finish_provider_oauth(
     // OAuth alone does not establish Code Assist eligibility. Do this before
     // saving any credentials so a rejected client cannot appear as connected.
     let antigravity = if let Some(proxy) = &antigravity_proxy {
-        Some(asale_client_core::antigravity::discover(&http, access).await
+        Some(asale_client_core::antigravity::discover_login(&http, access).await
             .map_err(|e| antigravity_error("project and model discovery", proxy, e.as_ref()))?)
     } else { None };
 

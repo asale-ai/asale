@@ -280,6 +280,18 @@ const laneTone = (l: Lane): LaneTone =>
     : l.status === "off" ? "off"
     : "blocked";
 
+const ANTIGRAVITY_APPEAL_URL = "https://antigravity.google.com/appeal";
+const LEGACY_403 = "upstream refused this machine (403 — region block or network filter)";
+const UPSTREAM_403 = "upstream refused the request (403)";
+
+function isAntigravityTosRefusal(lane: Lane): boolean {
+  return lane.provider === "antigravity" && (lane.paused_reason === "tos_violation" || lane.last_error === "403 reason=tos_violation");
+}
+
+function isGenericUpstream403(lane: Lane): boolean {
+  return lane.last_error === LEGACY_403 || lane.last_error === UPSTREAM_403;
+}
+
 /** How many model families a chart shows before it needs asking. Enough that
  *  the whole price question is answerable at a glance for every provider we
  *  sell, without a hundred-row catalog burying the account below it. */
@@ -388,6 +400,8 @@ function DiscountRank({
     if (l.status === "selling") return t("publish.rank.onSale");
     if (l.status === "withheld") return t("publish.rank.heldOnPrice");
     if (l.status === "off") return t("publish.rank.switchedOff");
+    if (isAntigravityTosRefusal(l)) return t("publish.statusAntigravitySuspended");
+    if (isGenericUpstream403(l)) return t("publish.lanePause.blocked");
     if (l.model_threshold_paused) return t("publish.modelWindowStopped");
     if (l.paused_reason) return t(`publish.lanePause.${l.paused_reason}`, { defaultValue: l.paused_reason });
     return t(`publish.laneStatus.${l.status}`, { defaultValue: l.status });
@@ -415,6 +429,7 @@ function DiscountRank({
           const r = l.ratio;
           const back = countdown(Math.max(l.resume_at, l.cooldown_until ?? 0), now);
           const state = stateText(l);
+          const detail = isAntigravityTosRefusal(l) || isGenericUpstream403(l) ? "HTTP 403" : l.last_error;
           // The newest version leads its family and carries the fold; the rest
           // are its history, set back a step.
           const head = l === fam.latest;
@@ -422,7 +437,7 @@ function DiscountRank({
             <div
               key={lk}
               className={`dr-row ${tone}${l.requires_user ? " attention" : ""}${head ? "" : " sub"}`}
-              title={`${l.model} · ${state}${l.last_error ? `\n${l.last_error}` : ""}`}
+              title={`${l.model} · ${state}${detail ? `\n${detail}` : ""}`}
             >
               <span className="dr-model mono">
                 <span className="dr-name">{l.model}</span>
@@ -2197,7 +2212,10 @@ export function Publish() {
               // "what would I be selling, and at what discount" is a question
               // worth being able to answer *before* flipping the switch.
               const own = lanes.filter((l) => l.provider === a.provider && l.account_id === a.account_id);
-              const recoveryLane = a.provider === "antigravity" && a.sell_enabled && a.status !== "expired" && a.status !== "exhausted"
+              const antigravitySuspended = a.status === "suspended" || own.some(isAntigravityTosRefusal);
+              const genericRefusal = own.some((l) => l.paused_reason === "blocked"
+                || (l.status === "cooldown" && isGenericUpstream403(l)));
+              const recoveryLane = !antigravitySuspended && a.provider === "antigravity" && a.sell_enabled && a.status !== "expired" && a.status !== "exhausted"
                 ? own.find((l) => l.sell_enabled && l.paused_reason === "rate_limit")
                   ?? own.find((l) => l.sell_enabled && l.paused_reason === "model_capacity")
                 : undefined;
@@ -2243,7 +2261,9 @@ export function Publish() {
                       </div>
                       <div className="acct-meta">
                         <span className="mono">{a.provider}</span>
-                        {!legacyGemini && statusPill(a.login_expired ? "expired" : a.status)}
+                        {!legacyGemini && (antigravitySuspended
+                          ? <span className="pill warn">{t("publish.statusAntigravitySuspended")}</span>
+                          : statusPill(a.login_expired ? "expired" : a.status))}
                         {a.shared_with_local_cli
                           ? <span className="pill warn" title={t("publish.sharedHint")}>{t("publish.sharedBadge")}</span>
                           : <span className="pill on" title={t("publish.ownedHint")}>{t("publish.ownedBadge")}</span>}
@@ -2341,7 +2361,7 @@ export function Publish() {
                     </div>
                   )}
                   {recovery && (recovery.good ? <Ok>{recovery.text}</Ok> : <Err>{recovery.text}</Err>)}
-                  {!legacyGemini && deadCred && (
+                  {!legacyGemini && deadCred && !antigravitySuspended && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t(a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
                       {canReauth(a) && (
@@ -2356,12 +2376,18 @@ export function Publish() {
                     </div>
                   )}
 
-                  {/* A different failure that used to wear the same label. The
-                      upstream refused this *machine* — a region it does not
-                      serve, a proxy in the way — and the credential is fine, so
-                      the one thing this banner must not do is send somebody off
-                      to sign in again. */}
-                  {own.some((l) => l.paused_reason === "blocked") && (
+                  {antigravitySuspended ? (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("publish.antigravitySuspendedHint")}</span>
+                      <button
+                        type="button"
+                        className="btn ghost sm callout-act"
+                        onClick={() => void openExternal(ANTIGRAVITY_APPEAL_URL).catch((e) => setAcctErr(errText(e)))}
+                      >
+                        {t("publish.antigravityAppeal")}
+                      </button>
+                    </div>
+                  ) : genericRefusal && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t("publish.blockedHint")}</span>
                     </div>
