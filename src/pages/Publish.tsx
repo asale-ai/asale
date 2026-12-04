@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PROVIDERS as ALL_PROVIDERS } from "@shared/providers.generated";
 import { groupModelsByFamily } from "@shared/model-groups";
@@ -1215,6 +1215,18 @@ function TestResult({ result: r }: { result: SupplyTest }) {
           </div>
         )
       )}
+    </div>
+  );
+}
+
+function SellRule({ label, hint, children }: { label: string; hint: ReactNode; children: ReactNode }) {
+  return (
+    <div className="sell-rule">
+      <div className="sell-rule-copy">
+        <div className="sell-rule-label">{label}</div>
+        <div className="sell-rule-hint">{hint}</div>
+      </div>
+      <div className="sell-rule-controls">{children}</div>
     </div>
   );
 }
@@ -2462,125 +2474,123 @@ export function Publish() {
                   )}
 
                   {open && !legacyGemini && (
-                  <div className="acct-grid">
-                    <div className="acct-limits">
-                      {/* Daily cap: a value with a pencil, an input once clicked */}
-                      <div className="field">
-                        <label>{t("publish.limitLabel")}</label>
-                        {limitEditing === k ? (
+                  <section className="sell-rules" aria-label={t("publish.sellRules")}>
+                    <header className="sell-rules-head">
+                      <h3>{t("publish.sellRules")}</h3>
+                      <span>{t("publish.usedTodayFact")} <strong className="mono tabular">{fmtTokens(a.used_today)}</strong> tokens</span>
+                    </header>
+                    <SellRule
+                      label={t("publish.limitLabel")}
+                      hint={
+                        limit > 0
+                          ? (capPct > 0 ? <>{capPct}% {t("publish.ofSubscription")}</> : t("publish.limitTokensPerDay"))
+                          : t(a.key_based ? "publish.limitUnlimitedKey" : "publish.limitUnlimited")
+                      }
+                    >
+                      {limitEditing === k ? (
+                        <div className="input-row">
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={0}
+                            autoFocus
+                            aria-label={t("publish.limitLabel")}
+                            value={limitDraft[k] ?? ""}
+                            onChange={(e) => setLimitDraft((d) => ({ ...d, [k]: e.target.value }))}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") saveLimit(a);
+                              if (e.key === "Escape") setLimitEditing("");
+                            }}
+                            placeholder="0"
+                          />
+                          <span className="unit">{t("publish.unitTokensDay")}</span>
+                          <button className="btn sm" onClick={() => saveLimit(a)} disabled={!inTauri || !!pending[k]}>
+                            {t("publish.limitSave")}
+                          </button>
+                          <button className="btn sm ghost" onClick={() => setLimitEditing("")}>
+                            {t("publish.limitCancel")}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="value-row">
+                          {/* The unit rides on the number itself. "500K" next
+                              to a percentage band is a quantity with no
+                              dimension, and tokens-vs-dollars is exactly the
+                              guess a seller must not have to make. */}
+                          <span className="value-strong mono tabular">
+                            {limit > 0 ? fmtTokens(limit) : t("publish.limitNoCap")}
+                          </span>
+                          {limit > 0 && <span className="unit">{t("publish.unitTokensDay")}</span>}
+                          <button
+                            className="icon-btn sm"
+                            onClick={() => editLimit(a)}
+                            disabled={!inTauri || !!pending[k]}
+                            title={t("publish.limitEdit")}
+                            aria-label={t("publish.limitEdit")}
+                          >
+                            <IconPencil />
+                          </button>
+                          {limitSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
+                        </div>
+                      )}
+                    </SellRule>
+                    {!a.key_based && (
+                      <SellRule
+                        label={t("publish.windowLimitLabel")}
+                        hint={<>
+                          {t(modelAverage != null ? "publish.modelWindowLimitHint" : "publish.windowLimitHint")}
+                          {windowLimitEdit?.account === k && <div>{t("publish.windowLimitInputHint")}</div>}
+                          {windowLimit > 0 && !upstream && <div>{t("publish.windowLimitNoReading")}</div>}
+                        </>}
+                      >
+                        {windowLimitEdit?.account === k ? (
                           <div className="input-row">
                             <input
-                              className="input mono"
+                              className="input mono band-input"
                               type="number"
                               min={0}
+                              max={100}
+                              step={1}
                               autoFocus
-                              value={limitDraft[k] ?? ""}
-                              onChange={(e) => setLimitDraft((d) => ({ ...d, [k]: e.target.value }))}
+                              aria-label={t("publish.windowLimitLabel")}
+                              value={windowLimitEdit.value}
+                              aria-invalid={windowLimitEdit.value !== "" && !validWindowLimit}
+                              onChange={(e) => setWindowLimitEdit({ account: k, value: e.target.value })}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") saveLimit(a);
-                                if (e.key === "Escape") setLimitEditing("");
+                                if (e.key === "Enter" && validWindowLimit) saveWindowLimit(a, windowLimitValue);
+                                if (e.key === "Escape") setWindowLimitEdit(null);
                               }}
-                              placeholder="0"
                             />
-                            <span className="unit">{t("publish.unitTokensDay")}</span>
-                            <button className="btn sm" onClick={() => saveLimit(a)} disabled={!inTauri || !!pending[k]}>
+                            <span className="unit">%</span>
+                            <button className="btn sm" onClick={() => saveWindowLimit(a, windowLimitValue)} disabled={!inTauri || !!pending[k] || !validWindowLimit}>
                               {t("publish.limitSave")}
                             </button>
-                            <button className="btn sm ghost" onClick={() => setLimitEditing("")}>
+                            <button className="btn sm ghost" onClick={() => setWindowLimitEdit(null)}>
                               {t("publish.limitCancel")}
                             </button>
                           </div>
                         ) : (
                           <div className="value-row">
-                            {/* The unit rides on the number itself. "500K" next
-                                to a percentage band is a quantity with no
-                                dimension, and tokens-vs-dollars is exactly the
-                                guess a seller must not have to make. */}
                             <span className="value-strong mono tabular">
-                              {limit > 0 ? fmtTokens(limit) : t("publish.limitNoCap")}
+                              {windowLimit > 0 ? windowLimit + "%" : t("publish.limitNoCap")}
                             </span>
-                            {limit > 0 && <span className="unit">{t("publish.unitTokensDay")}</span>}
                             <button
                               className="icon-btn sm"
-                              onClick={() => editLimit(a)}
+                              onClick={() => setWindowLimitEdit({ account: k, value: String(windowLimit) })}
                               disabled={!inTauri || !!pending[k]}
-                              title={t("publish.limitEdit")}
-                              aria-label={t("publish.limitEdit")}
+                              title={t("publish.windowLimitEdit")}
+                              aria-label={t("publish.windowLimitEdit")}
                             >
                               <IconPencil />
                             </button>
-                            {limitSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
                           </div>
                         )}
-                        {/* The unit now rides on the value itself, so the hint
-                            carries the thing the number alone cannot say: how
-                            much of the plan a cap that size actually is. */}
-                        <div className="hint">
-                          {limit > 0
-                            ? (capPct > 0
-                                ? <>{capPct}% {t("publish.ofSubscription")}</>
-                                : t("publish.limitTokensPerDay"))
-                            : a.key_based ? t("publish.limitUnlimitedKey") : t("publish.limitUnlimited")}
-                        </div>
-                      </div>
-                      {!a.key_based && (
-                        <div className="field">
-                          <label>{t("publish.windowLimitLabel")}</label>
-                          {windowLimitEdit?.account === k ? (
-                            <div className="input-row">
-                              <input
-                                className="input mono band-input"
-                                type="number"
-                                min={0}
-                                max={100}
-                                step={1}
-                                autoFocus
-                                aria-label={t("publish.windowLimitLabel")}
-                                value={windowLimitEdit.value}
-                                aria-invalid={windowLimitEdit.value !== "" && !validWindowLimit}
-                                onChange={(e) => setWindowLimitEdit({ account: k, value: e.target.value })}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && validWindowLimit) saveWindowLimit(a, windowLimitValue);
-                                  if (e.key === "Escape") setWindowLimitEdit(null);
-                                }}
-                              />
-                              <span className="unit">%</span>
-                              <button className="btn sm" onClick={() => saveWindowLimit(a, windowLimitValue)} disabled={!inTauri || !!pending[k] || !validWindowLimit}>
-                                {t("publish.limitSave")}
-                              </button>
-                              <button className="btn sm ghost" onClick={() => setWindowLimitEdit(null)}>
-                                {t("publish.limitCancel")}
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="value-row">
-                              <span className="value-strong mono tabular">
-                                {windowLimit > 0 ? windowLimit + "%" : t("publish.limitNoCap")}
-                              </span>
-                              <button
-                                className="icon-btn sm"
-                                onClick={() => setWindowLimitEdit({ account: k, value: String(windowLimit) })}
-                                disabled={!inTauri || !!pending[k]}
-                                title={t("publish.windowLimitEdit")}
-                                aria-label={t("publish.windowLimitEdit")}
-                              >
-                                <IconPencil />
-                              </button>
-                            </div>
-                          )}
-                          <div className="hint">{t(modelAverage != null ? "publish.modelWindowLimitHint" : "publish.windowLimitHint")}</div>
-                          {windowLimitEdit?.account === k && <div className="hint">{t("publish.windowLimitInputHint")}</div>}
-                          {windowLimit > 0 && !upstream && <div className="hint">{t("publish.windowLimitNoReading")}</div>}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="field">
-                      {/* The price floor, on the same pattern: the fraction of
-                          list price this subscription is willing to trade at.
-                          A model the market has pushed below it leaves the
-                          market until it comes back — see the chart below. */}
-                      <label className="acct-sub-label after">{t("publish.bandLabel")}</label>
+                      </SellRule>
+                    )}
+                    <SellRule
+                      label={t("publish.bandLabel")}
+                      hint={t("publish.bandHintFloor", { lo: floor })}
+                    >
                       {bandEditing === k ? (
                         <div className="band-edit">
                           <div className="input-row">
@@ -2641,18 +2651,11 @@ export function Publish() {
                           {bandSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
                         </div>
                       )}
-                      {/* Say what the setting *does*, in the same words the
-                          chart below uses, rather than restating its units. */}
-                      <div className="hint">
-                        {t("publish.bandHintFloor", { lo: floor })}
-                      </div>
-
-                      {/* How much of this subscription is on offer at any one
-                          moment. Declared to the market, so the gateway stops
-                          handing this account work past the number rather than
-                          this device having to refuse it — a refusal costs the
-                          lane's reputation, a ceiling does not. */}
-                      <label className="acct-sub-label after">{t("publish.lanesLabel")}</label>
+                    </SellRule>
+                    <SellRule
+                      label={t("publish.lanesLabel")}
+                      hint={t("publish.lanesHint", { n: slots })}
+                    >
                       {slotsEditing === k ? (
                         <div className="band-edit">
                           <div className="input-row">
@@ -2710,14 +2713,11 @@ export function Publish() {
                           {slotsSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
                         </div>
                       )}
-                      <div className="hint">{t("publish.lanesHint", { n: slots })}</div>
-
-                      {/* Which of this subscription's models are for sale. No
-                          picks means all of them, which is the default and the
-                          only answer that stays right as the platform prices
-                          new models — narrowing is a decision, and it has to be
-                          made again for anything new. */}
-                      <label className="acct-sub-label after">{t("publish.sellModelsLabel")}</label>
+                    </SellRule>
+                    <SellRule
+                      label={t("publish.sellModelsLabel")}
+                      hint={t("publish.sellModelsHint")}
+                    >
                       <div className="value-row">
                         <span className="value-strong">
                           {a.sell_models.length > 0
@@ -2734,26 +2734,8 @@ export function Publish() {
                         title={t("publish.sellModelsPick")}
                         addLabel={t("publish.sellModelsAdd")}
                       />
-                      <div className="hint">{t("publish.sellModelsHint")}</div>
-                    </div>
-
-                    {/* No expiry here: the only timestamp we hold is the access
-                        token's, which the daemon refreshes on its own — showing
-                        it reads as "this subscription dies tonight". A
-                        credential that really is dead says so in the status
-                        pill and the note above. */}
-                    <div className="fact-grid tight">
-                      <div className="fact">
-                        <span className="fact-k">{t("publish.usedTodayFact")}</span>
-                        <span className="fact-v mono">{fmtTokens(a.used_today)}</span>
-                      </div>
-                      {/* No "quota left" row. The only honest answer to how much
-                          a subscription has left is the provider's own
-                          percentage, which is the bar above; the token figure
-                          that used to sit here was `guessed cap − what we sold`,
-                          and it was wrong by an order of magnitude. */}
-                    </div>
-                  </div>
+                    </SellRule>
+                  </section>
                   )}
 
                   {/* Per-model price and state, then where the credential came

@@ -1176,17 +1176,32 @@ select.input {
 }
 .acct-model-quota-name { flex: 1 1 12rem; overflow-wrap: anywhere; }
 
-/* The settings run the whole height of the tile, the fact strip is two short
-   readings — so the settings take the elastic column and their hints get a
-   full line instead of wrapping at 260px against empty space. */
-.acct-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 300px); gap: var(--s20); align-items: start; }
-@media (max-width: 700px) { .acct-grid { grid-template-columns: 1fr; } }
-.acct-grid > .field { margin-bottom: 0; }
-.acct-limits { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s20); }
-.acct-limits > .field { margin-bottom: 0; }
-.acct-limits .input-row { flex-wrap: wrap; }
-.acct-limits .input-row > .input:not(.band-input) { width: auto; flex: 1 1 6rem; }
-@media (max-width: 700px) { .acct-limits { grid-template-columns: 1fr; } }
+/* Account sell rules share one list within the expanded account. */
+.sell-rules { container-type: inline-size; min-width: 0; }
+.sell-rules-head, .sell-rule {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--s4) var(--s16); border-top: 1px solid var(--line-2);
+}
+.sell-rules-head { flex-wrap: wrap; padding-block: var(--s8); font-size: var(--fs-meta); color: var(--fg-2); }
+.sell-rules-head h3 { margin: 0; font-size: var(--fs-body); font-weight: 600; color: var(--fg); }
+.sell-rules-head strong { color: var(--fg); }
+.sell-rule { padding-block: var(--s6); }
+.sell-rule-copy { flex: 1; min-width: 0; }
+.sell-rule-label { font-size: var(--fs-sub); font-weight: 500; }
+.sell-rule-hint { font-size: var(--fs-meta); line-height: 1.4; color: var(--fg-2); }
+.sell-rule-controls, .sell-rule-controls :is(.input-row, .value-row, .chips, .band-presets) {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--s6);
+}
+.sell-rule-controls { min-width: 0; max-width: 52%; }
+.sell-rule-controls .band-edit { align-items: flex-end; max-width: 100%; }
+.sell-rule-controls .input-row > .input:not(.band-input) { width: 7rem; max-width: 100%; }
+.sell-rule-controls .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+@container (max-width: 30rem) {
+  .sell-rule { flex-wrap: wrap; }
+  .sell-rule-copy { flex-basis: 12rem; }
+  .sell-rule-controls { max-width: 100%; margin-inline-start: auto; }
+}
+
 .acct-sub-label { font-size: var(--fs-meta); color: var(--fg-2); margin-bottom: var(--s8); }
 .acct-sub-label.after { margin: var(--s8) 0 0; }
 
