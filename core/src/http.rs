@@ -104,7 +104,7 @@ static SYSTEM: RwLock<Option<Option<String>>> = RwLock::new(None);
 /// Cached clients, each tagged with the proxy it was built for so a preference
 /// change rebuilds instead of serving a stale route.
 static UPSTREAM: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
-type SaleClients = HashMap<Option<String>, reqwest::Client>;
+type SaleClients = HashMap<(Option<String>, bool), reqwest::Client>;
 static SALE: LazyLock<RwLock<SaleClients>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 static PLAIN: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
 
@@ -187,20 +187,39 @@ pub fn upstream() -> reqwest::Client {
 /// Choose the upstream client for a market lease. Explicit account settings
 /// apply independently, while Auto uses the environment and OS proxy.
 pub fn for_sale(pref: &ProxyPref) -> reqwest::Client {
+    sale_client(pref, true)
+}
+
+/// Antigravity uses the account's sell route and treats redirects as responses.
+pub fn for_antigravity(pref: &ProxyPref) -> reqwest::Client {
+    sale_client(pref, false)
+}
+
+fn sale_client(pref: &ProxyPref, follow_redirects: bool) -> reqwest::Client {
     let proxy = match pref {
         ProxyPref::Auto => ambient_proxy(),
         ProxyPref::Direct => None,
-        ProxyPref::Manual(url) => Some(url.clone()),
+        // Match CLIProxyAPI for manual sell routes. With reqwest's socks5://,
+        // local DNS resolves the target and only the first address is sent.
+        // Passing the hostname lets the proxy choose an address it can reach.
+        ProxyPref::Manual(url) => Some(match url.strip_prefix("socks5://") {
+            Some(address) => format!("socks5h://{address}"),
+            None => url.clone(),
+        }),
     };
-    if let Some(client) = SALE.read().unwrap().get(&proxy) {
+    let key = (proxy, follow_redirects);
+    if let Some(client) = SALE.read().unwrap().get(&key) {
         return client.clone();
     }
     let mut clients = SALE.write().unwrap();
     // Bound the number of retained clients when an operator rotates proxy URLs.
-    if clients.len() >= 32 && !clients.contains_key(&proxy) {
+    if clients.len() >= 32 && !clients.contains_key(&key) {
         clients.clear();
     }
-    clients.entry(proxy).or_insert_with_key(|url| build(url.as_deref())).clone()
+    clients
+        .entry(key)
+        .or_insert_with_key(|(url, follow)| build_inner(url.as_deref(), false, *follow))
+        .clone()
 }
 
 /// The shared client for asale's own server and loopback services.
@@ -218,7 +237,7 @@ fn cached(
             return client.clone();
         }
     }
-    let client = build_inner(want.as_deref(), identify_to_asale);
+    let client = build_inner(want.as_deref(), identify_to_asale, true);
     *slot.write().unwrap() = Some((want, client.clone()));
     client
 }
@@ -227,18 +246,21 @@ fn cached(
 /// before it is saved).
 pub fn build(proxy: Option<&str>) -> reqwest::Client {
     // A probe, not a call to asale — nothing should be told our version by it.
-    build_inner(proxy, false)
+    build_inner(proxy, false, true)
 }
 
 /// `identify_to_asale` adds the version header the platform's minimum-version
 /// gate reads. Only for asale's own hosts: a provider has no use for our build
 /// number, and every header we add to a provider request is one more thing that
 /// can differ from what their SDK sends and trip an anti-abuse heuristic.
-fn build_inner(proxy: Option<&str>, identify_to_asale: bool) -> reqwest::Client {
+fn build_inner(proxy: Option<&str>, identify_to_asale: bool, follow_redirects: bool) -> reqwest::Client {
     // `.no_proxy()` first: left to itself reqwest re-reads `https_proxy` & co.
     // and would quietly proxy a connection we resolved as direct, making
     // "off" a lie. Resolution above is the authority, not reqwest.
     let mut b = reqwest::Client::builder().user_agent(UA).connect_timeout(Duration::from_secs(20)).no_proxy();
+    if !follow_redirects {
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
     if identify_to_asale {
         let mut h = reqwest::header::HeaderMap::new();
         h.insert(
@@ -257,7 +279,12 @@ fn build_inner(proxy: Option<&str>, identify_to_asale: bool) -> reqwest::Client 
     }
     b.build().unwrap_or_else(|e| {
         tracing::warn!("http client build failed ({e}); falling back to defaults");
-        reqwest::Client::new()
+        if follow_redirects {
+            reqwest::Client::new()
+        } else {
+            reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .build().expect("default Antigravity HTTP client")
+        }
     })
 }
 
@@ -270,7 +297,7 @@ pub fn validate(url: &str) -> Result<(), String> {
     }
     let scheme = url.split("://").next().unwrap_or("");
     if !url.contains("://") || !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
-        return Err("proxy address must start with http://, https:// or socks5://".into());
+        return Err("proxy address must start with http://, https://, socks5:// or socks5h://".into());
     }
     reqwest::Proxy::all(url).map(|_| ()).map_err(|_| "proxy address is invalid".into())
 }
@@ -480,9 +507,85 @@ mod tests {
     fn validate_rejects_what_would_strand_the_daemon() {
         assert!(validate("http://127.0.0.1:7890").is_ok());
         assert!(validate("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate("socks5h://127.0.0.1:1080").is_ok());
         assert!(validate("").is_err(), "empty");
         assert!(validate("127.0.0.1:7890").is_err(), "no scheme");
         assert!(validate("ftp://127.0.0.1:21").is_err(), "unsupported scheme");
+    }
+
+    #[tokio::test]
+    async fn manual_sell_socks5_sends_destination_name_through_authenticated_proxy() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const DESTINATION: &str = "sale-provider.invalid";
+        for scheme in ["socks5", "socks5h"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = for_antigravity(&ProxyPref::Manual(format!("{scheme}://user:pass@{address}")));
+
+            let check_proxy = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), 5);
+                let method_count = socket.read_u8().await.unwrap() as usize;
+                let mut methods = vec![0; method_count];
+                socket.read_exact(&mut methods).await.unwrap();
+                assert!(methods.contains(&2));
+                socket.write_all(&[5, 2]).await.unwrap();
+
+                let mut auth = [0; 11];
+                socket.read_exact(&mut auth).await.unwrap();
+                assert_eq!(&auth, b"\x01\x04user\x04pass");
+                socket.write_all(&[1, 0]).await.unwrap();
+
+                let mut request = [0; 5];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, [5, 1, 0, 3, DESTINATION.len() as u8]);
+                let mut host = vec![0; DESTINATION.len()];
+                socket.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, DESTINATION.as_bytes());
+                assert_eq!(socket.read_u16().await.unwrap(), 80);
+                socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]).await.unwrap();
+
+                let mut headers = BufReader::new(&mut socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(headers.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                Ok::<_, reqwest::Error>(())
+            };
+            let send = client.get(format!("http://{DESTINATION}/")).send();
+            let (_, response) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(check_proxy, send)
+            }).await.unwrap().unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_client_does_not_follow_onboarding_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = for_antigravity(&ProxyPref::Direct);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let response = client.post(format!("http://{address}/v1internal:onboardUser"))
+            .bearer_auth("test").timeout(Duration::from_secs(2)).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        server.await.unwrap();
     }
 
     #[test]

@@ -106,10 +106,63 @@ fn project(value: &Value) -> Option<String> {
         let v = &value[key];
         v.as_str()
             .or_else(|| v["id"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(project_id)
             .map(str::to_owned)
     })
+}
+
+fn project_id(value: &str) -> Option<&str> {
+    let value = value.trim_matches(' ');
+    let id = match value.split_once('/') {
+        Some((prefix, id)) if prefix.eq_ignore_ascii_case("projects") => id,
+        _ => value,
+    };
+    (!id.is_empty()
+        && !id.contains('/')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+        && ![
+            "default-cli-project",
+            "outside-of-project",
+            "agy-sobi-project",
+        ]
+        .iter()
+        .any(|placeholder| id.eq_ignore_ascii_case(placeholder)))
+    .then_some(id)
+}
+
+fn onboarding_base(loaded: &Value) -> Option<String> {
+    ["endpointUrl", "endpoint_url"]
+        .into_iter()
+        .filter_map(|key| loaded[key].as_str())
+        .find_map(|raw| {
+            // The OAuth bearer token may only go to a Google API HTTPS origin.
+            // Validate the raw authority before URL normalization and rebuild
+            // the API path ourselves.
+            let (scheme, authority) = raw
+                .trim_matches(' ')
+                .trim_end_matches('/')
+                .split_once("://")?;
+            let host = authority
+                .strip_suffix(":443")
+                .unwrap_or(authority)
+                .to_ascii_lowercase();
+            if !scheme.eq_ignore_ascii_case("https")
+                || !host.ends_with(".googleapis.com")
+                || host.len() > 253
+                || !host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            Some(format!("https://{host}/v1internal"))
+        })
 }
 
 fn selected_tier(loaded: &Value) -> Option<&str> {
@@ -167,20 +220,28 @@ pub async fn resolve_project(http: &reqwest::Client, token: &str) -> anyhow::Res
     resolve_project_at(http, INFERENCE, INFERENCE, token).await
 }
 
-async fn resolve_project_at(
+async fn load_code_assist(
     http: &reqwest::Client,
     control: &str,
-    inference: &str,
     token: &str,
-) -> anyhow::Result<String> {
-    let loaded = call(
+) -> anyhow::Result<Value> {
+    call(
         http,
         control,
         "loadCodeAssist",
         token,
         json!({"metadata":{"ideType":"ANTIGRAVITY"}, "mode":"FULL_ELIGIBILITY_CHECK"}),
     )
-    .await?;
+    .await
+}
+
+async fn resolve_project_at(
+    http: &reqwest::Client,
+    control: &str,
+    inference: &str,
+    token: &str,
+) -> anyhow::Result<String> {
+    let loaded = load_code_assist(http, control, token).await?;
     let tier = selected_tier(&loaded);
     check_eligibility(&loaded, tier)?;
     if let Some(id) = project(&loaded) {
@@ -188,10 +249,22 @@ async fn resolve_project_at(
     }
     let tier =
         tier.ok_or_else(|| anyhow::anyhow!("Antigravity returned no eligible onboarding tier"))?;
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        onboard(http, inference, token, tier),
-    )
+    let routed = onboarding_base(&loaded);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let base = routed.as_deref().unwrap_or(inference);
+        if let Some(id) = onboard(http, base, inference, token, tier).await? {
+            return Ok(id);
+        }
+        // The completed operation can omit the project. Read it from account
+        // state once without submitting a second onboarding operation.
+        let reloaded = load_code_assist(http, control, token).await?;
+        let reloaded_tier = selected_tier(&reloaded).unwrap_or(tier);
+        check_eligibility(&loaded, Some(reloaded_tier))?;
+        check_eligibility(&reloaded, Some(reloaded_tier))?;
+        project(&reloaded).ok_or_else(|| anyhow::anyhow!(
+            "Google returned no Antigravity project after onboarding. Open Google Antigravity with the same account and complete any setup prompts, then reconnect in Asale."
+        ))
+    })
     .await
     .map_err(|_| anyhow::anyhow!("Antigravity onboarding timed out"))?
 }
@@ -215,18 +288,24 @@ fn onboard_poll_url(base: &str, name: &str) -> anyhow::Result<String> {
 
 async fn onboard(
     http: &reqwest::Client,
-    base: &str,
+    mut base: &str,
+    fallback: &str,
     token: &str,
     tier: &str,
-) -> anyhow::Result<String> {
-    let mut operation = call(
-        http,
-        base,
-        "onboardUser",
-        token,
-        json!({"tierId":tier, "metadata":{"ideType":"ANTIGRAVITY"}}),
-    )
-    .await?;
+) -> anyhow::Result<Option<String>> {
+    let body = json!({"tierId":tier, "metadata":{"ideType":"ANTIGRAVITY"}});
+    let mut operation = match call(http, base, "onboardUser", token, body.clone()).await {
+        Err(error)
+            if base != fallback
+                && error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|e| matches!(e.status, 404 | 405 | 501)) =>
+        {
+            base = fallback;
+            call(http, base, "onboardUser", token, body).await?
+        }
+        result => result?,
+    };
     if operation["done"] != true {
         let name = operation["name"]
             .as_str()
@@ -237,9 +316,7 @@ async fn onboard(
             operation = request_json(http.get(&url), "poll onboarding", &url, token).await?;
         }
     }
-    project(&operation["response"])
-        .or_else(|| project(&operation))
-        .ok_or_else(|| anyhow::anyhow!("Antigravity onboarding returned no project"))
+    Ok(project(&operation["response"]).or_else(|| project(&operation)))
 }
 
 /// Both login and periodic publication use the account's actual model catalog.
@@ -586,6 +663,34 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_uses_only_https_google_api_origins() {
+        assert_eq!(
+            onboarding_base(
+                &json!({"endpoint_url": " HTTPS://Regional-Cloudcode-PA.GoogleAPIs.com:443/ "})
+            )
+            .as_deref(),
+            Some("https://regional-cloudcode-pa.googleapis.com/v1internal")
+        );
+        for endpoint in [
+            "http://regional-cloudcode-pa.googleapis.com",
+            "https://example.invalid",
+            "https://example.invalid@cloudcode-pa.googleapis.com",
+            "https://cloudcode-pa.googleapis.com.example.invalid",
+            "https://cloudcode-pa.googleapis.com:8443",
+            "https://cloudcode-pa.googleapis.com/other",
+            "https://cloudcode-pa.googleapis.com/?",
+            "https://cloudcode-pa.googleapis.com/#",
+            "https://foo..googleapis.com",
+            "https://foo.googleapis.com\n",
+        ] {
+            assert!(
+                onboarding_base(&json!({"endpointUrl": endpoint})).is_none(),
+                "{endpoint:?}"
+            );
+        }
+    }
+
+    #[test]
     fn claude_tool_schemas_are_normalized_without_changing_history() {
         let history = json!([{"role":"model","parts":[{"functionCall":{"name":"run","args":{"default":42,"type":"literal","additionalProperties":false}}}]}]);
         let body = json!({"contents":history,"tools":[{"functionDeclarations":[{"name":"run","parametersJsonSchema":{
@@ -675,27 +780,44 @@ mod tests {
     #[tokio::test]
     async fn discovery_uses_the_managed_project_to_fetch_account_models() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for onboarding in [false, true] {
+        for (onboarding, empty_operation, reloaded_project) in [
+            (false, false, None),
+            (true, false, None),
+            (true, true, Some("projects/managed")),
+            (true, true, None),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
-                let mut steps = vec![
-                    (
-                        "loadCodeAssist",
-                        if onboarding {
-                            json!({"currentTier":{"id":"paid-tier"},"ineligibleTiers":[{"tierId":"other-tier","reasonCode":"INELIGIBLE_ACCOUNT","reasonMessage":"not on the other plan"}]})
-                        } else {
-                            json!({"cloudaicompanionProject":{"id":"managed"}})
-                        },
-                    ),
-                    (
+                let mut steps = vec![(
+                    "loadCodeAssist",
+                    if onboarding {
+                        json!({"currentTier":{"id":"paid-tier"},"ineligibleTiers":[{"tierId":"other-tier","reasonCode":"INELIGIBLE_ACCOUNT","reasonMessage":"not on the other plan"}]})
+                    } else {
+                        json!({"cloudaicompanionProject":{"id":"managed"}})
+                    },
+                )];
+                if onboarding {
+                    steps.push(("onboardUser", json!({"name":"operations/activate"})));
+                    let completed = if empty_operation {
+                        json!({"done":true,"response":{}})
+                    } else {
+                        json!({"done":true,"response":{"cloudaicompanionProject":{"id":"managed"}}})
+                    };
+                    steps.push(("poll", completed));
+                    if empty_operation {
+                        let reloaded = match reloaded_project {
+                            Some(id) => json!({"cloudaicompanionProject":{"id":id}}),
+                            None => json!({"cloudaicompanionProject":"agy-sobi-project"}),
+                        };
+                        steps.push(("loadCodeAssist", reloaded));
+                    }
+                }
+                if !empty_operation || reloaded_project.is_some() {
+                    steps.push((
                         "fetchAvailableModels",
                         json!({"models":{"gemini-3.5-flash":{},"claude-sonnet-4-5":{}}}),
-                    ),
-                ];
-                if onboarding {
-                    steps.insert(1, ("onboardUser", json!({"name":"operations/activate"})));
-                    steps.insert(2, ("poll", json!({"done":true,"response":{"cloudaicompanionProject":{"id":"managed"}}})));
+                    ));
                 }
                 for (method, body) in steps {
                     let (mut socket, _) = listener.accept().await.unwrap();
@@ -744,12 +866,25 @@ mod tests {
                 }
             });
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let account = discover_at(&http, &base, &base, "test").await.unwrap();
-            assert_eq!(account.project, "managed");
-            assert_eq!(
-                account.models,
-                vec!["claude-sonnet-4-5", "gemini-3.5-flash"]
-            );
+            let result = tokio::time::timeout(
+                Duration::from_secs(8),
+                discover_at(&http, &base, &base, "test"),
+            )
+            .await
+            .unwrap();
+            if empty_operation && reloaded_project.is_none() {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no Antigravity project after onboarding"));
+            } else {
+                let account = result.unwrap();
+                assert_eq!(account.project, "managed");
+                assert_eq!(
+                    account.models,
+                    vec!["claude-sonnet-4-5", "gemini-3.5-flash"]
+                );
+            }
             server.await.unwrap();
         }
     }

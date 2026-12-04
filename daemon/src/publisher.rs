@@ -434,7 +434,7 @@ async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store
         let row = tool.clone();
         tokio::spawn(async move {
             let Some(token) = keychain::get(&row.keychain_ref).ok().flatten() else { return };
-            let http = asale_client_core::http::for_sale(&row.sell_proxy);
+            let http = asale_client_core::http::for_antigravity(&row.sell_proxy);
             let result = asale_client_core::antigravity::discover(&http, &token).await;
             record_antigravity_refresh(&bg, &row.account_id, result).await;
         });

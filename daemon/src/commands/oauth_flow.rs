@@ -211,7 +211,7 @@ async fn finish_provider_oauth(
     let (http, antigravity_proxy) = if provider == "antigravity" {
         // Freeze the route for this sign-in before making its first Google request.
         let proxy = take_sell_proxy(state, flow_id).await?.unwrap_or(ProxyPref::Auto);
-        (asale_client_core::http::for_sale(&proxy), Some(proxy))
+        (asale_client_core::http::for_antigravity(&proxy), Some(proxy))
     } else {
         (asale_client_core::http::upstream(), None)
     };

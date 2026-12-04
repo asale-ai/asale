@@ -822,7 +822,13 @@ pub async fn execute(
         let antigravity_subscription = provider == "antigravity" && custom.is_none();
         let gemini_subscription = matches!(provider.as_str(), "gemini" | "antigravity") && custom.is_none();
         // Resolve the route after every lease, including failover to a different account.
-        let sale_http = lease.sell_proxy.as_ref().map(crate::http::for_sale);
+        let sale_http = if antigravity_subscription {
+            Some(crate::http::for_antigravity(
+                lease.sell_proxy.as_ref().unwrap_or(&crate::http::ProxyPref::Auto),
+            ))
+        } else {
+            lease.sell_proxy.as_ref().map(crate::http::for_sale)
+        };
         let http = sale_http.as_ref().unwrap_or(http);
         let mut builder = http.request(method, &url);
         // A subscription request rebuilds Claude Code's own header identity below,

@@ -17,8 +17,10 @@ checks `loadCodeAssist` eligibility, performs `onboardUser` when required, and
 fetches `fetchAvailableModels` before saving the account. Apply the sell proxy in
 the login dialog before opening the authorization URL. The daemon uses that
 route for token exchange, eligibility checks, model discovery, refresh, and
-inference. Publication is limited to discovered, authorized, and priced text
-models from Google's and Anthropic's catalog entries.
+inference. Manual sell proxies accept both `socks5://` and `socks5h://` and
+resolve provider hostnames at the proxy. In v1.5.4, enter `socks5h://` to
+select proxy-side DNS explicitly. Publication is limited to discovered,
+authorized, and priced text models from Google's and Anthropic's catalog entries.
 A missing model list publishes no supply. Entitlements refresh in the background
 and model aliases retain the upstream's spelling. Transient discovery failures
 keep the last catalog; an explicit `UNSUPPORTED_CLIENT` clears it.
