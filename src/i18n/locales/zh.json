@@ -166,6 +166,7 @@
     "windowUpstream": "订阅窗口已用（{{window}}，服务商实时）",
     "windowReset": "下次重置 {{time}}（本地时间）",
     "usedTodayFact": "今日已售出（UTC）",
+    "connectAntigravity": "连接 Antigravity",
     "expiredHint": "该凭证已失效或无法自动刷新，请重新连接账号后再卖出。",
     "codexLoginExpired": "Codex 登录已过期。请在「卖出」页点击该账号右侧的刷新按钮重新登录。",
     "reauth": "重新登录",
@@ -1259,6 +1260,7 @@
     },
     "oauth": {
       "unknownProvider": "不支持的登录方式：{{provider}}。",
+      "geminiRetired": "Gemini 订阅卖出已迁移至 Antigravity。请通过 Antigravity 连接 Google 账号后再卖出。",
       "providerUnconfigured": "这个客户端版本没有内置 {{provider}} 登录所需的 OAuth 凭据，所以该入口用不了。请改用打包时注入了凭据的版本，或在启动客户端前用环境变量提供（见 .env.package.example）。",
       "notConfigured": "本站未启用 {{provider}} 登录。",
       "halfConfigured": "{{provider}} 登录配置不完整：{{missing}} 为空。",

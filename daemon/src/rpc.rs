@@ -475,7 +475,12 @@ rpc_args! {
     RegisterArgs   { email: String, password: String, #[serde(default)] region: String }
     EmailArgs      { email: String }
     ProviderArgs   { provider: String }
-    OauthLoginArgs { provider: String, #[serde(default, alias = "open_local")] open_local: Option<bool> }
+    OauthLoginArgs {
+        provider: String,
+        #[serde(default, alias = "open_local")] open_local: Option<bool>,
+        #[serde(default)] proxy_mode: Option<String>,
+        #[serde(default)] proxy_url: String,
+    }
     OauthSellProxyArgs {
         #[serde(alias = "flow_id")] flow_id: String,
         mode: String,
@@ -811,7 +816,10 @@ async fn rpc(
         // ── browser OAuth ───────────────────────────────────────────────
         "oauth_login" => {
             let p: OauthLoginArgs = args(&a)?;
-            commands::oauth_login(st, p.provider, p.open_local.unwrap_or(false)).await?
+            let proxy = p.proxy_mode.as_deref()
+                .map(|mode| commands::settings::parse_proxy_pref(mode, &p.proxy_url))
+                .transpose()?;
+            commands::oauth_login(st, p.provider, p.open_local.unwrap_or(false), proxy).await?
         },
         "set_oauth_sell_proxy" => {
             let p: OauthSellProxyArgs = args(&a)?;

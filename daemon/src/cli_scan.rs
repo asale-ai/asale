@@ -5,8 +5,6 @@
 //!   - Claude Code: macOS Keychain service "Claude Code-credentials" (via
 //!     `security find-generic-password -w`), then `~/.claude/.credentials.json`.
 //!   - Codex: macOS Keychain service "Codex Auth", then `~/.codex/auth.json`.
-//!   - Gemini (gemini-cli): macOS Keychain "gemini-cli-oauth"/"main-account",
-//!     then `~/.gemini/oauth_creds.json`.
 
 use asale_client_core::cli_import::{self, CliCred, SourcedCred};
 use serde::Serialize;
@@ -130,18 +128,6 @@ fn sources(provider: &str) -> Vec<(String, Option<String>, Parser)> {
                 format!("{h}/.codex/auth.json"),
                 std::fs::read_to_string(format!("{h}/.codex/auth.json")).ok(),
                 cli_import::parse_codex_auth as Parser,
-            ),
-        ],
-        "gemini" => vec![
-            (
-                "keychain:gemini-cli-oauth".to_string(),
-                read_os_keychain("gemini-cli-oauth", Some("main-account")),
-                cli_import::parse_gemini_oauth_creds as Parser,
-            ),
-            (
-                format!("{h}/.gemini/oauth_creds.json"),
-                std::fs::read_to_string(format!("{h}/.gemini/oauth_creds.json")).ok(),
-                cli_import::parse_gemini_oauth_creds as Parser,
             ),
         ],
         _ => vec![],

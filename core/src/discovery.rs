@@ -683,6 +683,24 @@ impl GeminiAdapter {
     }
 }
 
+impl GeminiAdapter {
+    async fn refresh_with_client(&self, http: &reqwest::Client, provider: &str, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+        let params = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", self.client_id.as_str()),
+            ("client_secret", self.client_secret.as_str()),
+        ];
+        let response = http.post("https://oauth2.googleapis.com/token")
+            .form(&params).timeout(Duration::from_secs(30)).send().await?;
+        let mut token = parse_token_response(provider, response).await?;
+        if token.refresh_token.is_none() {
+            token.refresh_token = Some(refresh_token.to_string());
+        }
+        Ok(token)
+    }
+}
+
 #[async_trait]
 impl ToolAdapter for GeminiAdapter {
     fn provider(&self) -> Provider {
@@ -690,21 +708,7 @@ impl ToolAdapter for GeminiAdapter {
     }
 
     async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
-        // Google token endpoint uses form-encoded params and does not rotate the
-        // refresh token.
-        let params = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", self.client_id.as_str()),
-            ("client_secret", self.client_secret.as_str()),
-        ];
-        let resp = crate::http::upstream().post("https://oauth2.googleapis.com/token").form(&params).send().await?;
-        let mut t = parse_token_response("gemini", resp).await?;
-        // Google omits refresh_token on refresh: keep the existing one.
-        if t.refresh_token.is_none() {
-            t.refresh_token = Some(refresh_token.to_string());
-        }
-        Ok(t)
+        self.refresh_with_client(&crate::http::upstream(), "gemini", refresh_token).await
     }
 
     fn upstream(&self) -> UpstreamSpec {
@@ -718,12 +722,18 @@ impl ToolAdapter for GeminiAdapter {
 /// Antigravity uses its own OAuth client while sharing Google's refresh protocol.
 pub struct AntigravityAdapter(pub GeminiAdapter);
 
+impl AntigravityAdapter {
+    pub async fn refresh_for_sale(&self, refresh_token: &str, proxy: &crate::http::ProxyPref) -> anyhow::Result<RefreshedToken> {
+        self.0.refresh_with_client(&crate::http::for_sale(proxy), "antigravity", refresh_token).await
+    }
+}
+
 #[async_trait]
 impl ToolAdapter for AntigravityAdapter {
     fn provider(&self) -> Provider { Provider::Antigravity }
 
     async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
-        self.0.refresh(refresh_token).await
+        self.0.refresh_with_client(&crate::http::upstream(), "antigravity", refresh_token).await
     }
 
     fn upstream(&self) -> UpstreamSpec {

@@ -1606,6 +1606,38 @@ async fn the_connect_offer_answers_either_way() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn retired_gemini_can_be_migrated_but_cannot_publish_or_reconnect() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let _sb = Sandbox::new("gemini-retired");
+    let state = signed_in_state().await;
+    as_operator(&state, Some(false)).await;
+    for answered in [true, false] {
+        let offer = commands::connect_offer(&state).await.unwrap();
+        assert_eq!(offer["answered"], answered);
+        let providers = offer["providers"].as_array().unwrap();
+        assert!(!providers.iter().any(|p| p == "gemini"));
+        assert!(providers.iter().any(|p| p == "antigravity"));
+        *state.capabilities.write().await = None;
+    }
+
+    seed_catalog(&state.store, serde_json::json!({"gemini": ["gemini-4-flash"]})).await;
+    state.store.upsert_tool("gemini", "old", "old-ref", &["oauth"], "oauth").await.unwrap();
+    state.store.set_tool_sell("gemini", "old", true, 0).await.unwrap();
+    assert!(!commands::publish_wanted(&state).await);
+    let accounts = commands::list_accounts(&state).await.unwrap();
+    let old = &accounts.as_array().unwrap()[0];
+    assert_eq!(old["provider"], "gemini");
+    assert_eq!(old["sell_enabled"], false);
+    let lanes = commands::list_lanes(&state).await.unwrap();
+    assert!(lanes["lanes"].as_array().unwrap().is_empty());
+
+    let login_error = commands::oauth_login(&state, "gemini".into(), false, None).await.unwrap_err();
+    assert_eq!(login_error.key.as_deref(), Some("errors.oauth.geminiRetired"));
+    let import_error = commands::import_from_cli(&state, "gemini".into()).await.unwrap_err();
+    assert_eq!(import_error.key.as_deref(), Some("errors.oauth.geminiRetired"));
+}
+
 /// A family a stock build does not draw has to be granted before it can be
 /// connected.
 ///

@@ -52,7 +52,7 @@ interface SellerStatus {
 // which is the failure these used to produce silently.
 
 /** Subscriptions connected by signing in through a loopback OAuth callback. */
-const PROVIDERS = ALL_PROVIDERS.filter((p) => p.credential === "oauth");
+const PROVIDERS = ALL_PROVIDERS.filter((p) => p.credential === "oauth" && p.id !== "gemini");
 
 /** Subscriptions authorised by device code. Same two-step flow, except the
  *  user confirms a short code instead of being redirected back — which is why
@@ -186,7 +186,7 @@ type ConnectOffer = { providers: string[]; sections: OfferSection[] };
 /** What is drawn before the daemon has answered — offline, signed out, or an
  *  older deployment. The set that is right for everyone. */
 const DEFAULT_OFFER: ConnectOffer = {
-  providers: ALL_PROVIDERS.filter((p) => p.offeredByDefault).map((p) => p.id),
+  providers: ALL_PROVIDERS.filter((p) => p.offeredByDefault && p.id !== "gemini").map((p) => p.id),
   sections: [],
 };
 
@@ -1352,7 +1352,10 @@ export function Publish() {
           // A daemon too old to answer this sends back something else; a list
           // of provider ids is the one shape worth acting on.
           if (Array.isArray(r?.providers)) {
-            setOffer({ providers: r.providers, sections: r.sections ?? [] });
+            setOffer({
+              providers: r.providers.filter((id) => id !== "gemini"),
+              sections: (r.sections ?? []).filter((section) => section.provider !== "gemini"),
+            });
           }
         })
         .catch(() => {});
@@ -1716,7 +1719,7 @@ export function Publish() {
     try {
       const r = await runOAuthFlow<{ account_id: string }>(
         device ? "oauth_device_login" : "oauth_login",
-        { provider },
+        provider === "antigravity" ? { provider, proxyMode: proxy.mode, proxyUrl: proxy.url } : { provider },
         (flow) => setSignIn({ flow, proxy }),
       );
       setMsg(t("publish.connected", { provider, account: r.account_id }));
@@ -1743,7 +1746,7 @@ export function Publish() {
    *  because re-keying it would mean re-opening the whole form and that is
    *  worse than the plain resume it already has. */
   const canReauth = (a: AccountStatus) =>
-    !offer.sections.some((x) => x.provider === a.provider)
+    a.provider !== "gemini" && !offer.sections.some((x) => x.provider === a.provider)
     && !!ALL_PROVIDERS.find((p) => p.id === a.provider);
 
   /** The credential is dead — take the operator back through the same sign-in
@@ -2174,10 +2177,11 @@ export function Publish() {
               // `auth` pause is on disk and comes back. Asking only the account
               // meant a restart quietly dropped the banner and left six lanes
               // labelled "sign-in needed" with nothing on the page saying why.
+              const legacyGemini = a.provider === "gemini";
               const deadCred = a.login_expired || a.status === "expired" || own.some((l) => l.paused_reason === "auth");
               const open = openAcct[k] ?? openByDefault;
               return (
-                <div key={k} className={`acct ${a.sell_enabled ? "selling" : ""}`}>
+                <div key={k} className={`acct ${!legacyGemini && a.sell_enabled ? "selling" : ""}`}>
                   <div className="acct-head">
                     {/* Every platform endpoint is booked under `custom`, so the
                         provider would give all of them the same glyph; their
@@ -2190,7 +2194,7 @@ export function Publish() {
                       </div>
                       <div className="acct-meta">
                         <span className="mono">{a.provider}</span>
-                        {statusPill(a.login_expired ? "expired" : a.status)}
+                        {!legacyGemini && statusPill(a.login_expired ? "expired" : a.status)}
                         {a.shared_with_local_cli
                           ? <span className="pill warn" title={t("publish.sharedHint")}>{t("publish.sharedBadge")}</span>
                           : <span className="pill on" title={t("publish.ownedHint")}>{t("publish.ownedBadge")}</span>}
@@ -2206,58 +2210,74 @@ export function Publish() {
                       >
                         <IconChevronDown />
                       </button>
-                      <label className="switch" title={t("publish.sellSwitch")}>
-                        <input
-                          type="checkbox"
-                          checked={a.sell_enabled}
-                          onChange={(e) => setSell(a, e.target.checked)}
-                          disabled={!inTauri || !!pending[k]}
-                        />
-                        <span className="track" />
-                      </label>
-                      {/* Only offered on an account that is actually selling: a
-                          test of a switched-off account has one possible answer
-                          and the switch beside it already gives it. */}
-                      <button
-                        className="icon-btn sm"
-                        onClick={() => setTesting(k)}
-                        disabled={!inTauri || !a.sell_enabled || own.length === 0}
-                        title={t("publish.test.open")}
-                        aria-label={t("publish.test.open")}
-                      >
-                        <IconZap />
-                      </button>
-                      {/* Walk the same sign-in that created this account, on
-                          demand rather than only once it has visibly died: a
-                          subscription whose plan changed upstream, or whose
-                          scopes were re-granted, reads as healthy here and
-                          still needs the credential taken round again. */}
-                      <button
-                        className="icon-btn sm"
-                        onClick={() => reconnect(a)}
-                        disabled={!inTauri || busy}
-                        title={t("publish.reconnect")}
-                        aria-label={t("publish.reconnect")}
-                      >
-                        <IconRefresh />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn sm"
-                        onClick={() => setProxyAccount(a)}
-                        disabled={!inTauri || busy}
-                        title={t("publish.proxy.edit")}
-                        aria-label={t("publish.proxy.edit")}
-                      >
-                        <IconGlobe />
-                      </button>
+                      {!legacyGemini && <>
+                        <label className="switch" title={t("publish.sellSwitch")}>
+                          <input
+                            type="checkbox"
+                            checked={a.sell_enabled}
+                            onChange={(e) => setSell(a, e.target.checked)}
+                            disabled={!inTauri || !!pending[k]}
+                          />
+                          <span className="track" />
+                        </label>
+                        {/* Only offered on an account that is actually selling: a
+                            test of a switched-off account has one possible answer
+                            and the switch beside it already gives it. */}
+                        <button
+                          className="icon-btn sm"
+                          onClick={() => setTesting(k)}
+                          disabled={!inTauri || !a.sell_enabled || own.length === 0}
+                          title={t("publish.test.open")}
+                          aria-label={t("publish.test.open")}
+                        >
+                          <IconZap />
+                        </button>
+                        {/* Walk the same sign-in that created this account, on
+                            demand rather than only once it has visibly died: a
+                            subscription whose plan changed upstream, or whose
+                            scopes were re-granted, reads as healthy here and
+                            still needs the credential taken round again. */}
+                        <button
+                          className="icon-btn sm"
+                          onClick={() => reconnect(a)}
+                          disabled={!inTauri || busy}
+                          title={t("publish.reconnect")}
+                          aria-label={t("publish.reconnect")}
+                        >
+                          <IconRefresh />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          onClick={() => setProxyAccount(a)}
+                          disabled={!inTauri || busy}
+                          title={t("publish.proxy.edit")}
+                          aria-label={t("publish.proxy.edit")}
+                        >
+                          <IconGlobe />
+                        </button>
+                      </>}
                       <button className="icon-btn ghost-danger" onClick={() => removeAccount(a)} title={t("publish.remove")}>
                         <IconTrash />
                       </button>
                     </div>
                   </div>
 
-                  {deadCred && (
+                  {legacyGemini && (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("errors.oauth.geminiRetired")}</span>
+                      {offer.providers.includes("antigravity") && (
+                        <button
+                          className="btn ghost sm callout-act"
+                          onClick={() => void connect("antigravity", false, a.sell_proxy ?? DEFAULT_SELL_PROXY)}
+                          disabled={!inTauri || busy}
+                        >
+                          {t("publish.connectAntigravity")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {!legacyGemini && deadCred && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t(a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
                       {canReauth(a) && (
@@ -2326,7 +2346,7 @@ export function Publish() {
                   {/* Throughput first — it is the number this whole page exists
                       to move. Against the 5h window for a subscription, against
                       the operator's daily cap for a key. */}
-                  {open && (
+                  {open && !legacyGemini && (
                   <div className="acct-usage">
                     <div className="au-head">
                       <span>
@@ -2362,7 +2382,7 @@ export function Publish() {
                   </div>
                   )}
 
-                  {open && (
+                  {open && !legacyGemini && (
                   <div className="acct-grid">
                     <div className="acct-limits">
                       {/* Daily cap: a value with a pencil, an input once clicked */}
@@ -2660,7 +2680,7 @@ export function Publish() {
                       from. Both sit below a hairline: the chart answers "which
                       of my models is the market paying for" when that is the
                       question, and stays quiet the rest of the time. */}
-                  {open && (own.length > 0 || a.sources.length > 0) && (
+                  {open && !legacyGemini && (own.length > 0 || a.sources.length > 0) && (
                     <div className="acct-detail">
                       {own.length > 0 && (
                         <DiscountRank

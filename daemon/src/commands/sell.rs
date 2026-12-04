@@ -96,7 +96,7 @@ pub async fn proxy_status(state: &AppState) -> R<Value> {
 /// global flag could only ever disagree with the switches the user actually
 /// sees — a device left off while every account reads *on*, or the reverse.
 pub async fn publish_wanted(state: &AppState) -> bool {
-    matches!(state.store.list_tools().await, Ok(tools) if tools.iter().any(|t| t.sell_enabled))
+    matches!(state.store.list_tools().await, Ok(tools) if tools.iter().any(|t| t.provider != "gemini" && t.sell_enabled))
 }
 
 /// Everything the always-on status widget shows, in one round trip.

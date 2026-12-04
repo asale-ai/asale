@@ -20,30 +20,10 @@ const B64URL: base64::engine::general_purpose::GeneralPurpose = base64::engine::
 //              exists in cc-switch or CLIProxyAPI).
 //   - Codex:   CLIProxyAPI openai_auth.go / cc-switch codex_oauth_auth.rs
 //              (`app_EMoam…`).
-//   - Gemini:  cc-switch subscription.rs (gemini-cli installed-app id/secret,
-//              public values from google-gemini/gemini-cli). Google installed-app
-//              flows require a client *secret* at token exchange, so — even though
-//              the value is published upstream — it is NOT checked into this repo
-//              (GitHub push protection rejects it, and vendoring a credential in
-//              git is a bad default anyway). Supply it instead via env:
-//                - at build time: ASALE_OAUTH_CLIENT_ID_GEMINI /
-//                  ASALE_OAUTH_CLIENT_SECRET_GEMINI are baked in by `option_env!`
-//                - at run time:   the same two vars override whatever was baked in
-//              See .env.package.example. Gemini login is disabled when neither is set.
-//
 // Any value may be overridden at runtime via env (compile-time defaults).
 
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-pub const GEMINI_CLIENT_ID: &str = match option_env!("ASALE_OAUTH_CLIENT_ID_GEMINI") {
-    Some(v) => v,
-    None => "",
-};
-pub const GEMINI_CLIENT_SECRET: &str = match option_env!("ASALE_OAUTH_CLIENT_SECRET_GEMINI") {
-    Some(v) => v,
-    None => "",
-};
-
 /// Resolve a client credential, honoring an env override.
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string())
@@ -55,13 +35,6 @@ pub fn claude_client_id() -> String {
 pub fn codex_client_id() -> String {
     env_or("ASALE_OAUTH_CLIENT_ID_CODEX", CODEX_CLIENT_ID)
 }
-pub fn gemini_client_id() -> String {
-    env_or("ASALE_OAUTH_CLIENT_ID_GEMINI", GEMINI_CLIENT_ID)
-}
-pub fn gemini_client_secret() -> String {
-    env_or("ASALE_OAUTH_CLIENT_SECRET_GEMINI", GEMINI_CLIENT_SECRET)
-}
-
 /// Use separate configuration from the retired Gemini CLI OAuth application.
 pub fn antigravity_client_id() -> String {
     env_or("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY").unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"))
@@ -70,20 +43,9 @@ pub fn antigravity_client_secret() -> String {
     env_or("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY").unwrap_or(""))
 }
 
-/// A provider asale knows, whose client credentials this build was not given.
-///
-/// [`provider`] answers `None` for this and for a name it has never heard of,
-/// which is fine for deciding whether a flow can start and wrong for saying why
-/// it cannot: a client packaged without Gemini's Google id/secret reported
-/// `unknown provider`, sending the reader to hunt for a typo in a name they had
-/// picked off a button. Kept beside the guard in [`provider`] so the two cannot
-/// drift apart.
+/// Antigravity needs credentials injected at packaging or runtime.
 pub fn provider_unconfigured(name: &str) -> bool {
-    match name {
-        "gemini" => gemini_client_id().is_empty() || gemini_client_secret().is_empty(),
-        "antigravity" => antigravity_client_id().is_empty() || antigravity_client_secret().is_empty(),
-        _ => false,
-    }
+    name == "antigravity" && (antigravity_client_id().is_empty() || antigravity_client_secret().is_empty())
 }
 
 /// Provider OAuth endpoints/client (spec §3.2 constants).
@@ -166,23 +128,6 @@ pub fn provider(name: &str) -> Option<OAuthProvider> {
             anthropic_style: false,
             redirect_port: Some(51121),
             redirect_path: "/oauth-callback",
-        },
-        // Unconfigured Gemini credentials would only fail later at token exchange
-        // with an opaque Google error — refuse the provider up front instead.
-        "gemini" if gemini_client_id().is_empty() || gemini_client_secret().is_empty() => return None,
-        "gemini" => OAuthProvider {
-            name: name.to_string(),
-            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
-            token_url: "https://oauth2.googleapis.com/token",
-            client_id: gemini_client_id(),
-            client_secret: Some(gemini_client_secret()),
-            scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email",
-            extra_authorize_params: &[],
-            anthropic_style: false,
-            // Google installed-app clients ignore the loopback port but match
-            // the path; gemini-cli registers `/oauth2callback`.
-            redirect_port: None,
-            redirect_path: "/oauth2callback",
         },
         _ => return None,
     })
@@ -482,10 +427,7 @@ impl PlatformCallback {
 }
 
 /// Exchange an auth code for tokens. Returns the raw token JSON.
-pub async fn exchange(p: &OAuthProvider, ac: &AuthCode) -> anyhow::Result<serde_json::Value> {
-    // Provider token endpoints are region-blocked in some markets; go through
-    // the same proxy-aware client the refresh loop uses.
-    let http = asale_client_core::http::upstream();
+pub async fn exchange(http: &reqwest::Client, p: &OAuthProvider, ac: &AuthCode) -> anyhow::Result<serde_json::Value> {
     let mut params = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", ac.code.clone()),
@@ -509,7 +451,7 @@ pub async fn exchange(p: &OAuthProvider, ac: &AuthCode) -> anyhow::Result<serde_
         body.insert("state".to_string(), serde_json::Value::String(ac.state.clone()));
         http.post(p.token_url).json(&body).send().await?
     } else {
-        http.post(p.token_url).form(&params).send().await?
+        http.post(p.token_url).form(&params).timeout(std::time::Duration::from_secs(30)).send().await?
     };
     let v: serde_json::Value = resp.json().await?;
     Ok(v)
@@ -736,20 +678,13 @@ mod tests {
     /// `provider` has to be the one refusing it, and a name that is not a
     /// provider at all must never be reported that way — answering a typo with
     /// instructions about packaging OAuth secrets helps nobody.
-    ///
-    /// Deliberately environment-agnostic: whether *this* build carries Gemini's
-    /// Google id/secret is a packaging choice, and a test that demanded one
-    /// answer would fail on half the machines that run it.
     #[test]
     fn unconfigured_only_ever_describes_a_provider_we_know() {
-        for name in ["nope", "", "claude", "claude_work", "codex"] {
+        for name in ["nope", "", "claude", "claude_work", "codex", "gemini"] {
             assert!(!provider_unconfigured(name), "{name} has no credential gate");
         }
-        assert_eq!(
-            provider_unconfigured("gemini"),
-            provider("gemini").is_none(),
-            "gemini is refused if and only if its credentials are missing"
-        );
+        assert!(provider("gemini").is_none());
+        assert_eq!(provider_unconfigured("antigravity"), provider("antigravity").is_none());
     }
 
     /// Anthropic (and OpenAI) whitelist the loopback redirect by hostname, and

@@ -291,7 +291,7 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 
             let mut asked = 0usize;
             let mut shared: std::collections::BTreeSet<String> = Default::default();
-            for tool in tools.iter().filter(|t| t.sell_enabled && pollable(&t.provider)) {
+            for tool in tools.iter().filter(|t| t.sell_enabled && t.provider != "gemini" && pollable(&t.provider)) {
                 asked += 1;
                 let first_of_family = !shared.contains(&tool.provider);
                 match refresh_account(&state, &tool.provider, &tool.account_id, first_of_family).await {

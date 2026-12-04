@@ -1,8 +1,8 @@
 # Antigravity integration
 
 Antigravity is an independent OAuth credential family (`antigravity`). Legacy
-Gemini CLI accounts remain under `gemini`; their tokens are not migrated or
-silently reused.
+Gemini CLI accounts are kept in the Sell page for migration or removal. Connect
+Antigravity with the same Google account to authorize an independent credential.
 
 ## Sell
 
@@ -14,8 +14,11 @@ set `ASALE_ANTIGRAVITY_VERSION` when updating the upstream client version.
 
 Connect **Antigravity** from the Sell page. Login resolves the Google profile,
 checks `loadCodeAssist` eligibility, performs `onboardUser` when required, and
-fetches `fetchAvailableModels` before saving the account. Publication is limited
-to discovered, priced text models from Google's and Anthropic's catalog entries.
+fetches `fetchAvailableModels` before saving the account. Apply the sell proxy in
+the login dialog before opening the authorization URL. The daemon uses that
+route for token exchange, eligibility checks, model discovery, refresh, and
+inference. Publication is limited to discovered, authorized, and priced text
+models from Google's and Anthropic's catalog entries.
 A missing model list publishes no supply. Entitlements refresh in the background
 and model aliases retain the upstream's spelling. Transient discovery failures
 keep the last catalog; an explicit `UNSUPPORTED_CLIENT` clears it.

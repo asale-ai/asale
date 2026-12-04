@@ -41,9 +41,9 @@
 #                                     built client refuses to go on the market and sell.
 #                                     See .env.package.example for the value.
 #
+#     ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY  Required for Antigravity OAuth.
+#
 #   Secrets (optional)
-#     ASALE_OAUTH_CLIENT_ID_GEMINI         Without these two, Gemini login is disabled in the client
-#     ASALE_OAUTH_CLIENT_SECRET_GEMINI
 #     APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY
 #                                          Not set → the .app/.dmg is unsigned and Gatekeeper
 #                                          blocks it on other machines ("is damaged and can't
@@ -222,8 +222,6 @@ jobs:
           GATEWAY_API: ${{ vars.ASALE_GATEWAY_API }}
           GATEWAY_WS: ${{ vars.ASALE_GATEWAY_WS }}
           PROXY_PORT: ${{ vars.ASALE_PROXY_PORT }}
-          GEMINI_ID: ${{ secrets.ASALE_OAUTH_CLIENT_ID_GEMINI }}
-          GEMINI_SECRET: ${{ secrets.ASALE_OAUTH_CLIENT_SECRET_GEMINI }}
           ANTIGRAVITY_ID: ${{ secrets.ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY }}
           ANTIGRAVITY_SECRET: ${{ secrets.ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY }}
           ANTIGRAVITY_VERSION: ${{ vars.ASALE_ANTIGRAVITY_VERSION }}
@@ -278,12 +276,6 @@ jobs:
             # the daemon's option_env! can pick them up at compile time. Using if rather than
             # `[[ ]] && echo`: the latter returns 1 when the condition is false, and as the
             # last statement of a block set -e would treat that as a failure.
-            if [[ -n "$GEMINI_ID" ]]; then
-              echo "ASALE_OAUTH_CLIENT_ID_GEMINI=$GEMINI_ID"
-            fi
-            if [[ -n "$GEMINI_SECRET" ]]; then
-              echo "ASALE_OAUTH_CLIENT_SECRET_GEMINI=$GEMINI_SECRET"
-            fi
             if [[ -n "$ANTIGRAVITY_ID" ]]; then
               echo "ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY=$ANTIGRAVITY_ID"
             fi

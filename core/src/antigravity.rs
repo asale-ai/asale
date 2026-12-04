@@ -4,20 +4,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const CONTROL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 pub const INFERENCE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+const DEFAULT_VERSION: &str = "2.37.0";
 
 pub fn user_agent() -> String {
-    // Keep the version overridable without rebuilding when Google raises its floor.
     let version = std::env::var("ASALE_ANTIGRAVITY_VERSION")
         .ok()
         .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
         .unwrap_or_else(|| {
             option_env!("ASALE_ANTIGRAVITY_VERSION")
-                .unwrap_or("2.23.0")
+                .unwrap_or(DEFAULT_VERSION)
                 .into()
         });
-    format!("antigravity/hub/{version} darwin/arm64")
+    let build = if version == DEFAULT_VERSION {
+        "; cl=1033035865"
+    } else {
+        ""
+    };
+    format!("antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64{build})")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,14 +50,32 @@ async fn call(
     token: &str,
     body: Value,
 ) -> anyhow::Result<Value> {
-    let resp = http
-        .post(format!("{base}:{method}"))
+    let url = format!("{base}:{method}");
+    request_json(http.post(&url).json(&body), method, &url, token).await
+}
+
+async fn request_json(
+    request: reqwest::RequestBuilder,
+    method: &str,
+    url: &str,
+    token: &str,
+) -> anyhow::Result<Value> {
+    let resp = request
         .bearer_auth(token)
         .header("user-agent", user_agent())
         .timeout(Duration::from_secs(30))
-        .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(|error| {
+            let cause = if error.is_timeout() {
+                "request timed out"
+            } else if error.is_connect() {
+                "could not establish a connection"
+            } else {
+                "could not send the request"
+            };
+            anyhow::anyhow!("{method} at {url}: {cause}")
+        })?;
     let status = resp.status();
     let bytes = resp.bytes().await?;
     if !status.is_success() {
@@ -63,7 +85,8 @@ async fn call(
         }
         .into());
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("Antigravity {method} returned invalid JSON: {error}"))?;
     anyhow::ensure!(
         value.get("error").is_none(),
         "Antigravity {method} returned an error: {value}"
@@ -72,53 +95,76 @@ async fn call(
 }
 
 fn project(value: &Value) -> Option<String> {
-    ["cloudaicompanionProject", "projectId", "project"]
+    [
+        "cloudaicompanionProject",
+        "cloudaicompanion_project",
+        "projectId",
+        "project",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let v = &value[key];
+        v.as_str()
+            .or_else(|| v["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn selected_tier(loaded: &Value) -> Option<&str> {
+    ["paidTier", "paid_tier", "currentTier", "current_tier"]
         .into_iter()
         .find_map(|key| {
-            let v = &value[key];
-            v.as_str()
-                .or_else(|| v["id"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-}
-
-fn rejection(value: &Value) -> Option<String> {
-    let reasons: Vec<_> = value["ineligibleTiers"]
-        .as_array()?
-        .iter()
-        .filter_map(|tier| {
-            Some(format!(
-                "{}: {}",
-                tier["reasonCode"].as_str().unwrap_or("INELIGIBLE_TIER"),
-                tier["reasonMessage"]
-                    .as_str()
-                    .unwrap_or("Account is not eligible")
-            ))
-        })
-        .collect();
-    (!reasons.is_empty()).then(|| reasons.join("; "))
-}
-
-fn default_tier(loaded: &Value) -> &str {
-    loaded["allowedTiers"]
-        .as_array()
-        .and_then(|tiers| tiers.iter().find(|t| t["isDefault"] == true))
-        .and_then(|t| t["id"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            loaded["currentTier"]["id"]
+            loaded[key]["id"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("free-tier")
+        .or_else(|| {
+            ["allowedTiers", "allowed_tiers"]
+                .into_iter()
+                .filter_map(|key| loaded[key].as_array())
+                .flatten()
+                .filter(|tier| tier["isDefault"] == true || tier["is_default"] == true)
+                .find_map(|tier| tier["id"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        })
+}
+
+fn check_eligibility(value: &Value, selected: Option<&str>) -> anyhow::Result<()> {
+    for key in ["ineligibleTiers", "ineligible_tiers"] {
+        let Some(raw) = value.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let tiers = raw
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Antigravity returned an invalid eligibility list"))?;
+        for tier in tiers {
+            let tier_id = tier["tierId"].as_str().or_else(|| tier["tier_id"].as_str());
+            let code = tier["reasonCode"]
+                .as_str()
+                .or_else(|| tier["reason_code"].as_str())
+                .unwrap_or("INELIGIBLE_TIER");
+            if code == "UNSUPPORTED_CLIENT"
+                || !matches!((selected, tier_id), (Some(selected), Some(id)) if !id.trim().is_empty() && !selected.eq_ignore_ascii_case(id))
+            {
+                let message = tier["reasonMessage"]
+                    .as_str()
+                    .or_else(|| tier["reason_message"].as_str())
+                    .unwrap_or("Account is not eligible");
+                anyhow::bail!("{code}: {message}");
+            }
+        }
+    }
+    anyhow::ensure!(
+        value["projectValidationError"].is_null() && value["project_validation_error"].is_null(),
+        "Antigravity rejected project validation"
+    );
+    Ok(())
 }
 
 pub async fn resolve_project(http: &reqwest::Client, token: &str) -> anyhow::Result<String> {
-    resolve_project_at(http, CONTROL, INFERENCE, token).await
+    resolve_project_at(http, INFERENCE, INFERENCE, token).await
 }
 
 async fn resolve_project_at(
@@ -132,53 +178,73 @@ async fn resolve_project_at(
         control,
         "loadCodeAssist",
         token,
-        json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
+        json!({"metadata":{"ideType":"ANTIGRAVITY"}, "mode":"FULL_ELIGIBILITY_CHECK"}),
     )
     .await?;
+    let tier = selected_tier(&loaded);
+    check_eligibility(&loaded, tier)?;
     if let Some(id) = project(&loaded) {
         return Ok(id);
     }
-    let tier = loaded["allowedTiers"]
-        .as_array()
-        .and_then(|tiers| tiers.iter().find(|t| t["isDefault"] == true));
-    // Never try to onboard a rejected account into an unrelated tier.
-    if tier.is_none()
-        && loaded["currentTier"]["id"]
+    let tier =
+        tier.ok_or_else(|| anyhow::anyhow!("Antigravity returned no eligible onboarding tier"))?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        onboard(http, inference, token, tier),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Antigravity onboarding timed out"))?
+}
+
+fn onboard_poll_url(base: &str, name: &str) -> anyhow::Result<String> {
+    let name = name.trim().trim_start_matches('/');
+    let path = name.strip_prefix("v1internal/").unwrap_or(name);
+    anyhow::ensure!(
+        path.starts_with("operations/")
+            && path.len() <= 512
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.:~".contains(&c))
+            }),
+        "Antigravity returned an invalid onboarding operation name"
+    );
+    Ok(format!("{base}/{path}"))
+}
+
+async fn onboard(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    tier: &str,
+) -> anyhow::Result<String> {
+    let mut operation = call(
+        http,
+        base,
+        "onboardUser",
+        token,
+        json!({"tierId":tier, "metadata":{"ideType":"ANTIGRAVITY"}}),
+    )
+    .await?;
+    if operation["done"] != true {
+        let name = operation["name"]
             .as_str()
-            .is_none_or(|id| id.trim().is_empty())
-    {
-        if let Some(reason) = rejection(&loaded) {
-            anyhow::bail!("{reason}");
+            .ok_or_else(|| anyhow::anyhow!("Antigravity returned no onboarding operation name"))?;
+        let url = onboard_poll_url(base, name)?;
+        while operation["done"] != true {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            operation = request_json(http.get(&url), "poll onboarding", &url, token).await?;
         }
     }
-    let tier = default_tier(&loaded);
-    let metadata = json!({"ide_type":"ANTIGRAVITY", "ide_name":"antigravity",
-        "ide_version": user_agent().split('/').nth(2).unwrap_or("2.23.0").split(' ').next().unwrap_or("2.23.0")});
-    for _ in 0..5 {
-        let onboard = call(
-            http,
-            inference,
-            "onboardUser",
-            token,
-            json!({"tier_id":tier, "metadata":metadata}),
-        )
-        .await?;
-        if onboard["done"] == true {
-            if let Some(error) = onboard.get("error") {
-                anyhow::bail!("Antigravity onboarding failed: {error}");
-            }
-            return project(&onboard["response"])
-                .or_else(|| project(&onboard))
-                .ok_or_else(|| anyhow::anyhow!("Antigravity onboarding returned no project"));
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    anyhow::bail!("Antigravity onboarding did not complete")
+    project(&operation["response"])
+        .or_else(|| project(&operation))
+        .ok_or_else(|| anyhow::anyhow!("Antigravity onboarding returned no project"))
 }
 
 /// Both login and periodic publication use the account's actual model catalog.
 pub async fn discover(http: &reqwest::Client, token: &str) -> anyhow::Result<Account> {
-    discover_at(http, CONTROL, INFERENCE, token).await
+    discover_at(http, INFERENCE, INFERENCE, token).await
 }
 
 async fn discover_at(
@@ -207,13 +273,48 @@ fn models(value: &Value) -> anyhow::Result<Vec<String>> {
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Antigravity returned no model catalog"))?;
     let mut ids: Vec<_> = map
-        .keys()
-        .map(|s| s.trim().trim_start_matches("models/").to_owned())
+        .iter()
+        .filter(|(_, entry)| catalog_entry_available(entry))
+        .map(|(id, _)| id.trim().trim_start_matches("models/").to_owned())
         .filter(|s| !s.is_empty())
         .collect();
     ids.sort();
     ids.dedup();
     Ok(ids)
+}
+
+fn catalog_entry_available(entry: &Value) -> bool {
+    let blocked = [
+        "disabled",
+        "isInternal",
+        "is_internal",
+        "internal",
+        "internalOnly",
+        "internal_only",
+    ];
+    let required = [
+        "authorized",
+        "available",
+        "enabled",
+        "isEnabled",
+        "is_enabled",
+        "public",
+        "isPublic",
+        "is_public",
+    ];
+    entry.is_object()
+        && blocked
+            .iter()
+            .all(|key| entry[*key].is_null() || entry[*key] == false)
+        && required
+            .iter()
+            .all(|key| entry[*key].is_null() || entry[*key] == true)
+        && entry["visibility"].as_str().is_none_or(|visibility| {
+            let visibility = visibility.trim();
+            visibility.is_empty()
+                || visibility.eq_ignore_ascii_case("public")
+                || visibility.eq_ignore_ascii_case("authorized")
+        })
 }
 
 pub fn url(stream: bool) -> String {
@@ -467,29 +568,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn onboarding_tier_matches_antigravity_not_legacy_gemini() {
-        assert_eq!(default_tier(&json!({})), "free-tier");
+    fn onboarding_selects_a_granted_tier_and_requires_a_safe_operation_path() {
+        assert_eq!(selected_tier(&json!({})), None);
         assert_eq!(
-            default_tier(&json!({"currentTier":{"id":"paid-tier"}})),
-            "paid-tier"
-        );
-        assert_eq!(
-            default_tier(
-                &json!({"allowedTiers":[{"id":"","isDefault":true}],"currentTier":{"id":"paid-tier"}})
+            selected_tier(
+                &json!({"currentTier":{"id":"active-tier"},"allowedTiers":[{"id":"default-tier","isDefault":true}]})
             ),
-            "paid-tier"
+            Some("active-tier")
         );
-        assert_eq!(
-            default_tier(
-                &json!({"allowedTiers":[{"id":"default-tier","isDefault":true}],"currentTier":{"id":"paid-tier"}})
-            ),
-            "default-tier"
-        );
-        assert!(
-            rejection(&json!({"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_CLIENT"}]}))
-                .unwrap()
-                .starts_with("UNSUPPORTED_CLIENT:")
-        );
+        let denied = json!({"cloudaicompanionProject":"managed", "ineligibleTiers":[{"reasonCode":"UNSUPPORTED_CLIENT"}]});
+        assert!(check_eligibility(&denied, Some("active-tier"))
+            .unwrap_err()
+            .to_string()
+            .starts_with("UNSUPPORTED_CLIENT:"));
+        assert!(onboard_poll_url(INFERENCE, "https://other.invalid/operations/abc").is_err());
+        assert!(onboard_poll_url(INFERENCE, "operations/../abc").is_err());
     }
 
     #[test]
@@ -567,7 +660,12 @@ mod tests {
     #[test]
     fn model_discovery_distinguishes_empty_from_malformed() {
         assert_eq!(
-            models(&json!({"models":{"gemini-3.5-flash":{},"claude-sonnet-4-5":{}}})).unwrap(),
+            models(&json!({"models":{
+                "gemini-3.5-flash":{"authorized":true}, "claude-sonnet-4-5":{},
+                "disabled":{"disabled":true}, "internal":{"visibility":"INTERNAL"},
+                "not-granted":{"authorized":false}
+            }}))
+            .unwrap(),
             vec!["claude-sonnet-4-5", "gemini-3.5-flash"]
         );
         assert!(models(&json!({"models":{}})).unwrap().is_empty());
@@ -585,7 +683,7 @@ mod tests {
                     (
                         "loadCodeAssist",
                         if onboarding {
-                            json!({"currentTier":{"id":"paid-tier"},"ineligibleTiers":[{"reasonCode":"OTHER_TIER_UNAVAILABLE","reasonMessage":"not on the other plan"}]})
+                            json!({"currentTier":{"id":"paid-tier"},"ineligibleTiers":[{"tierId":"other-tier","reasonCode":"INELIGIBLE_ACCOUNT","reasonMessage":"not on the other plan"}]})
                         } else {
                             json!({"cloudaicompanionProject":{"id":"managed"}})
                         },
@@ -596,7 +694,8 @@ mod tests {
                     ),
                 ];
                 if onboarding {
-                    steps.insert(1, ("onboardUser", json!({"done":true,"response":{"cloudaicompanionProject":{"id":"managed"}}})));
+                    steps.insert(1, ("onboardUser", json!({"name":"operations/activate"})));
+                    steps.insert(2, ("poll", json!({"done":true,"response":{"cloudaicompanionProject":{"id":"managed"}}})));
                 }
                 for (method, body) in steps {
                     let (mut socket, _) = listener.accept().await.unwrap();
@@ -622,13 +721,20 @@ mod tests {
                         }
                     }
                     let raw = String::from_utf8(input).unwrap();
-                    assert!(raw.starts_with(&format!("POST /v1internal:{method} ")));
+                    if method == "poll" {
+                        assert!(raw.starts_with("GET /v1internal/operations/activate "));
+                    } else {
+                        assert!(raw.starts_with(&format!("POST /v1internal:{method} ")));
+                    }
+                    if method == "loadCodeAssist" {
+                        assert!(raw.contains("FULL_ELIGIBILITY_CHECK"));
+                    }
                     assert!(raw
                         .to_ascii_lowercase()
                         .contains("authorization: bearer test"));
                     if method == "onboardUser" {
-                        assert!(raw.contains(r#""tier_id":"paid-tier""#));
-                        assert!(raw.contains(r#""ide_type":"ANTIGRAVITY""#));
+                        assert!(raw.contains(r#""tierId":"paid-tier""#));
+                        assert!(raw.contains(r#""ideType":"ANTIGRAVITY""#));
                     }
                     if method == "fetchAvailableModels" {
                         assert!(raw.contains(r#""project":"managed""#));

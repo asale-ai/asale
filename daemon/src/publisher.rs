@@ -210,8 +210,11 @@ fn offerable(served: Vec<String>, chat_only: bool) -> Vec<String> {
 }
 
 fn sellable_models(catalog: &Option<SellableCatalog>, provider: &str, entitled: Option<&[String]>) -> Vec<String> {
-    // A metered Moonshot key's own listing is authoritative. A catalog or
-    // fallback list cannot establish access to a model on that deployment.
+    if provider == "gemini" {
+        return Vec::new();
+    }
+    // These credentials require their own model listing. The market catalog
+    // alone cannot establish access to a model on those deployments.
     if matches!(provider, "kimi_api" | "antigravity") && entitled.is_none() {
         return Vec::new();
     }
@@ -431,7 +434,8 @@ async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store
         let row = tool.clone();
         tokio::spawn(async move {
             let Some(token) = keychain::get(&row.keychain_ref).ok().flatten() else { return };
-            let result = asale_client_core::antigravity::discover(&asale_client_core::http::upstream(), &token).await;
+            let http = asale_client_core::http::for_sale(&row.sell_proxy);
+            let result = asale_client_core::antigravity::discover(&http, &token).await;
             record_antigravity_refresh(&bg, &row.account_id, result).await;
         });
     }
@@ -1112,6 +1116,12 @@ pub async fn store_policy(store: &LocalStore, policy: &PublishPolicy) -> anyhow:
     Ok(())
 }
 
+fn antigravity_adapter() -> discovery::AntigravityAdapter {
+    discovery::AntigravityAdapter(discovery::GeminiAdapter::new(
+        crate::oauth::antigravity_client_id(), crate::oauth::antigravity_client_secret(),
+    ))
+}
+
 /// Build the adapter for a provider using the resolved public client ids.
 pub fn adapter_for(provider: &str) -> Option<Box<dyn ToolAdapter>> {
     match provider {
@@ -1120,13 +1130,7 @@ pub fn adapter_for(provider: &str) -> Option<Box<dyn ToolAdapter>> {
             crate::oauth::claude_client_id(),
         ))),
         "codex" => Some(Box::new(discovery::CodexAdapter::new(crate::oauth::codex_client_id()))),
-        "antigravity" => Some(Box::new(discovery::AntigravityAdapter(discovery::GeminiAdapter::new(
-            crate::oauth::antigravity_client_id(), crate::oauth::antigravity_client_secret(),
-        )))),
-        "gemini" => Some(Box::new(discovery::GeminiAdapter::new(
-            crate::oauth::gemini_client_id(),
-            crate::oauth::gemini_client_secret(),
-        ))),
+        "antigravity" => Some(Box::new(antigravity_adapter())),
         // Kimi Code / Grok CLI (device flow) and the two platform APIs (pasted
         // key, nothing to refresh). Both resolve from the provider id alone.
         other => {
@@ -1921,7 +1925,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
             (true, false) => Some(crate::commands::day_start_ts() + 86_400),
         };
         a.expires_at = expires_at;
-        a.sell_enabled = tool.sell_enabled;
+        a.sell_enabled = tool.provider != "gemini" && tool.sell_enabled;
         a.sell_proxy = tool.sell_proxy.clone();
         a.origin = tool.origin.clone();
         a.used_today = used_today;
@@ -2389,7 +2393,12 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
             Some(r) if !r.is_empty() => r,
             _ => continue,
         };
-        match adapter.refresh(&refresh_token).await {
+        let refreshed = if tool.provider == "antigravity" {
+            antigravity_adapter().refresh_for_sale(&refresh_token, &tool.sell_proxy).await
+        } else {
+            adapter.refresh(&refresh_token).await
+        };
+        match refreshed {
             Ok(t) => {
                 persist_refresh(store, &tool.provider, &tool.account_id, &t).await?;
                 // `refresh_token` is the one this account held *before* the
@@ -2542,19 +2551,22 @@ pub fn upstream_acct_key(provider: &str, account_id: &str) -> String {
 /// delete (C6). A stale snapshot or entitlement cache would otherwise greet the
 /// same account when it is connected again.
 pub fn account_setting_keys(provider: &str, account_id: &str) -> Vec<String> {
-    vec![
+    let mut keys = vec![
         exp_key(provider, account_id),
         format!("plan:{provider}:{account_id}"),
         upstream_acct_key(provider, account_id),
         crate::commands::usage::quota_snapshot_key(provider, account_id),
         crate::session::session_key(account_id),
-        format!("antigravity_models:{account_id}"),
-        format!("antigravity_models_retry:{account_id}"),
         codex_entitlement_key(account_id),
         codex_entitlement_retry_key(account_id),
         crate::commands::usage::codex_login_expired_key(account_id),
         custom_models_key(provider, account_id),
-    ]
+    ];
+    if provider == "antigravity" {
+        keys.push(format!("antigravity_models:{account_id}"));
+        keys.push(format!("antigravity_models_retry:{account_id}"));
+    }
+    keys
 }
 
 fn now_secs() -> i64 {
@@ -3018,11 +3030,12 @@ mod tests {
     /// what it cannot build, and so does anything else keyed on the adapter.
     #[test]
     fn every_connectable_provider_has_an_adapter() {
-        for p in asale_protocol::ids::subscribable_providers() {
+        for p in asale_protocol::ids::subscribable_providers().into_iter().filter(|p| *p != Provider::Gemini) {
             let a = adapter_for(p.as_str())
                 .unwrap_or_else(|| panic!("`{p}` can be connected but has no adapter"));
             assert_eq!(a.provider(), p);
         }
+        assert!(adapter_for("gemini").is_none());
         assert!(adapter_for("nope").is_none());
     }
 

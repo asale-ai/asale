@@ -13,7 +13,7 @@ use super::{R, err, now_secs};
 use crate::cmd_err;
 
 /// Scan the machine for credentials of installed vendor CLIs (Claude Code,
-/// Codex, gemini-cli). Returns discoverable sources only — nothing is imported.
+/// Codex). Returns discoverable sources only — nothing is imported.
 pub async fn discovery_scan() -> R<Value> {
     // Filesystem + `security`(1) reads are blocking.
     let found = tokio::task::spawn_blocking(cli_scan::scan).await.map_err(err)?;
@@ -162,8 +162,11 @@ pub(crate) async fn resolve_account_id(state: &AppState, provider: &str, cred: &
 /// The merged row keeps the freshest credential and lists every source it was
 /// found in. Returns env-var conflict warnings alongside the accounts.
 pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
-    if !matches!(provider.as_str(), "claude" | "codex" | "gemini") {
-        return Err(cmd_err!("errors.cli.unknownProvider", "unknown CLI provider (claude | codex | gemini)"));
+    if provider == "gemini" {
+        return Err(cmd_err!("errors.oauth.geminiRetired", "Gemini subscription selling has moved to Antigravity"));
+    }
+    if !matches!(provider.as_str(), "claude" | "codex") {
+        return Err(cmd_err!("errors.cli.unknownProvider", "unknown CLI provider (claude | codex)"));
     }
     // A tool that is buying is a consumer of the market, not a supplier — see
     // `tool_config::is_buying`. Checked before the scan, so a credential asale
@@ -476,6 +479,9 @@ pub async fn set_account_sell(
     models: Option<Vec<String>>,
     window_limit: Option<i64>,
 ) -> R<Value> {
+    if provider == "gemini" && enabled {
+        return Err(cmd_err!("errors.oauth.geminiRetired", "Gemini subscription selling has moved to Antigravity"));
+    }
     let tools = state.store.list_tools().await.map_err(err)?;
     let existing = tools
         .iter()
@@ -722,18 +728,15 @@ pub async fn capabilities(state: &AppState) -> Option<Capabilities> {
 /// that is right for everyone, so a client that cannot ask still draws a
 /// working screen.
 pub async fn connect_offer(state: &AppState) -> R<Value> {
-    Ok(match capabilities(state).await {
-        Some(c) => json!({"providers": c.providers.into_iter().filter(|id|asale_protocol::PROVIDERS.iter().any(|s|s.id==id&&s.offered_by_default)).collect::<Vec<_>>(), "sections": [], "answered": true}),
-        None => json!({
-            "providers": asale_protocol::PROVIDERS
-                .iter()
-                .filter(|s| s.offered_by_default)
-                .map(|s| s.id)
-                .collect::<Vec<_>>(),
-            "sections": [],
-            "answered": false,
-        }),
-    })
+    let offered = |spec: &asale_protocol::ProviderSpec| spec.offered_by_default && spec.id != "gemini";
+    let (providers, answered) = match capabilities(state).await {
+        Some(c) => (c.providers.into_iter().filter(|id| {
+            asale_protocol::providers::spec_of(id).is_some_and(offered)
+        }).collect::<Vec<_>>(), true),
+        None => (asale_protocol::PROVIDERS.iter().filter(|spec| offered(spec))
+            .map(|spec| spec.id.to_owned()).collect(), false),
+    };
+    Ok(json!({ "providers": providers, "sections": [], "answered": answered }))
 }
 
 /// Gate a command on the server's own rule.

@@ -117,7 +117,12 @@ async fn finish_sell_flow(state: &AppState, flow_id: &str, result: R<Value>) {
 /// browser on another machine cannot reach — its `localhost` is its own. That
 /// case finishes through `oauth_submit_code` (the user pastes the redirect URL
 /// back), or through an SSH port-forward, or `import_from_cli`.
-pub async fn oauth_login(state: &Arc<AppState>, provider: String, open_local: bool) -> R<Value> {
+pub async fn oauth_login(
+    state: &Arc<AppState>, provider: String, open_local: bool, proxy: Option<ProxyPref>,
+) -> R<Value> {
+    if provider == "gemini" {
+        return Err(cmd_err!("errors.oauth.geminiRetired", "Gemini subscription selling has moved to Antigravity"));
+    }
     let p = oauth::provider(&provider).ok_or_else(|| {
         if oauth::provider_unconfigured(&provider) {
             cmd_err!(
@@ -132,7 +137,7 @@ pub async fn oauth_login(state: &Arc<AppState>, provider: String, open_local: bo
     let (url, fut) = oauth::begin(&p).await.map_err(err)?;
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
     let (cancel, mut canceled) = watch::channel(false);
-    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy: None, cancel }).await;
+    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy, cancel }).await;
     // Taken before the future is moved into the task below; this is what
     // `oauth_submit_code` needs when the callback cannot be reached.
     state.oauth_submitters.write().await.insert(flow_id.clone(), fut.submitter());
@@ -203,17 +208,28 @@ async fn finish_provider_oauth(
     provider: &str,
     code: oauth::AuthCode,
 ) -> R<Value> {
-    let mut tokens = oauth::exchange(p, &code).await.map_err(err)?;
-    if provider == "antigravity" {
+    let (http, antigravity_proxy) = if provider == "antigravity" {
+        // Freeze the route for this sign-in before making its first Google request.
+        let proxy = take_sell_proxy(state, flow_id).await?.unwrap_or(ProxyPref::Auto);
+        (asale_client_core::http::for_sale(&proxy), Some(proxy))
+    } else {
+        (asale_client_core::http::upstream(), None)
+    };
+    let mut tokens = oauth::exchange(&http, p, &code).await
+        .map_err(|e| antigravity_proxy.as_ref().map_or_else(|| err(&e), |p| antigravity_error("token exchange", p, e.as_ref())))?;
+    if let Some(proxy) = &antigravity_proxy {
         let access = tokens["access_token"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| missing_access_token_error(provider, &tokens))?;
-        let info: Value = asale_client_core::http::upstream()
-            .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        if tokens["refresh_token"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return Err(err("Antigravity OAuth returned no refresh token. Sign in again and grant offline access."));
+        }
+        let info: Value = http.get("https://www.googleapis.com/oauth2/v2/userinfo")
             .bearer_auth(access).timeout(std::time::Duration::from_secs(15))
-            .send().await.map_err(err)?.error_for_status().map_err(err)?
-            .json().await.map_err(err)?;
-        let email = info["email"].as_str().filter(|s| !s.is_empty())
-            .ok_or_else(|| err("Antigravity userinfo returned no email"))?;
+            .send().await.and_then(reqwest::Response::error_for_status)
+            .map_err(|e| antigravity_error("Google account verification", proxy, &e))?
+            .json().await.map_err(|e| antigravity_error("Google account verification", proxy, &e))?;
+        let email = info["email"].as_str().filter(|s| !s.trim().is_empty() && info["verified_email"] == true)
+            .ok_or_else(|| err("Antigravity userinfo returned no verified email"))?;
         tokens["email"] = json!(email);
     }
     let access = tokens["access_token"].as_str().unwrap_or_default();
@@ -269,11 +285,15 @@ async fn finish_provider_oauth(
 
     // OAuth alone does not establish Code Assist eligibility. Do this before
     // saving any credentials so a rejected client cannot appear as connected.
-    let antigravity = if provider == "antigravity" {
-        Some(asale_client_core::antigravity::discover(&asale_client_core::http::upstream(), access).await.map_err(err)?)
+    let antigravity = if let Some(proxy) = &antigravity_proxy {
+        Some(asale_client_core::antigravity::discover(&http, access).await
+            .map_err(|e| antigravity_error("project and model discovery", proxy, e.as_ref()))?)
     } else { None };
 
-    let proxy = take_sell_proxy(state, flow_id).await?;
+    let proxy = match antigravity_proxy {
+        Some(proxy) => Some(proxy),
+        None => take_sell_proxy(state, flow_id).await?,
+    };
     // Persist tokens in the secret store; the store only holds references (§3.4).
     keychain::set(&keychain::token_ref(provider, &account_id), access).map_err(err)?;
     if let Some(refresh) = tokens["refresh_token"].as_str() {
@@ -345,6 +365,18 @@ async fn finish_provider_oauth(
     }
 
     Ok(json!({"provider": provider, "account_id": account_id, "keychain_ref": keychain::token_ref(provider, &account_id)}))
+}
+
+fn antigravity_error(stage: &str, proxy: &ProxyPref, error: &(dyn std::error::Error + 'static)) -> CmdError {
+    let cause = error.downcast_ref::<reqwest::Error>().map_or_else(
+        || error.to_string(),
+        |e| {
+            if e.is_timeout() { "request timed out".into() }
+            else if e.is_connect() { "could not establish a connection".into() }
+            else { e.to_string() }
+        },
+    );
+    err(format!("Antigravity {stage} (sell proxy: {}): {cause}", proxy.mode()))
 }
 
 /// The key names of a JSON object, for saying what a response looked like

@@ -166,6 +166,7 @@
     "windowUpstream": "サブスクリプションウィンドウ使用率（{{window}}、プロバイダー実測）",
     "windowReset": "次回リセット {{time}}（現地時間）",
     "usedTodayFact": "本日の販売量（UTC）",
+    "connectAntigravity": "Antigravity に接続",
     "expiredHint": "この資格情報は失効したか更新できませんでした。アカウントを再接続してから販売してください。",
     "codexLoginExpired": "Codex のログインの有効期限が切れました。「販売」ページでアカウント右側の更新ボタンを押して、再ログインしてください。",
     "reauth": "再ログイン",
@@ -1259,6 +1260,7 @@
     },
     "oauth": {
       "unknownProvider": "{{provider}} はサポートされていないサインイン方法です。",
+      "geminiRetired": "Gemini サブスクリプションの販売は Antigravity に移行しました。販売を再開するには Antigravity で Google アカウントに接続してください。",
       "providerUnconfigured": "このビルドには {{provider}} サインインに必要な OAuth 認証情報が含まれていないため、この入口は使用できません。パッケージ時に認証情報を埋め込んだビルドを使うか、クライアント起動前に環境変数で指定してください（.env.package.example を参照）。",
       "notConfigured": "このサイトでは {{provider}} サインインが有効になっていません。",
       "halfConfigured": "{{provider}} サインインの設定が未完了です：{{missing}} が空です。",
