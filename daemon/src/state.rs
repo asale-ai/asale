@@ -64,6 +64,7 @@ pub struct AppState {
     /// Multi-account pool (spec §4) shared by the executor and consumer proxy.
     /// std Mutex: `TokenProvider` is a sync trait and holders never await.
     pub pool: Arc<std::sync::Mutex<AccountPool>>,
+    pub(crate) recovery_checks: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// Cache of live provider rate-limit windows (Claude `oauth/usage`), keyed
     /// by provider → (fetched_at unix secs, windows JSON array, or the reason the
     /// fetch failed). Avoids hammering the upstream usage endpoint on every
@@ -193,6 +194,7 @@ impl AppState {
             identity: std::sync::RwLock::new(identity),
             device_id: std::sync::RwLock::new(device_id),
             pool,
+            recovery_checks: std::sync::Mutex::new(HashMap::new()),
             limits_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             sold_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
             capabilities: Arc::new(RwLock::new(None)),

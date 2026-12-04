@@ -263,7 +263,7 @@ pub async fn usage_limits(state: &AppState, force: Option<bool>) -> R<Value> {
     let caps = provider_caps(state).await?;
     let tools = state.store.list_tools().await.map_err(err)?;
     let mut providers = Vec::new();
-    for provider in asale_protocol::ids::subscribable_providers().iter().map(|p| p.as_str()) {
+    for provider in asale_protocol::ids::subscribable_providers().iter().map(|p| p.as_str()).filter(|p| *p != "gemini") {
         let (accounts, plan) = caps.get(provider).cloned().unwrap_or((0, None));
         if accounts == 0 {
             providers.push(json!({ "id": provider, "connected": false }));
@@ -445,7 +445,18 @@ pub(crate) async fn endpoint_windows_cached(
                 let v = Value::Array(w);
                 // Bank it: the next 429 — and on a busy account there will be
                 // one — then still has a real reading to show.
-                record_quota_windows(&state.store, provider, &account.account_id, &v).await;
+                if record_quota_windows(&state.store, provider, &account.account_id, &v).await {
+                    let now = now_secs();
+                    let gate = v.as_array().and_then(|w| asale_client_core::quota::gate_from_windows(w, now));
+                    let changed = state.pool.lock().is_ok_and(|mut pool| {
+                        pool.update_sell_window(provider, &account.account_id, gate.as_ref(), now + GATE_SNAPSHOT_MAX_AGE)
+                    });
+                    if changed {
+                        if let Some(publisher) = state.publisher.read().await.as_ref() {
+                            publisher.nudge();
+                        }
+                    }
+                }
                 state.limits_cache.write().await.insert(provider.to_string(), (now, Ok(v.clone())));
                 return LiveWindows::Ok { windows: v, as_of: None, stale_reason: None };
             }
@@ -477,9 +488,49 @@ pub(crate) async fn fetch_provider_windows(
     match provider {
         p if asale_protocol::ids::is_claude_family(p) => fetch_claude_windows(token).await,
         "gemini" => fetch_gemini_windows(state, account_id, token).await,
+        "antigravity" => fetch_antigravity_windows(&state.store, account_id, token).await,
         "kimi" => fetch_kimi_windows(token).await,
         _ => Err(cmd_err!("errors.usage.noWindows", format!("{provider} publishes no usage endpoint"))),
     }
+}
+
+async fn fetch_antigravity_windows(store: &LocalStore, account_id: &str, token: &str) -> R<Vec<Value>> {
+    let (project, proxy) = crate::publisher::antigravity_quota_route(store, account_id).await
+        .ok_or_else(|| cmd_err!("errors.usage.noWindows", "Antigravity has no verified project on this device"))?;
+    let http = asale_client_core::http::for_antigravity(&proxy);
+    let body = asale_client_core::antigravity::model_quota(&http, token, &project).await.map_err(|error| {
+        if let Some(upstream) = error.downcast_ref::<asale_client_core::antigravity::ApiError>() {
+            err(format!("Antigravity quota endpoint returned HTTP {}", upstream.status))
+        } else {
+            err("Could not read Antigravity model quotas")
+        }
+    })?;
+    let windows = normalize_antigravity_buckets(&body);
+    if windows.is_empty() {
+        return Err(cmd_err!("errors.usage.noWindows", "Antigravity returned no model quota readings"));
+    }
+    Ok(windows)
+}
+
+fn normalize_antigravity_buckets(body: &Value) -> Vec<Value> {
+    let mut rows = BTreeMap::new();
+    for bucket in body["buckets"].as_array().into_iter().flatten() {
+        let Some(model) = bucket["modelId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let model = model.trim_start_matches("models/");
+        if model.is_empty() { continue; }
+        let Some(free) = bucket["remainingFraction"].as_f64().filter(|f| (0.0..=1.0).contains(f)) else { continue };
+        let reset = asale_client_core::quota::parse_reset_at(&bucket["resetTime"]);
+        let used = (1.0 - free) * 100.0;
+        let row = rows.entry(model).or_insert((used, reset));
+        if used > row.0 || (used == row.0 && reset > row.1) {
+            *row = (used, reset);
+        }
+    }
+    // This RPC publishes a reset instant, but no window length or account total.
+    rows.into_iter().map(|(model, (used, reset))| json!({
+        "key": format!("ws_{model}"), "label": model,
+        "used_percent": used, "reset_at": reset, "window_seconds": 0,
+    })).collect()
 }
 
 /// Fetch + normalize Claude's OAuth usage windows into our LimitWindow shape.
@@ -630,7 +681,7 @@ pub(crate) const GATE_SNAPSHOT_MAX_AGE: i64 = 3600;
 ///
 /// `None` when there is no reading, when it is older than
 /// [`GATE_SNAPSHOT_MAX_AGE`], or when every window in it has already reset —
-/// account-wide sell thresholds are evaluated only with a current reading.
+/// sell thresholds are evaluated only with a current reading.
 ///
 /// Read per account and never shared across a provider's accounts, unlike
 /// [`banked_quota`]: two Claude logins can be two different subscriptions, and
@@ -1760,9 +1811,9 @@ mod tests {
         // And the gate reads it as a block on that family alone.
         let gate = gate_of(&w, NOW).expect("the account-wide window still decides headroom");
         assert!(!gate.exhausted(), "the subscription is at 1%, not spent");
-        let block = gate.scope_block("gpt-5.3-codex-spark").expect("the spent family is blocked");
+        let block = gate.model_windows.iter().find(|w| w.exhausted() && w.matches_model("codex", "gpt-5.3-codex-spark")).expect("the spent family is blocked");
         assert_eq!(block.reset_at, Some(1_788_795_746));
-        assert!(gate.scope_block("gpt-6-astra").is_none(), "one family's window is not another's");
+        assert!(!gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("codex", "gpt-6-astra")), "one family's window is not another's");
     }
 
     /// A named limit that is not spent must not block anything — the block list
@@ -1783,7 +1834,7 @@ mod tests {
             NOW,
         );
         let gate = gate_of(&w, NOW).expect("gate");
-        assert!(gate.scope_block("gpt-5.3-codex-spark").is_none());
+        assert!(!gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("codex", "gpt-5.3-codex-spark")));
     }
 
     /// Whether the gate can read a window at all is decided by its key, so a
@@ -1812,10 +1863,10 @@ mod tests {
 
         let gate = gate_of(&w, NOW).expect("the synthetic account-wide window feeds the gate");
         assert!(!gate.exhausted(), "Flash is still sellable");
-        assert_eq!(gate.headroom, 0.75);
+        assert_eq!(gate.account_window.as_ref().unwrap().used_percent, 25.0);
         // Pro is spent, and only Pro.
-        assert!(gate.scope_block("gemini-3-pro").is_some());
-        assert!(gate.scope_block("gemini-3-flash").is_none());
+        assert!(gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("gemini", "gemini-3-pro")));
+        assert!(!gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("gemini", "gemini-3-flash")));
     }
 
     /// An account-wide bucket is used as-is rather than synthesised over.
@@ -1827,7 +1878,7 @@ mod tests {
         ]});
         let w = normalize_gemini_buckets(&body);
         assert_eq!(w.iter().filter(|x| x["key"] == "1d").count(), 1);
-        assert_eq!(gate_of(&w, NOW).unwrap().headroom, 0.4);
+        assert_eq!(gate_of(&w, NOW).unwrap().account_window.unwrap().used_percent, 60.0);
     }
 
     /// A body with no readable fraction must not read as a free window.
@@ -1855,8 +1906,8 @@ mod tests {
         assert_eq!(w[1]["window_seconds"], 18_000);
 
         let gate = gate_of(&w, NOW).unwrap();
-        assert_eq!(gate.tightest, "7d");
-        assert!(gate.scope_block("kimi-k2.7-turbo").is_some(), "a spent model window blocks that model");
+        assert_eq!(gate.account_window.as_ref().unwrap().key, "7d");
+        assert!(gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("kimi", "kimi-k2.7-turbo")), "a spent model window blocks that model");
     }
 
     /// Kimi's other shape: a `limits` array of `{window, detail}` pairs, with
@@ -1906,7 +1957,7 @@ mod tests {
         // three-and-a-half-day window.
         assert_eq!(w[0]["key"], "7d");
         assert_eq!(w[0]["label"], "7d requests");
-        assert_eq!(gate_of(&w, NOW).unwrap().headroom, 0.25);
+        assert_eq!(gate_of(&w, NOW).unwrap().account_window.unwrap().used_percent, 75.0);
     }
 
     /// The horizon a header reports shrinks all week; the window it belongs to
@@ -1953,11 +2004,29 @@ mod tests {
     /// not exist or leaves a readable account on the local estimate.
     #[test]
     fn only_providers_with_a_free_endpoint_are_asked() {
-        for p in ["claude", "claude_work", "gemini", "kimi"] {
+        for p in ["claude", "claude_work", "gemini", "antigravity", "kimi"] {
             assert!(has_usage_endpoint(p), "{p} answers a free usage endpoint");
         }
         for p in ["codex", "xai", "xai_api", "kimi_api", "deepseek", "custom"] {
             assert!(!has_usage_endpoint(p), "{p} has nothing free to read");
         }
+    }
+
+    #[test]
+    fn antigravity_quota_keeps_model_readings_without_inventing_a_window() {
+        let windows = normalize_antigravity_buckets(&json!({"buckets": [
+            {"modelId": "models/claude-opus-5-5", "remainingFraction": 0.75},
+            {"modelId": "claude-opus-5-5", "remainingFraction": 0.5, "resetTime": "2026-12-04T18:00:00Z"},
+            {"modelId": "gemini-4-neon", "remainingFraction": 0.0},
+            {"modelId": "unknown", "remainingFraction": 1.1},
+            {"modelId": "missing"},
+        ]}));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["key"], "ws_claude-opus-5-5");
+        assert_eq!(windows[0]["used_percent"], 50.0);
+        assert_eq!(windows[0]["reset_at"], 1_796_407_200_i64);
+        assert_eq!(windows[0]["window_seconds"], 0);
+        assert_eq!(windows[1]["used_percent"], 100.0);
+        assert!(windows[1]["reset_at"].is_null());
     }
 }

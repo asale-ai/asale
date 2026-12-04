@@ -629,6 +629,7 @@ rpc_args! {
         model: String,
         #[serde(default)] wire: Option<String>,
     }
+    RecoveryArgs { account_id: String, model: String }
     // Model verification. Addressed by (provider, model) rather than by
     // account: the lane the market knows is `(device, provider, model)`, and
     // the device half is the daemon's own — a client that could name someone
@@ -903,6 +904,10 @@ async fn rpc(
         "test_supply" => {
             let p: ProbeArgs = args(&a)?;
             commands::test_supply(st, p.provider, p.account_id, p.model, p.wire.unwrap_or_default()).await?
+        },
+        "check_antigravity_recovery" => {
+            let p: RecoveryArgs = args(&a)?;
+            commands::check_antigravity_recovery(st, p.account_id, p.model).await?
         },
         // Model verification. Every one of these is a proxy — see
         // `commands::verify` for why the daemon deliberately decides nothing

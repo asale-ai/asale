@@ -362,7 +362,7 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         verify_hosts: &[],
         verify_path: "/models",
         window_cap: WindowCap::Plan,
-        quota: QuotaSource::None,
+        quota: QuotaSource::Endpoint,
         model_prefix: None,
         // Entitlement discovery is required before any of these can be sold.
         fallback_models: &["gemini-2.5-pro", "gemini-2.5-flash"],

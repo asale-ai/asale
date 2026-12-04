@@ -42,6 +42,55 @@ use std::time::{Duration, Instant};
 use crate::state::AppState;
 use super::{R, now_secs};
 
+/// Send one small generation directly from this seller. The ordinary market
+/// self-test cannot route to a cooling lane and may select another account.
+pub async fn check_antigravity_recovery(state: &AppState, account_id: String, model: String) -> R<Value> {
+    use asale_client_core::{antigravity, http};
+
+    let checked = state.pool.lock().map_err(|_| "pool lock poisoned")?
+        .antigravity_recovery(&account_id, &model, now_secs());
+    let Some(checked) = checked else { return Ok(json!({"status": "changed"})); };
+    let Some(token) = crate::keychain::get(&checked.keychain_ref).map_err(super::err)? else {
+        return Ok(json!({"status": "changed"}));
+    };
+    {
+        // All models in the account share one attempt budget. A second tab or
+        // a canceled browser request cannot immediately send another check.
+        let mut checks = state.recovery_checks.lock().map_err(|_| "recovery lock poisoned")?;
+        checks.retain(|_, last| last.elapsed() < Duration::from_secs(60));
+        if checks.contains_key(&account_id) {
+            return Ok(json!({"status": "too_soon"}));
+        }
+        checks.insert(account_id.clone(), Instant::now());
+    }
+
+    let http = http::for_antigravity(&checked.proxy);
+    let result = antigravity::check_generation(&http, &token, &checked.project, &checked.upstream_model).await;
+    // A sign-in or refresh can replace the credential while the probe is in flight.
+    if crate::keychain::get(&checked.keychain_ref).map_err(super::err)?.as_deref() != Some(token.as_str()) {
+        return Ok(json!({"status": "changed"}));
+    }
+    let upstream = result.as_ref().err().and_then(|e| e.downcast_ref::<antigravity::ApiError>());
+    let upstream_status = upstream.map(|error| error.status);
+    let retry_at = upstream.and_then(|error| error.reset_at);
+    let applied = state.pool.lock().map_err(|_| "pool lock poisoned")?
+        .finish_antigravity_recovery(&account_id, &model, &checked, result.is_ok(), retry_at, now_secs());
+    if !applied {
+        return Ok(json!({"status": "changed"}));
+    }
+    if result.is_ok() || retry_at.is_some() {
+        if let Some(publisher) = state.publisher.read().await.as_ref() {
+            publisher.nudge();
+        }
+    }
+    let status = match upstream_status {
+        _ if result.is_ok() => "recovered",
+        Some(429 | 503) => "limited",
+        _ => "failed",
+    };
+    Ok(json!({"status": status, "http_status": upstream_status, "retry_at": retry_at}))
+}
+
 /// The prompt. Short, and phrased so a correct answer is recognisable at a
 /// glance rather than needing to be read — the point of showing the reply is to
 /// prove a model produced it, not to learn anything from it.

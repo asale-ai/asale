@@ -388,6 +388,7 @@ function DiscountRank({
     if (l.status === "selling") return t("publish.rank.onSale");
     if (l.status === "withheld") return t("publish.rank.heldOnPrice");
     if (l.status === "off") return t("publish.rank.switchedOff");
+    if (l.model_threshold_paused) return t("publish.modelWindowStopped");
     if (l.paused_reason) return t(`publish.lanePause.${l.paused_reason}`, { defaultValue: l.paused_reason });
     return t(`publish.laneStatus.${l.status}`, { defaultValue: l.status });
   };
@@ -1242,6 +1243,7 @@ export function Publish() {
    *  a tile does not change state under them when an account is added or
    *  removed. */
   const [openAcct, setOpenAcct] = useState<Record<string, boolean>>({});
+  const [openQuota, setOpenQuota] = useState<Record<string, boolean>>({});
   /** Whether a tile nobody has touched starts open.
    *
    *  Two subscriptions fit on a screen with their settings showing, and seeing
@@ -1255,6 +1257,8 @@ export function Publish() {
   const [lanes, setLanes] = useState<Lane[]>([]);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [resuming, setResuming] = useState<Record<string, boolean>>({});
+  const [checkingRecovery, setCheckingRecovery] = useState<Record<string, boolean>>({});
+  const [recoveryFeedback, setRecoveryFeedback] = useState<Record<string, { text: string; good: boolean }>>({});
 
   // Per-account daily cap drafts (edited independently of the switch). The cap
   // reads as a value next to the other account facts and only turns into an
@@ -1554,6 +1558,31 @@ export function Publish() {
       setAcctErr(errText(e));
     } finally {
       setResuming((r) => ({ ...r, [k]: false }));
+    }
+  }
+
+  async function checkRecovery(account: AccountStatus, lane: Lane) {
+    const key = keyOf(account);
+    setCheckingRecovery((current) => ({ ...current, [key]: true }));
+    setRecoveryFeedback((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    try {
+      const result = await invoke<{
+        status: "recovered" | "limited" | "failed" | "too_soon" | "changed";
+        http_status?: number | null;
+      }>("check_antigravity_recovery", { accountId: account.account_id, model: lane.model });
+      setRecoveryFeedback((current) => ({ ...current, [key]: {
+        good: result.status === "recovered",
+        text: t(`publish.recovery.${result.status}`, { model: lane.model, http: result.http_status ?? "—" }),
+      } }));
+    } catch (error) {
+      setRecoveryFeedback((current) => ({ ...current, [key]: { good: false, text: errText(error) } }));
+    } finally {
+      setCheckingRecovery((current) => ({ ...current, [key]: false }));
+      loadAccounts();
     }
   }
 
@@ -2133,18 +2162,21 @@ export function Publish() {
               // local number that is real — what this account sold today against
               // the operator's own daily cap — and to nothing at all when they
               // have not set one.
-              const upstream = !a.key_based && a.window_used_percent != null;
-              const windowLimitReached = a.sell_enabled && upstream && windowLimit > 0
+              const accountWindow = !a.key_based && a.window_used_percent != null;
+              const modelAverage = !a.key_based && !accountWindow ? a.model_window_average_used_percent : undefined;
+              const modelWindows = modelAverage != null ? a.model_windows ?? [] : [];
+              const quotaOpen = !!openQuota[k];
+              const upstream = accountWindow || modelAverage != null;
+              const windowLimitReached = a.sell_enabled && accountWindow && windowLimit > 0
                 && (a.window_used_percent ?? 0) >= windowLimit;
-              const resetTime = upstream && a.window_reset_at != null && a.window_reset_at > now
+              const resetTime = accountWindow && a.window_reset_at != null && a.window_reset_at > now
                 ? formatExactReset(a.window_reset_at, i18n.language)
                 : null;
               const resetLabel = resetTime && t("publish.windowReset", { time: resetTime });
               const used = a.used_today;
               const denom = limit;
-              const pct = upstream
-                ? (a.window_used_percent as number)
-                : denom > 0 ? (used / denom) * 100 : 0;
+              const pct = modelAverage ?? (accountWindow ? a.window_used_percent ?? 0 : denom > 0 ? (used / denom) * 100 : 0);
+              const windowLabel = modelAverage != null ? t("publish.modelWindowAverage") : a.window_key ?? "";
               const capPct = a.daily_cap > 0 && limit > 0 && !a.key_based
                 ? Math.round((limit / a.daily_cap) * 100)
                 : 0;
@@ -2153,6 +2185,11 @@ export function Publish() {
               // "what would I be selling, and at what discount" is a question
               // worth being able to answer *before* flipping the switch.
               const own = lanes.filter((l) => l.provider === a.provider && l.account_id === a.account_id);
+              const recoveryLane = a.provider === "antigravity" && a.sell_enabled && a.status !== "expired" && a.status !== "exhausted"
+                ? own.find((l) => l.sell_enabled && l.paused_reason === "rate_limit")
+                  ?? own.find((l) => l.sell_enabled && l.paused_reason === "model_capacity")
+                : undefined;
+              const recovery = recoveryFeedback[k];
               // Every model this account *could* sell — the lanes are built
               // before the selection narrows anything, so the ones switched off
               // are still here to be switched back on.
@@ -2277,6 +2314,21 @@ export function Publish() {
                       )}
                     </div>
                   )}
+                  {recoveryLane && (
+                    <div className="callout warn compact">
+                      <IconInfo />
+                      <span>{t("publish.recovery.hint", { model: recoveryLane.model })}</span>
+                      <button
+                        type="button"
+                        className="btn ghost sm callout-act"
+                        disabled={!inTauri || !!checkingRecovery[k]}
+                        onClick={() => void checkRecovery(a, recoveryLane)}
+                      >
+                        {t(checkingRecovery[k] ? "publish.recovery.checking" : "publish.recovery.check")}
+                      </button>
+                    </div>
+                  )}
+                  {recovery && (recovery.good ? <Ok>{recovery.text}</Ok> : <Err>{recovery.text}</Err>)}
                   {!legacyGemini && deadCred && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t(a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
@@ -2329,7 +2381,7 @@ export function Publish() {
                           : fmtTokens(used)}
                         <span className="faint">
                           {" "}
-                          {upstream ? (a.window_key ?? "") : t("publish.limitUsedToday")}
+                          {upstream ? windowLabel : t("publish.limitUsedToday")}
                         </span>
                       </span>
                       {resetLabel && <span>{resetLabel}</span>}
@@ -2350,7 +2402,7 @@ export function Publish() {
                   <div className="acct-usage">
                     <div className="au-head">
                       <span>
-                        {upstream
+                        {modelAverage != null ? windowLabel : accountWindow
                           ? t("publish.windowUpstream", { window: a.window_key ?? "" })
                           : t("publish.limitUsedToday")}
                         {/* Whose number this is, and how old. A reading from the
@@ -2380,6 +2432,33 @@ export function Publish() {
                       />
                     </div>
                   </div>
+                  )}
+
+                  {!legacyGemini && modelWindows.length > 0 && (
+                    <div className="acct-model-quota">
+                      <button
+                        type="button"
+                        className={`fold-toggle${quotaOpen ? " on" : ""}`}
+                        aria-expanded={quotaOpen}
+                        onClick={() => setOpenQuota((previous) => ({ ...previous, [k]: !quotaOpen }))}
+                      >
+                        {quotaOpen ? t("publish.modelWindowHide") : t("publish.modelWindowShow", { n: modelWindows.length })}
+                        <IconChevronDown />
+                      </button>
+                      {quotaOpen && (
+                        <ul className="acct-model-quota-list">
+                          {[...modelWindows].sort((a, b) => b.used_percent - a.used_percent || a.label.localeCompare(b.label)).map((window) => (
+                            <li key={window.key} className="acct-model-quota-row">
+                              <span className="mono acct-model-quota-name" title={window.label}>{window.label}</span>
+                              <span className="mono tabular">{Math.round(window.used_percent)}%</span>
+                              {window.reset_at != null && window.reset_at > now && (
+                                <span className="faint">{t("publish.windowReset", { time: formatExactReset(window.reset_at, i18n.language) })}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   )}
 
                   {open && !legacyGemini && (
@@ -2489,7 +2568,8 @@ export function Publish() {
                               </button>
                             </div>
                           )}
-                          <div className="hint">{t(windowLimitEdit?.account === k ? "publish.windowLimitInputHint" : "publish.windowLimitHint")}</div>
+                          <div className="hint">{t(modelAverage != null ? "publish.modelWindowLimitHint" : "publish.windowLimitHint")}</div>
+                          {windowLimitEdit?.account === k && <div className="hint">{t("publish.windowLimitInputHint")}</div>}
                           {windowLimit > 0 && !upstream && <div className="hint">{t("publish.windowLimitNoReading")}</div>}
                         </div>
                       )}

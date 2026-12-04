@@ -564,6 +564,7 @@ export interface Lane {
   /** `rate_limit` | `quota` | `auth` | `breaker` | `manual` when paused,
    *  `price` when the market moved outside the account's price band. */
   paused_reason: string | null;
+  model_threshold_paused?: boolean;
   /** True when the operator has to fix something and press resume. */
   requires_user: boolean;
   /** Unix seconds it comes back on its own; 0 = it needs the operator. */
@@ -688,6 +689,9 @@ export interface AccountStatus {
   window_key: string | null;
   /** Provider-reported reset of this window, in Unix seconds. */
   window_reset_at: number | null;
+  /** Display-only average when the provider only reports model windows. */
+  model_window_average_used_percent?: number;
+  model_windows?: Array<{ key: string; label: string; used_percent: number; reset_at: number | null }>;
   /** A metered platform key rather than a plan subscription: billed against a
    *  balance, so it has no rolling window and the two caps above are guesses
    *  that do not apply to it. The UI hides window figures for these. */

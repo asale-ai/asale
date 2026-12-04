@@ -88,7 +88,7 @@ async fn request_json(
         let detail = String::from_utf8_lossy(&bytes).into_owned();
         return Err(ApiError {
             status: status.as_u16(),
-            reset_at: (status.as_u16() == 429)
+            reset_at: matches!(status.as_u16(), 429 | 503)
                 .then(|| throttling(&detail).reset_at(retry_after, unix_now()))
                 .flatten(),
             detail,
@@ -462,6 +462,34 @@ pub async fn discover(http: &reqwest::Client, token: &str) -> anyhow::Result<Acc
     discover_at(http, INFERENCE, INFERENCE, token).await
 }
 
+/// Read model quotas for the already verified Antigravity project.
+pub async fn model_quota(http: &reqwest::Client, token: &str, project: &str) -> anyhow::Result<Value> {
+    let project = project_id(project).ok_or_else(|| anyhow::anyhow!("missing verified Antigravity project"))?;
+    call(http, INFERENCE, "retrieveUserQuota", token, json!({"project": project})).await
+}
+
+/// Verify inference on the same model and route used for a sale.
+pub async fn check_generation(http: &reqwest::Client, token: &str, project: &str, model: &str) -> anyhow::Result<()> {
+    let body = json!({
+        "contents": [{"role": "user", "parts": [{"text": "Reply with exactly one word: ok"}]}],
+        "generationConfig": {"maxOutputTokens": 512}
+    });
+    let wrapped = request(&serde_json::to_vec(&body)?, model, project, &uuid::Uuid::new_v4().to_string())?;
+    let url = url(false);
+    let value = request_json(http.post(&url).header("content-type", "application/json").body(wrapped),
+        "generateContent", &url, token).await?;
+    let value = value.get("response").unwrap_or(&value);
+    anyhow::ensure!(has_visible_reply(value), "Antigravity returned no visible text");
+    Ok(())
+}
+
+fn has_visible_reply(value: &Value) -> bool {
+    value.pointer("/candidates/0/content/parts").and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|part| {
+            part["thought"] != true && part["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+        }))
+}
+
 async fn discover_at(
     http: &reqwest::Client,
     control: &str,
@@ -781,6 +809,14 @@ fn tool_schema(value: &Value, root: &Value, claude: bool, depth: usize) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_requires_visible_generated_text() {
+        let reply = |parts: Value| json!({"candidates": [{"content": {"parts": parts}}]});
+        assert!(!has_visible_reply(&reply(json!([{"text": "thinking", "thought": true}]))));
+        assert!(!has_visible_reply(&reply(json!([{"text": " "}]))));
+        assert!(has_visible_reply(&reply(json!([{"text": "ok"}]))));
+    }
 
     #[test]
     fn structured_throttle_separates_capacity_from_quota_and_keeps_the_longest_delay() {

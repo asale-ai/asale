@@ -454,10 +454,12 @@ pub struct AccountRuntime {
     /// at the next UTC midnight, and a vendor-named reset instant (from a spent
     /// model-scoped window) is carried on the lane rather than here.
     pub quota_reset_at: Option<i64>,
-    /// Account-wide subscription window threshold, in percent. 0 = unlimited.
+    /// Subscription window threshold, in percent. 0 disables the threshold.
     pub sell_window_limit: i64,
     /// Account-wide market pause. Some(0) means the vendor supplied no reset.
     pub sell_window_pause_until: Option<i64>,
+    /// Snapshot-driven sales pauses, separate from request errors and manual pauses.
+    model_quota_pauses: BTreeMap<String, ModelQuotaPause>,
     /// Access-token expiry (unix secs) when known.
     pub expires_at: Option<i64>,
     /// Per-account sell switch. Only sell-enabled accounts are handed to the
@@ -483,6 +485,7 @@ pub struct AccountRuntime {
     pub cooldown_until: Option<i64>,
     /// Set on 401/403; cleared when a rebuild sees a newer expiry (refreshed).
     pub auth_failed: bool,
+    throttle_revision: u64,
     pub last_used: i64,
     pub in_use: u32,
     /// How many requests this account serves at once — the local lease ceiling,
@@ -534,6 +537,12 @@ pub fn needs_responses_wire(model: &str) -> bool {
 /// daily sell cap: nothing local limits this account, only its upstream does.
 pub const UNCAPPED: u64 = u64::MAX;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelQuotaPause {
+    until: i64,
+    threshold: bool,
+}
+
 impl AccountRuntime {
     pub fn new(provider: &str, account_id: &str, keychain_ref: &str) -> AccountRuntime {
         AccountRuntime {
@@ -554,6 +563,7 @@ impl AccountRuntime {
             quota_reset_at: None,
             sell_window_limit: 0,
             sell_window_pause_until: None,
+            model_quota_pauses: BTreeMap::new(),
             expires_at: None,
             sell_enabled: false,
             origin: None,
@@ -564,6 +574,7 @@ impl AccountRuntime {
             sell_max_ratio: crate::store::RATIO_BAND_FULL.1,
             cooldown_until: None,
             auth_failed: false,
+            throttle_revision: 0,
             last_used: 0,
             in_use: 0,
             concurrency_max: crate::store::DEFAULT_SELL_CONCURRENCY as u32,
@@ -635,11 +646,46 @@ impl AccountRuntime {
         self.sell_models.is_empty() || self.sell_models.iter().any(|m| m == model)
     }
 
+    /// Replace the previous snapshot's pauses, keeping runtime lane state intact.
+    pub fn apply_quota_gate(&mut self, gate: Option<&crate::quota::QuotaGate>, snapshot_end: i64) -> bool {
+        let account_pause = gate
+            .and_then(|g| g.account_window.as_ref())
+            .filter(|w| w.reaches(self.sell_window_limit))
+            .map(|w| w.reset_at.unwrap_or(0));
+        let mut model_pauses = BTreeMap::new();
+        if let Some(gate) = gate {
+            let limit = gate.model_threshold(self.sell_window_limit);
+            for model in self.lanes.keys() {
+                let upstream = self.model_aliases.get(model).unwrap_or(model);
+                for window in gate.model_windows.iter().filter(|w| w.matches_model(&self.provider, upstream)) {
+                    if !window.exhausted() && !window.reaches(limit) {
+                        continue;
+                    }
+                    let until = window.reset_at.unwrap_or(snapshot_end);
+                    let threshold = !window.exhausted();
+                    let pause = model_pauses.entry(model.clone()).or_insert(ModelQuotaPause { until, threshold });
+                    pause.until = pause.until.max(until);
+                    pause.threshold &= threshold;
+                }
+            }
+        }
+        let changed = self.sell_window_pause_until != account_pause || self.model_quota_pauses != model_pauses;
+        self.sell_window_pause_until = account_pause;
+        self.model_quota_pauses = model_pauses;
+        changed
+    }
+
+    fn model_quota_pause(&self, model: &str, now: i64) -> Option<&ModelQuotaPause> {
+        self.model_quota_pauses.get(model).filter(|pause| pause.until > now)
+    }
+
     /// Whether this account may *sell* one model right now: the model has to be
     /// one the operator offers, the account has to be healthy, and the lane
     /// neither cooling nor paused.
     fn lane_available(&self, model: &str, now: i64) -> bool {
-        self.sells_model(model) && self.available(now) && self.lanes.get(model).is_some_and(|l| l.servable(now))
+        self.sells_model(model) && self.available(now)
+            && self.model_quota_pause(model, now).is_none()
+            && self.lanes.get(model).is_some_and(|l| l.servable(now))
     }
 
     /// Whether this account may serve one model *locally*.
@@ -711,6 +757,8 @@ pub struct LaneStatusView {
     /// selling | cooldown | paused | withheld | off | expired | exhausted
     pub status: String,
     pub paused_reason: Option<String>,
+    /// The operator's model usage threshold is holding this lane.
+    pub model_threshold_paused: bool,
     /// True when the operator has to act before this lane sells again.
     pub requires_user: bool,
     /// Unix seconds it is expected back; 0 when unknown or operator-gated.
@@ -751,6 +799,17 @@ pub struct AccountPool {
     accounts: Vec<AccountRuntime>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct AntigravityRecovery {
+    pub keychain_ref: String,
+    pub project: String,
+    pub upstream_model: String,
+    pub proxy: crate::http::ProxyPref,
+    revision: u64,
+    reason: PauseReason,
+    resume_at: i64,
+}
+
 impl AccountPool {
     pub fn new(strategy: Strategy) -> AccountPool {
         AccountPool { strategy, accounts: Vec::new() }
@@ -770,6 +829,7 @@ impl AccountPool {
                     .find(|o| o.provider == a.provider && o.account_id == a.account_id)
                 {
                     a.cooldown_until = prev.cooldown_until;
+                    a.throttle_revision = prev.throttle_revision;
                     a.last_used = prev.last_used;
                     a.in_use = prev.in_use;
                     let refreshed = prev.expires_at != a.expires_at;
@@ -855,6 +915,7 @@ impl AccountPool {
         for a in self.accounts.iter().filter(|a| a.sell_enabled && !a.auth_failed && a.available(now)) {
             let live = |m: &&String| {
                 a.sells_model(m)
+                    && a.model_quota_pause(m, now).is_none()
                     && a.lanes.get(*m).is_some_and(|l| {
                         l.pause_at(now).is_none() && !l.cooldown_until.is_some_and(|c| c > now)
                     })
@@ -931,6 +992,7 @@ impl AccountPool {
                 // Everything `lane_available` asks for except the free slot.
                 && a.status(now) == "available"
                 && a.in_use >= a.concurrency_max
+                && a.model_quota_pause(model, now).is_none()
                 && a.lanes.get(model).is_some_and(|l| l.servable(now))
         })
     }
@@ -1105,6 +1167,7 @@ impl AccountPool {
         a.in_use = a.in_use.saturating_sub(1);
         match kind {
             UpstreamErrorKind::RateLimited { reset_at } | UpstreamErrorKind::ModelCapacity { reset_at } => {
+                a.throttle_revision = a.throttle_revision.wrapping_add(1);
                 let model_capacity = matches!(kind, UpstreamErrorKind::ModelCapacity { .. });
                 let until = reset_at
                     .filter(|r| *r > now)
@@ -1286,6 +1349,64 @@ impl AccountPool {
         true
     }
 
+    /// A recovery check targets the exact lane that reported a limit. Account
+    /// cooldown inherited by other lanes is not evidence about those models.
+    pub fn antigravity_recovery(&mut self, account_id: &str, model: &str, now: i64) -> Option<AntigravityRecovery> {
+        let account = self.find("antigravity", account_id)?;
+        if !account.sell_enabled || !account.sells_model(model) || account.auth_failed
+            || account.expires_at.is_some_and(|at| at <= now)
+            || account.quota_remaining == 0 || account.sell_window_pause_until.is_some()
+        {
+            return None;
+        }
+        let lane = account.lanes.get(model)?;
+        let reason = lane.pause_at(now)?;
+        if !matches!(reason, PauseReason::RateLimit | PauseReason::ModelCapacity) {
+            return None;
+        }
+        Some(AntigravityRecovery {
+            keychain_ref: account.keychain_ref.clone(),
+            project: account.antigravity_project.clone()?,
+            upstream_model: account.model_aliases.get(model).cloned().unwrap_or_else(|| model.to_owned()),
+            proxy: account.sell_proxy.clone(),
+            revision: account.throttle_revision,
+            reason,
+            resume_at: lane.resume_at,
+        })
+    }
+
+    /// Update only the pause that was actually tested. A new upstream failure
+    /// or an operator edit during the check takes precedence over its result.
+    pub fn finish_antigravity_recovery(
+        &mut self, account_id: &str, model: &str, checked: &AntigravityRecovery,
+        recovered: bool, retry_at: Option<i64>, now: i64,
+    ) -> bool {
+        if self.antigravity_recovery(account_id, model, now).as_ref() != Some(checked) {
+            return false;
+        }
+        let Some(account) = self.find("antigravity", account_id) else { return false; };
+        let Some(lane) = account.lanes.get_mut(model) else { return false; };
+        if recovered {
+            lane.paused = None;
+            lane.resume_at = 0;
+            lane.cooldown_until = None;
+            lane.last_error.clear();
+            lane.fail_streak = 0;
+            if checked.reason == PauseReason::RateLimit
+                && !account.lanes.values().any(|l| l.pause_at(now) == Some(PauseReason::RateLimit))
+            {
+                account.cooldown_until = None;
+            }
+        } else if let Some(retry_at) = retry_at.filter(|at| *at > lane.resume_at && *at > now) {
+            lane.resume_at = retry_at;
+            lane.cooldown_until = Some(retry_at);
+            if checked.reason == PauseReason::RateLimit {
+                account.cooldown_until = Some(retry_at.max(account.cooldown_until.unwrap_or(0)));
+            }
+        }
+        true
+    }
+
     /// Clear every exclusion on a lane — the operator says it is fixed.
     ///
     /// An auth failure is the account's, not the lane's: `on_error` pauses
@@ -1389,7 +1510,11 @@ impl AccountPool {
             .filter(|a| a.sell_enabled)
             .filter_map(|a| a.cooldown_until)
             .filter(|t| *t > now);
-        lanes.chain(quotas).chain(window_resets).chain(account_cooldowns).min()
+        let model_resets = self.accounts.iter().filter(|a| a.sell_enabled)
+            .flat_map(|a| a.model_quota_pauses.iter().filter(|(model, _)| a.sells_model(model)))
+            .map(|(_, pause)| pause.until)
+            .filter(|t| *t > now);
+        lanes.chain(quotas).chain(window_resets).chain(account_cooldowns).chain(model_resets).min()
     }
 
     /// Every lane's current state, for the UI and for building the supply
@@ -1398,17 +1523,22 @@ impl AccountPool {
         let mut out = Vec::new();
         for a in &self.accounts {
             for (model, lane) in &a.lanes {
+                let quota_pause = a.model_quota_pause(model, now);
                 let (status, reason) = if let Some(r) = lane.pause_at(now) {
                     ("paused", Some(r))
                 } else if lane.cooldown_until.is_some_and(|c| c > now) {
                     ("cooldown", None)
                 } else if !a.sell_enabled || !a.sells_model(model) {
                     ("off", None)
-                } else if !a.available(now) {
+                } else if a.status(now) != "available" {
                     // The account itself is expired/exhausted; the lane is fine.
                     // Checked before the price band because a spent daily cap
                     // is the more actionable answer: it explains every lane of
                     // the account at once, and it is the one with a clock on it.
+                    (a.status(now), None)
+                } else if quota_pause.is_some() {
+                    ("paused", Some(PauseReason::Quota))
+                } else if !a.available(now) {
                     (a.status(now), None)
                 } else if lane.price_withheld {
                     ("withheld", None)
@@ -1430,6 +1560,8 @@ impl AccountPool {
                         _ => None,
                     },
                     requires_user: reason.is_some_and(|r| r.requires_user()),
+                    model_threshold_paused: reason == Some(PauseReason::Quota)
+                        && quota_pause.is_some_and(|pause| pause.threshold),
                     // A lane with no clock of its own inherits the account's,
                     // when the account is the thing holding it back: a spent
                     // daily cap rolls over at a known instant, and that is the
@@ -1441,6 +1573,7 @@ impl AccountPool {
                             (_, Some(0)) => 0,
                             (daily, window) => daily.into_iter().chain(window).max().filter(|t| *t > now).unwrap_or(0),
                         },
+                        (false, "paused") if reason == Some(PauseReason::Quota) => quota_pause.map_or(0, |pause| pause.until),
                         _ => 0,
                     },
                     cooldown_until: lane.cooldown_until.into_iter()
@@ -1540,17 +1673,16 @@ impl AccountPool {
     }
 
     /// Apply a newly banked vendor reading before the next market dispatch.
-    /// Returns whether the account-wide offer changed.
+    /// Returns whether the sell window pauses changed on a sell-enabled account.
     pub fn update_sell_window(
         &mut self,
         provider: &str,
         account_id: &str,
         gate: Option<&crate::quota::QuotaGate>,
+        snapshot_end: i64,
     ) -> bool {
         let Some(account) = self.find(provider, account_id) else { return false };
-        let until = sell_window_pause(account.sell_window_limit, gate);
-        let changed = account.sell_window_pause_until != until;
-        account.sell_window_pause_until = until;
+        let changed = account.apply_quota_gate(gate, snapshot_end);
         changed && account.sell_enabled
     }
 
@@ -1559,12 +1691,6 @@ impl AccountPool {
             .iter_mut()
             .find(|a| a.provider == provider && a.account_id == account_id)
     }
-}
-
-/// Reset of an account-wide sell threshold, or zero when the reset is unknown.
-pub fn sell_window_pause(limit: i64, gate: Option<&crate::quota::QuotaGate>) -> Option<i64> {
-    gate.filter(|g| g.sell_threshold_reached(limit))
-        .map(|g| g.window_reset_at.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -2125,6 +2251,42 @@ mod tests {
         }, "429", now + 45);
         assert!(!pool.any_sellable("antigravity", neon, now + 74));
         assert!(pool.any_sellable("antigravity", neon, now + 75));
+    }
+
+    #[test]
+    fn antigravity_recovery_clears_only_the_checked_throttle() {
+        let now = 1_000;
+        let mut account = AccountRuntime::new("antigravity", "a", "ref")
+            .with_models(["opus", "flash", "sonnet"]);
+        account.antigravity_project = Some("verified-project".into());
+        account.model_aliases.insert("opus".into(), "upstream-opus".into());
+        account.sell_enabled = true;
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![account]);
+        pool.pause_lane("antigravity", "a", "sonnet", PauseReason::Manual, 0);
+        pool.on_error("antigravity", "a", "opus", UpstreamErrorKind::RateLimited { reset_at: None }, "429", now);
+        assert!(pool.antigravity_recovery("a", "flash", now).is_none());
+        let checked = pool.antigravity_recovery("a", "opus", now).unwrap();
+        assert_eq!(checked.upstream_model, "upstream-opus");
+
+        // A failed check without retry guidance leaves the deadline as it was.
+        assert!(pool.finish_antigravity_recovery("a", "opus", &checked, false, None, now + 1));
+        assert_eq!(pool.next_auto_resume(now + 1), Some(now + COOLDOWN_RATE_LIMIT_SECS));
+
+        // A new production 429 wins even if it reports the same deadline.
+        pool.on_error("antigravity", "a", "opus", UpstreamErrorKind::RateLimited {
+            reset_at: Some(now + COOLDOWN_RATE_LIMIT_SECS),
+        }, "429", now + 1);
+        assert!(!pool.finish_antigravity_recovery("a", "opus", &checked, true, None, now + 2));
+        let checked = pool.antigravity_recovery("a", "opus", now + 2).unwrap();
+        assert!(pool.finish_antigravity_recovery("a", "opus", &checked, false, Some(now + 1_200), now + 3));
+        assert_eq!(pool.next_auto_resume(now + 3), Some(now + 1_200));
+
+        let checked = pool.antigravity_recovery("a", "opus", now + 4).unwrap();
+        assert!(pool.finish_antigravity_recovery("a", "opus", &checked, true, None, now + 5));
+        assert!(pool.any_sellable("antigravity", "opus", now + 5));
+        assert!(pool.any_sellable("antigravity", "flash", now + 5));
+        assert!(!pool.any_sellable("antigravity", "sonnet", now + 5));
     }
 
     /// C4: a run of 5xx backs the lane off on a capped cycle and never needs

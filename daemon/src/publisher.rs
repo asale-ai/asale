@@ -433,6 +433,15 @@ fn antigravity_retry_key(account_id: &str) -> String {
     format!("antigravity_models_retry:{account_id}")
 }
 
+pub(crate) async fn antigravity_quota_route(store: &LocalStore, account_id: &str) -> Option<(String, asale_client_core::http::ProxyPref)> {
+    let account = store.list_tools().await.ok()?.into_iter()
+        .find(|tool| tool.provider == "antigravity" && tool.account_id == account_id)?;
+    let cached = store.get_setting(&format!("antigravity_models:{account_id}")).await.ok()??;
+    let cached: AntigravityListing = serde_json::from_str(&cached).ok()?;
+    let project = asale_client_core::antigravity::project_id(&cached.account.project)?.to_owned();
+    Some((project, account.sell_proxy))
+}
+
 async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store::ToolRow) -> (CustomListing, Option<String>) {
     let cached: Option<AntigravityListing> = store.get_setting(&format!("antigravity_models:{}", tool.account_id)).await.ok().flatten()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -1826,10 +1835,6 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
     )
     .await;
     let mut fresh = Vec::new();
-    // Lanes a *model-scoped* upstream window has spent — Opus's own weekly cap
-    // on top of the account-wide ones. Collected here and applied after
-    // `set_accounts`, which is the call that decides which lanes exist.
-    let mut scoped_blocks: Vec<(String, String, String, i64)> = Vec::new();
     // Only the vendor-stated reset instants: a spent model window is what makes
     // the vendor ask for credits, so its rollover ends a `Credits` pause too.
     let mut scope_resets: std::collections::HashMap<(String, String, String), i64> =
@@ -1947,7 +1952,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         // metering day.
         a.quota_reset_at = match (quota == 0, vendor_spent) {
             (false, _) => None,
-            (true, true) => gate.as_ref().and_then(|(g, _)| g.reset_at),
+            (true, true) => gate.as_ref().and_then(|(g, _)| g.account_window.as_ref()).and_then(|w| w.reset_at),
             (true, false) => Some(crate::commands::day_start_ts() + 86_400),
         };
         a.expires_at = expires_at;
@@ -1959,10 +1964,6 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         if !crate::commands::accounts::is_key_credential(&tool.provider, &tool.account_id, tool.origin.as_deref()) {
             a.sell_window_limit = tool.sell_window_limit;
         }
-        a.sell_window_pause_until = asale_client_core::pool::sell_window_pause(
-            a.sell_window_limit,
-            gate.as_ref().map(|(g, _)| g),
-        );
         a.sell_models = tool.sell_models.clone();
         a.sell_min_ratio = tool.sell_min_ratio;
         a.sell_max_ratio = tool.sell_max_ratio;
@@ -1988,28 +1989,17 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         // Empty for every other provider: their model ids are the market's
         // already, so there is nothing to translate on the way out.
         a.model_aliases = listing.map(|l| l.aliases).unwrap_or_default();
-        // A spent model-scoped window takes its own models off the market and
-        // leaves the rest of the subscription selling. Resolved against the
-        // lanes this account actually has, so a scope naming a model it does
-        // not sell costs nothing.
-        if let Some((g, _)) = &gate {
+        if let Some((gate, at)) = &gate {
+            a.apply_quota_gate(Some(gate), at + crate::commands::usage::GATE_SNAPSHOT_MAX_AGE);
+            // Only an exhausted upstream window can explain a Credits pause.
             for model in a.lanes.keys() {
-                if let Some(b) = g.scope_block(model) {
-                    // A block with no reset instant still gets one: a lane
-                    // paused with `resume_at = 0` waits for an operator, and
-                    // nobody should have to press a button to end a window the
-                    // vendor will roll over on its own. An hour is short enough
-                    // to re-ask soon and long enough not to hammer the upstream.
-                    let resume_at = b.reset_at.unwrap_or_else(|| now_secs() + 3600);
-                    if let Some(r) = b.reset_at {
-                        scope_resets.insert((tool.provider.clone(), tool.account_id.clone(), model.clone()), r);
-                    }
-                    scoped_blocks.push((
-                        tool.provider.clone(),
-                        tool.account_id.clone(),
-                        model.clone(),
-                        resume_at,
-                    ));
+                let upstream = a.model_aliases.get(model).unwrap_or(model);
+                let reset = gate.model_windows.iter()
+                    .filter(|w| w.exhausted() && w.matches_model(&a.provider, upstream))
+                    .filter_map(|w| w.reset_at)
+                    .max();
+                if let Some(reset) = reset {
+                    scope_resets.insert((tool.provider.clone(), tool.account_id.clone(), model.clone()), reset);
                 }
             }
         }
@@ -2074,14 +2064,6 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
                 Some(r) => p.pause_lane(&provider, &account_id, &model, r, 0),
                 None => {}
             }
-        }
-        // Not persisted, unlike the pauses above: this one carries the vendor's
-        // own reset instant, so it clears itself the moment that passes and a
-        // rebuild that no longer sees the block simply stops re-applying it.
-        // `pause_lane` keeps a longer pause of another reason in force, so a
-        // window's hourly reset cannot cut short a day-long `Unsupported`.
-        for (provider, account_id, model, resume_at) in scoped_blocks {
-            p.pause_lane(&provider, &account_id, &model, PauseReason::Quota, resume_at);
         }
         p.apply_prices(&ratios, now_secs());
     }
@@ -2311,7 +2293,8 @@ impl RecordSink for StoreRecordSink {
         }
         let gate = crate::commands::usage::account_quota_gate(&self.store, provider, account_id, now_secs()).await;
         let changed = self.pool.lock().is_ok_and(|mut pool| {
-            pool.update_sell_window(provider, account_id, gate.as_ref().map(|(g, _)| g))
+            let snapshot_end = gate.as_ref().map_or(0, |(_, at)| at + crate::commands::usage::GATE_SNAPSHOT_MAX_AGE);
+            pool.update_sell_window(provider, account_id, gate.as_ref().map(|(g, _)| g), snapshot_end)
         });
         if changed {
             let _ = self.lanes.send(LaneEvent {
@@ -3486,6 +3469,83 @@ mod tests {
         assert_eq!(lane("claude-opus-5").paused_reason.as_deref(), Some("quota"));
         assert_eq!(lane("claude-opus-5").resume_at, now + 50_000);
         assert_eq!(lane("claude-sonnet-5").status, "selling");
+    }
+
+    #[tokio::test]
+    async fn antigravity_model_windows_gate_supply_using_the_routed_model() {
+        let store = LocalStore::open_memory().await.unwrap();
+        let provider = "antigravity";
+        let account = "test@example.com";
+        let opus = "claude-opus-5-5";
+        let flash = "gemini-3-flash-preview";
+        let now = now_secs();
+        let reset = now + 300;
+        store.upsert_tool(provider, account, "test", &["oauth"], "oauth").await.unwrap();
+        store.set_tool_sell(provider, account, true, 0).await.unwrap();
+        store.set_tool_concurrency(provider, account, 1).await.unwrap();
+        store.set_tool_sell_window_limit(provider, account, 80).await.unwrap();
+        let catalog = SellableCatalog {
+            fetched_at: now,
+            by_provider: [(provider.into(), vec![opus.into(), flash.into()])].into(),
+            ..Default::default()
+        };
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog).unwrap()).await.unwrap();
+        save_antigravity_listing(&store, account, &asale_client_core::antigravity::Account {
+            project: "test-project".into(),
+            models: vec!["claude-opus-5-5-high".into(), "gemini-3-flash".into()],
+        }).await.unwrap();
+
+        let windows = |opus_used, opus_reset| json!([
+            {"key":"ws_claude-opus-5-5-high", "used_percent":opus_used, "reset_at":opus_reset},
+            {"key":"ws_claude-opus-5-5-low", "used_percent":100.0, "reset_at":reset},
+            {"key":"ws_gemini-3-flash", "used_percent":35.0, "reset_at":reset},
+        ]);
+        let quota_key = crate::commands::usage::quota_snapshot_key(provider, account);
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        let assert_lanes = |opus_status, flash_status| {
+            let views = pool.lock().unwrap().lane_views(now_secs());
+            let lane = |model| views.iter().find(|v| v.model == model).expect("market model listed");
+            assert_eq!(lane(opus).status, opus_status);
+            assert_eq!(lane(flash).status, flash_status);
+            if opus_status == "paused" {
+                assert!(lane(opus).model_threshold_paused);
+                assert_eq!(lane(opus).resume_at, reset);
+            }
+        };
+
+        store.set_setting(&quota_key, &json!({"at":now, "windows":windows(90.0, reset)}).to_string()).await.unwrap();
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "available");
+        assert_lanes("paused", "selling");
+        let items = build_supply_items(&store, &pool).await;
+        let availability = |model| items.as_array().unwrap().iter().find(|x| x["model"] == model).unwrap()["available"].as_bool();
+        assert_eq!(availability(opus), Some(false));
+        assert_eq!(availability(flash), Some(true));
+        {
+            let mut pool = pool.lock().unwrap();
+            assert_eq!(pool.next_auto_resume(now), Some(reset));
+            assert!(pool.pick_for_sale(provider, opus, None, now).is_none());
+            assert!(pool.pick_for_sale(provider, flash, None, now).is_some());
+            assert!(pool.lane_saturated(provider, flash, None, now));
+            assert!(!pool.lane_saturated(provider, opus, None, now));
+            pool.on_success(provider, account, flash, 0);
+            assert!(pool.pick_local(provider, opus, now).is_some());
+            pool.on_success(provider, account, opus, 0);
+            assert!(pool.pick_for_sale(provider, opus, None, now).is_none());
+        }
+
+        store.set_tool_sell_window_limit(provider, account, 95).await.unwrap();
+        rebuild_pool(&store, &pool).await;
+        assert_lanes("selling", "selling");
+        store.set_tool_sell_window_limit(provider, account, 80).await.unwrap();
+        rebuild_pool(&store, &pool).await;
+        assert_lanes("paused", "selling");
+        assert_eq!(pool.lock().unwrap().lane_views(reset).iter().find(|v| v.model == opus).unwrap().status, "selling");
+
+        pool.lock().unwrap().pause_lane(provider, account, flash, PauseReason::Manual, 0);
+        store.set_setting(&quota_key, &json!({"at":now, "windows":windows(75.0, reset)}).to_string()).await.unwrap();
+        rebuild_pool(&store, &pool).await;
+        assert_lanes("selling", "paused");
     }
 
     /// The account whose lanes this whole rewrite is about: a Max 20×

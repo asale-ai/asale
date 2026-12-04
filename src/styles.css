@@ -1167,6 +1167,14 @@ select.input {
 }
 .acct-usage .au-head .mono { color: var(--fg); font-weight: 500; }
 .acct-usage .au-pct { color: var(--fg-3); font-weight: 400; }
+.acct-model-quota { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s8); }
+.acct-model-quota-list { display: grid; width: 100%; gap: var(--s4); margin: 0; padding: 0; list-style: none; }
+.acct-model-quota-row {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s4) var(--s12);
+  padding: var(--s6) var(--s8); border-radius: var(--r-sm); background: var(--surface-2);
+  font-size: var(--fs-meta);
+}
+.acct-model-quota-name { flex: 1 1 12rem; overflow-wrap: anywhere; }
 
 /* The settings run the whole height of the tile, the fact strip is two short
    readings — so the settings take the elastic column and their hints get a
@@ -1352,6 +1360,7 @@ select.input {
 
 .limit-group {
   display: flex; flex-direction: column; gap: var(--s8);
+  min-width: 0;
   padding: var(--s16) var(--s20); border-radius: var(--r-lg);
   border: 1px solid var(--line); background: var(--surface);
   transition: background-color var(--dur) var(--ease);
@@ -1376,6 +1385,7 @@ select.input {
 .limit-row .lr-label {
   font-size: var(--fs-micro); color: var(--fg-2); flex-shrink: 0; white-space: nowrap;
   width: var(--tt-limits-label-w, auto);
+  max-width: 60%; overflow: hidden; text-overflow: ellipsis;
 }
 .limit-track { position: relative; flex: 1; height: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }
 .limit-fill { height: 100%; border-radius: var(--r-pill); transition: width var(--dur-slow) var(--ease); background: var(--accent); }

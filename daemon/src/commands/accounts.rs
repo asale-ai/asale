@@ -363,8 +363,9 @@ pub(crate) fn is_key_credential(provider: &str, account_id: &str, origin: Option
 ///   - `window_cap` / `daily_cap`          — its plan's rough capacity, a scale
 ///     for the operator's own "% of plan" cap. Nothing is withheld against it.
 ///   - `window_used_percent` / `window_key` / `window_as_of` — the provider's own
-///     utilisation, or `null` where it publishes none. There is no local estimate
-///     standing in for it any more.
+///     account-wide utilisation, or `null` where it publishes none.
+///   - `model_window_average_used_percent` / `model_windows` — the model average
+///     and individual readings when the provider only publishes model windows.
 ///   - `key_based`                         — a metered key, so the window
 ///     numbers above do not apply to it.
 ///   - `origin` / `shared_with_local_cli`  — whether the credential is asale's
@@ -394,6 +395,8 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
         // that contradicts the lane it describes is worse than a page with one
         // less number on it.
         let gate = super::usage::account_quota_gate(&state.store, &s.provider, &s.account_id, now_secs()).await;
+        let account_window = gate.as_ref().and_then(|(g, _)| g.account_window.as_ref());
+        let model_average = gate.as_ref().and_then(|(g, _)| g.model_average());
         let mut row = serde_json::to_value(&s).map_err(err)?;
         if let Some(obj) = row.as_object_mut() {
             if s.provider == "codex" && state.store.get_setting(&super::usage::codex_login_expired_key(&s.account_id))
@@ -404,15 +407,19 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
             obj.insert("window_cap".into(), json!(window_cap));
             // Daily equivalent of the 5h rolling cap (24h / 5h = 4.8×).
             obj.insert("daily_cap".into(), json!(window_cap * 24 / 5));
-            obj.insert("window_used_percent".into(), json!(gate.as_ref().map(|(g, _)| g.used_percent)));
+            obj.insert("window_used_percent".into(), json!(account_window.map(|w| w.used_percent)));
+            if let (Some(average), Some((gate, _))) = (model_average, &gate) {
+                obj.insert("model_window_average_used_percent".into(), json!(average));
+                obj.insert("model_windows".into(), json!(gate.model_windows));
+            }
             let window_limit = tool.map_or(0, |t| t.sell_window_limit);
             obj.insert("sell_window_limit".into(), json!(window_limit));
             if let Some(tool) = tool {
                 obj.insert("sell_proxy".into(), sell_proxy_json(&tool.sell_proxy));
             }
             obj.insert("window_as_of".into(), json!(gate.as_ref().map(|(_, at)| *at)));
-            obj.insert("window_reset_at".into(), json!(gate.as_ref().and_then(|(g, _)| g.window_reset_at)));
-            obj.insert("window_key".into(), json!(gate.as_ref().map(|(g, _)| g.tightest.clone())));
+            obj.insert("window_reset_at".into(), json!(account_window.and_then(|w| w.reset_at)));
+            obj.insert("window_key".into(), json!(account_window.map(|w| &w.key)));
             obj.insert("source".into(), json!(tool.and_then(|t| t.source.clone())));
             // Every store holding this same account. Two entries mean the
             // keychain and the credential file are one subscription, merged

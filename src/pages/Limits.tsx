@@ -17,7 +17,8 @@ import { IconRefresh, IconPlus } from "../icons";
  *  a connected account whatever the connect screen currently offers, and
  *  filtering the label lookup by this would leave an account the page cannot
  *  name. */
-const SUGGESTED = ALL_PROVIDERS.filter((p) => p.offeredByDefault);
+const SUGGESTED = ALL_PROVIDERS.filter((p) => p.offeredByDefault && p.id !== "gemini");
+const ANTIGRAVITY_PREVIEW_ROWS = 2;
 /** Exact id first: several ids are prefixes of others (`kimi`/`kimi_api`,
  *  `claude`/`claude_work`), and a prefix match alone labels the platform-API
  *  rows with the subscription's name. */
@@ -92,16 +93,22 @@ function LimitBar({
  *  disconnected one still gets a card, because "Gemini is not connected" is an
  *  answer the page owes the user, not a row to hide. */
 function ToolGroup({
-  id, name, badge, children, connected = true, expandable = false, expanded = false, onToggle,
+  id, name, badge, children, connected = true, expandable = false, expanded = false, onToggle, toggleLabel,
 }: {
   id: string; name: string; badge?: React.ReactNode; children: React.ReactNode;
   connected?: boolean; expandable?: boolean; expanded?: boolean; onToggle?: () => void;
+  toggleLabel?: string;
 }) {
   const header = (
     <div className="limit-group-head">
       <Mark id={id} size="sm" />
       <span className="lg-name">{name}</span>
       {badge}
+      {toggleLabel && (
+        <button type="button" className="lane-resume" aria-expanded={expanded} onClick={onToggle}>
+          {toggleLabel}
+        </button>
+      )}
     </div>
   );
   const cls = `limit-group${connected ? "" : " disconnected"}`;
@@ -217,14 +224,26 @@ export function Limits() {
       );
     }
     const name = p.plan_label ? `${m.label} ${p.plan_label}` : m.label;
-    const rows = (p.windows || []).map((w) => ({ w, pace: paceFor(w) }));
+    const isAntigravity = p.id === "antigravity";
+    const windows = p.windows ?? [];
     const expanded = expandedId === p.id;
+    const ranked = isAntigravity ? [...windows].sort((a, b) => b.used_percent - a.used_percent) : windows;
+    const hiddenCount = isAntigravity ? Math.max(0, ranked.length - ANTIGRAVITY_PREVIEW_ROWS) : 0;
+    const visible = hiddenCount > 0 && !expanded ? ranked.slice(0, ANTIGRAVITY_PREVIEW_ROWS) : ranked;
+    const rows = visible.map((w) => ({ w, pace: paceFor(w) }));
+    const toggleLabel = hiddenCount > 0
+      ? t(expanded ? "limits.showFewer" : "limits.showMore", { n: hiddenCount })
+      : undefined;
     // An estimate has to say so. Silently showing served-vs-cap numbers in the
     // same bars as the provider's own reads makes a failed fetch look like real
     // data — and hides the windows the provider reports that we cannot derive
     // (the weekly per-model ones).
     const reason = p.fallback_reason || "";
     const loginExpired = p.login_expired;
+    const antigravityUnavailable = isAntigravity && !p.live;
+    const fallbackText = antigravityUnavailable
+      ? t("limits.antigravityUnavailable")
+      : t(reason ? "limits.estimateFailed" : "limits.estimateUnsupported");
     // Codex has no endpoint to poll — its numbers ride back on the headers of
     // an accepted API call, so the freshest reading can be minutes old. Still
     // the provider's own number, but the page has to say when it was taken.
@@ -244,15 +263,15 @@ export function Limits() {
       : (
         <span
           className="pill warn tiny"
-          title={reason ? t("limits.estimateFailed") : t("limits.estimateUnsupported")}
+          title={fallbackText}
         >
-          {t("limits.estimate")}
+          {t(antigravityUnavailable ? "limits.quotaUnavailable" : "limits.estimate")}
         </span>
       );
     return (
       <ToolGroup
         key={p.id} id={p.id} name={name} badge={badge}
-        expandable={rows.length > 0} expanded={expanded}
+        expandable={!isAntigravity && rows.length > 0} expanded={expanded} toggleLabel={toggleLabel}
         onToggle={() => setExpandedId((prev) => (prev === p.id ? null : p.id))}
       >
         {rows.map(({ w, pace }) => (
@@ -268,7 +287,7 @@ export function Limits() {
             under a bare "estimate" chip that said nothing about why. */}
         {!p.live && (
           <div className="limit-fallback" title={reason || undefined}>
-            <span>{reason ? t("limits.estimateFailed") : t("limits.estimateUnsupported")}</span>
+            <span>{fallbackText}</span>
             {/* Only a failed read is something the user can act on. */}
             {reason && (
               <button
@@ -281,9 +300,9 @@ export function Limits() {
           </div>
         )}
         {loginExpired && <div className="ld-line">{t("publish.codexLoginExpired")}</div>}
-        {expanded && (
+        {expanded && (!isAntigravity || reason || p.stale_reason) && (
           <div className="limit-detail">
-            {rows.map(({ w, pace }) => {
+            {!isAntigravity && rows.map(({ w, pace }) => {
               const exact = formatExactReset(w.reset_at, i18n.language);
               return (
                 <div key={w.key} className="ld-line">
@@ -304,7 +323,7 @@ export function Limits() {
     );
   };
 
-  const providers = data?.providers ?? SUGGESTED.map((p) => ({ id: p.id, connected: false }));
+  const providers = data?.providers.filter((p) => p.id !== "gemini") ?? SUGGESTED.map((p) => ({ id: p.id, connected: false }));
 
   const connectedCount = providers.filter((p) => p.connected).length;
 
