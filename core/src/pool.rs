@@ -1124,15 +1124,14 @@ impl AccountPool {
             if a.quota_remaining != UNCAPPED {
                 a.quota_remaining = a.quota_remaining.saturating_sub(tokens_used);
             }
-            // A request already in flight can finish after a newer Antigravity
-            // request has received a rate limit. Keep that cooldown until its reset.
-            let now = crate::antigravity::unix_now();
-            if provider != "antigravity" || a.cooldown_until.is_none_or(|until| until <= now) {
-                a.cooldown_until = None;
-            }
+            a.cooldown_until = None;
             if let Some(lane) = a.lanes.get_mut(model) {
                 lane.fail_streak = 0;
-                if provider == "antigravity" && matches!(lane.pause_at(now), Some(PauseReason::RateLimit | PauseReason::ModelCapacity)) {
+                // An in-flight Antigravity request can finish after a newer
+                // rate limit on the same model. Keep the pause until its reset.
+                if provider == "antigravity"
+                    && matches!(lane.pause_at(crate::antigravity::unix_now()), Some(PauseReason::RateLimit | PauseReason::ModelCapacity))
+                {
                     return;
                 }
                 lane.cooldown_until = None;
@@ -1172,14 +1171,11 @@ impl AccountPool {
                 let until = reset_at
                     .filter(|r| *r > now)
                     .unwrap_or(now + if model_capacity { SERVER_ERROR_BACKOFF[0] } else { COOLDOWN_RATE_LIMIT_SECS });
-                // A limit with no confirmed model scope also cools the account.
-                // Keep the existing account cap for other providers.
-                if !model_capacity {
-                    let account_until = if provider == "antigravity" && reset_at.is_some() {
-                        until
-                    } else {
-                        until.min(now + ACCOUNT_COOLDOWN_CAP_SECS)
-                    };
+                // Antigravity publishes per-model quota windows. A 429 for
+                // one model, even without structured details, leaves its
+                // sibling models eligible to sell.
+                if provider != "antigravity" && !model_capacity {
+                    let account_until = until.min(now + ACCOUNT_COOLDOWN_CAP_SECS);
                     a.cooldown_until = Some(account_until.max(a.cooldown_until.unwrap_or(0)));
                 }
                 let lane = a.lanes.entry(model.to_string()).or_default();
@@ -1349,8 +1345,7 @@ impl AccountPool {
         true
     }
 
-    /// A recovery check targets the exact lane that reported a limit. Account
-    /// cooldown inherited by other lanes is not evidence about those models.
+    /// A recovery check targets the exact lane that reported a limit.
     pub fn antigravity_recovery(&mut self, account_id: &str, model: &str, now: i64) -> Option<AntigravityRecovery> {
         let account = self.find("antigravity", account_id)?;
         if !account.sell_enabled || !account.sells_model(model) || account.auth_failed
@@ -1392,17 +1387,9 @@ impl AccountPool {
             lane.cooldown_until = None;
             lane.last_error.clear();
             lane.fail_streak = 0;
-            if checked.reason == PauseReason::RateLimit
-                && !account.lanes.values().any(|l| l.pause_at(now) == Some(PauseReason::RateLimit))
-            {
-                account.cooldown_until = None;
-            }
         } else if let Some(retry_at) = retry_at.filter(|at| *at > lane.resume_at && *at > now) {
             lane.resume_at = retry_at;
             lane.cooldown_until = Some(retry_at);
-            if checked.reason == PauseReason::RateLimit {
-                account.cooldown_until = Some(retry_at.max(account.cooldown_until.unwrap_or(0)));
-            }
         }
         true
     }
@@ -2244,13 +2231,40 @@ mod tests {
         assert!(pool.any_sellable("antigravity", neon, now));
         assert_eq!(pool.next_auto_resume(now), Some(now + 45));
         assert!(pool.any_sellable("antigravity", opus, now + 45));
+    }
 
-        pool.pick_for_sale("antigravity", opus, None, now + 45).unwrap();
-        pool.on_error("antigravity", "a", opus, UpstreamErrorKind::RateLimited {
-            reset_at: Some(now + 75),
-        }, "429", now + 45);
-        assert!(!pool.any_sellable("antigravity", neon, now + 74));
-        assert!(pool.any_sellable("antigravity", neon, now + 75));
+    #[test]
+    fn antigravity_rate_limits_cool_only_the_failing_model() {
+        let now = crate::antigravity::unix_now();
+        let provider = "antigravity";
+        let opus = "claude-opus-5-5";
+        let neon = "gemini-4-neon";
+        let upstream_reset = now + 7_200;
+        for (reset_at, deadline) in [
+            (None, now + COOLDOWN_RATE_LIMIT_SECS),
+            (Some(upstream_reset), upstream_reset),
+        ] {
+            let mut account = AccountRuntime::new(provider, "a", "ref").with_models([opus, neon]);
+            account.sell_enabled = true;
+            account.concurrency_max = 2;
+            let mut pool = AccountPool::new(Strategy::RoundRobin);
+            pool.set_accounts(vec![account.clone()]);
+            pool.pick_for_sale(provider, opus, None, now).unwrap();
+            pool.pick_for_sale(provider, opus, None, now).unwrap();
+
+            assert_eq!(
+                pool.on_error(provider, "a", opus, UpstreamErrorKind::RateLimited { reset_at }, "429", now),
+                Some(PauseReason::RateLimit),
+            );
+            pool.on_success(provider, "a", opus, 5);
+            pool.set_accounts(vec![account]);
+
+            assert_eq!(pool.statuses(now)[0].status, "available");
+            assert!(pool.pick_for_sale(provider, opus, None, deadline - 1).is_none());
+            assert!(pool.pick_for_sale(provider, neon, None, now).is_some());
+            assert_eq!(pool.next_auto_resume(now), Some(deadline));
+            assert!(pool.any_sellable(provider, opus, deadline));
+        }
     }
 
     #[test]
@@ -2265,6 +2279,7 @@ mod tests {
         pool.set_accounts(vec![account]);
         pool.pause_lane("antigravity", "a", "sonnet", PauseReason::Manual, 0);
         pool.on_error("antigravity", "a", "opus", UpstreamErrorKind::RateLimited { reset_at: None }, "429", now);
+        assert!(pool.any_sellable("antigravity", "flash", now));
         assert!(pool.antigravity_recovery("a", "flash", now).is_none());
         let checked = pool.antigravity_recovery("a", "opus", now).unwrap();
         assert_eq!(checked.upstream_model, "upstream-opus");
@@ -2281,6 +2296,8 @@ mod tests {
         let checked = pool.antigravity_recovery("a", "opus", now + 2).unwrap();
         assert!(pool.finish_antigravity_recovery("a", "opus", &checked, false, Some(now + 1_200), now + 3));
         assert_eq!(pool.next_auto_resume(now + 3), Some(now + 1_200));
+        assert!(pool.any_sellable("antigravity", "flash", now + 3));
+        assert!(!pool.any_sellable("antigravity", "opus", now + 1_199));
 
         let checked = pool.antigravity_recovery("a", "opus", now + 4).unwrap();
         assert!(pool.finish_antigravity_recovery("a", "opus", &checked, true, None, now + 5));

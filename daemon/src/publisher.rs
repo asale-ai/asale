@@ -3472,6 +3472,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_rate_limit_withdraws_only_the_failed_model_from_supply() {
+        let store = LocalStore::open_memory().await.unwrap();
+        let provider = "antigravity";
+        let opus = "claude-opus-5-5";
+        let flash = "gemini-3-flash-preview";
+        let mut account = AccountRuntime::new(provider, "test", "ref").with_models([opus, flash]);
+        account.sell_enabled = true;
+        let pool = Arc::new(StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst)));
+        pool.lock().unwrap().set_accounts(vec![account]);
+        let tokens = PoolTokens { pool: pool.clone(), lanes: None };
+        let reset_at = now_secs() + 120;
+        tokens.report(provider, "test", opus, TaskOutcome::RateLimited { reset_at: Some(reset_at) });
+
+        let items = build_supply_items(&store, &pool).await;
+        let offer = |model: &str| items.as_array().unwrap().iter().find(|item| item["model"] == model).unwrap();
+        assert_eq!(offer(opus)["available"], false);
+        assert_eq!(offer(opus)["paused_reason"], "rate_limit");
+        assert_eq!(offer(opus)["resume_at"], reset_at);
+        assert_eq!(offer(flash)["available"], true);
+    }
+
+    #[tokio::test]
     async fn antigravity_model_windows_gate_supply_using_the_routed_model() {
         let store = LocalStore::open_memory().await.unwrap();
         let provider = "antigravity";
