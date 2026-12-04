@@ -273,6 +273,8 @@ pub struct LeasedToken {
     pub account_fingerprint: String,
     /// Account route for this lease. Providers without an account may use the caller's client.
     pub sell_proxy: Option<crate::http::ProxyPref>,
+    /// Project verified with the Antigravity account's model catalog.
+    pub antigravity_project: Option<String>,
     /// The session id the upstream knows this account by, where clinging is
     /// part of the bargain. Only Claude uses it so far: the executor derives
     /// one stable id per serving account the first time it leases that
@@ -307,6 +309,8 @@ pub enum TaskOutcome {
     Success { tokens_used: u64 },
     /// Upstream 429; `reset_at` from Retry-After when present (unix secs).
     RateLimited { reset_at: Option<i64> },
+    /// The upstream reported that this Antigravity model is at capacity.
+    ModelCapacity { reset_at: Option<i64> },
     /// Upstream 5xx or transport failure.
     ServerError,
     /// A 5xx/transport failure after which the call was handed to another
@@ -968,14 +972,16 @@ pub async fn execute(
             }
         }
         if gemini_subscription {
-            let project = tokio::select! {
-                result = async {
-                    if antigravity_subscription { crate::antigravity::resolve_project(http, &token).await }
-                    else { crate::gemini::resolve_project(http, &token).await }
-                } => result,
-                _ = &mut cancel => {
-                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
-                    return;
+            let project = if antigravity_subscription {
+                lease.antigravity_project.as_deref().and_then(crate::antigravity::project_id)
+                    .map(str::to_owned).ok_or_else(|| anyhow::anyhow!("Antigravity account has no verified project"))
+            } else {
+                tokio::select! {
+                    result = crate::gemini::resolve_project(http, &token) => result,
+                    _ = &mut cancel => {
+                        finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                        return;
+                    }
                 }
             };
             let project_failed = project.is_err();
@@ -986,10 +992,11 @@ pub async fn execute(
             match prepared {
                 Ok(wrapped) => body = wrapped,
                 Err(e) => {
-                    let (outcome, code) = if project_failed { subscription_setup_failure(&e) }
+                    let (outcome, code) = if project_failed { gemini_setup_failure(&e.to_string()) }
                         else { (TaskOutcome::Success { tokens_used: 0 }, protocol::codes::UPSTREAM_4XX) };
                     tokens.report(&provider, &lease.account_id, &model, outcome);
                     let name = if antigravity_subscription { "Antigravity" } else { "Gemini Code Assist" };
+                    tracing::warn!(task = %task_id, provider = %provider, model = %model, code, "subscription request setup failed");
                     send_error(out, &task_id, code, &format!("{name} setup: {e}"), project_failed);
                     return;
                 }
@@ -1072,7 +1079,8 @@ pub async fn execute(
         }
 
         if status >= 400 {
-            let reset_at = retry_after_reset(&resp);
+            let retry_after = retry_after_seconds(&resp);
+            let now = crate::antigravity::unix_now();
             // The upstream's own words are the only way to tell a real quota
             // exhaustion from a rejection wearing a 429 (Anthropic masks OAuth
             // policy failures as `rate_limit_error`) — and, for the operator on the
@@ -1083,8 +1091,14 @@ pub async fn execute(
             // the only thing that says whether the credential or the machine was
             // refused — see [`refusal_outcome`].
             let detail = resp.text().await.unwrap_or_default();
-            // Pool feedback: 429 cools the account (honoring Retry-After), 5xx
-            // applies the transient cooldown, 401/403 flags the token (spec §4).
+            let antigravity_throttle = (antigravity_subscription && matches!(status, 429 | 503))
+                .then(|| crate::antigravity::throttling(&detail));
+            let reset_at = antigravity_throttle.as_ref().map_or_else(
+                || retry_after.map(|secs| now.saturating_add(secs.max(0))),
+                |throttle| throttle.reset_at(retry_after, now),
+            );
+            // Model capacity is a lane failure. Other 429s apply the account
+            // rate-limit policy, and 5xx failures get the transient cooldown.
             let outcome = match status {
                 _ if gemini_subscription && detail.contains("UNSUPPORTED_CLIENT") => TaskOutcome::ClientUnsupported,
                 // Ahead of *everything*: a model the upstream will not serve this
@@ -1097,6 +1111,9 @@ pub async fn execute(
                 // below that arm, this predicate could never see one.
                 s if credits_required(s, &detail) => TaskOutcome::CreditsRequired,
                 s if unsupported_model(s, &detail) => TaskOutcome::Unsupported,
+                _ if antigravity_throttle.as_ref().is_some_and(|t| t.model_capacity) => {
+                    TaskOutcome::ModelCapacity { reset_at }
+                }
                 429 => TaskOutcome::RateLimited { reset_at },
                 // A rate limit the vendor chose to report as something other than
                 // a 429 — OpenRouter caps a key by the day and says so with a 403.
@@ -1145,7 +1162,7 @@ pub async fn execute(
             // the lane is bad (move it, and hold the lane responsible), the
             // upstream is having a moment (move it).
             let (code, retriable) = match &outcome {
-                TaskOutcome::QuotaExhausted { .. } | TaskOutcome::RateLimited { .. } => {
+                TaskOutcome::QuotaExhausted { .. } | TaskOutcome::RateLimited { .. } | TaskOutcome::ModelCapacity { .. } => {
                     (protocol::codes::UPSTREAM_RATE_LIMIT, true)
                 }
                 TaskOutcome::AuthFailed => (protocol::codes::TOKEN_EXPIRED, true),
@@ -1184,10 +1201,14 @@ pub async fn execute(
                 o => o,
             };
             tokens.report(&provider, &lease.account_id, &model, reported);
-            tracing::warn!(
-                task = %task_id, provider = %provider, model = %model, status, cloaked, sent = %shape,
-                "upstream rejected: {}", detail.chars().take(400).collect::<String>()
-            );
+            if antigravity_subscription {
+                tracing::warn!(task = %task_id, provider = %provider, model = %model, status,
+                    quota_exhausted = antigravity_throttle.as_ref().is_some_and(|t| t.quota_exhausted),
+                    outcome = ?reported, "Antigravity inference rejected");
+            } else {
+                tracing::warn!(task = %task_id, provider = %provider, model = %model, status, cloaked, sent = %shape,
+                    "upstream rejected: {}", detail.chars().take(400).collect::<String>());
+            }
             let failure = HeldFailure {
                 code,
                 message: format!("upstream {status}"),
@@ -2102,14 +2123,8 @@ fn current_date_string(unix_secs: u64) -> String {
     format!("{year}-{month:02}-{day:02}")
 }
 
-/// Parse a Retry-After header into an absolute unix-seconds reset, if present.
-fn retry_after_reset(resp: &reqwest::Response) -> Option<i64> {
-    let secs: i64 = resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Some(now + secs.max(0))
+fn retry_after_seconds(resp: &reqwest::Response) -> Option<i64> {
+    resp.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()
 }
 
 /// Extract a `model` field from a base64 JSON request body, if present.
@@ -2359,17 +2374,6 @@ fn gemini_setup_failure(message: &str) -> (TaskOutcome, &'static str) {
     }
 }
 
-fn subscription_setup_failure(error: &anyhow::Error) -> (TaskOutcome, &'static str) {
-    let fallback = gemini_setup_failure(&error.to_string());
-    if fallback.0 == TaskOutcome::ClientUnsupported { return fallback; }
-    match error.downcast_ref::<crate::antigravity::ApiError>() {
-        Some(e) if e.status == 401 => (TaskOutcome::AuthFailed, protocol::codes::TOKEN_EXPIRED),
-        Some(e) if e.status == 403 => (refusal_outcome(e.status, &e.detail), protocol::codes::LANE_UNUSABLE),
-        Some(e) if e.status == 429 => (TaskOutcome::RateLimited { reset_at: None }, protocol::codes::UPSTREAM_RATE_LIMIT),
-        _ => fallback,
-    }
-}
-
 /// Every cause behind an error, outermost first. `reqwest` prints only the
 /// outermost — "error sending request for url (…)" — and the part that says
 /// *why* (refused, reset, DNS, TLS, timed out) is two sources down. Redacted on
@@ -2536,19 +2540,6 @@ mod tests {
             .get(format!("http://{address}"))
             .timeout(std::time::Duration::from_secs(2)).send().await.unwrap_err();
         assert_eq!(super::transport_error_kind(&error), "connection");
-    }
-
-    #[test]
-    fn antigravity_setup_preserves_auth_quota_and_client_failure_categories() {
-        for (status, detail, want) in [
-            (401, "expired token", super::TaskOutcome::AuthFailed),
-            (429, "slow down", super::TaskOutcome::RateLimited { reset_at: None }),
-            (403, "UNSUPPORTED_CLIENT", super::TaskOutcome::ClientUnsupported),
-            (503, "temporarily unavailable", super::TaskOutcome::ServerError),
-        ] {
-            let error: anyhow::Error = crate::antigravity::ApiError { status, detail: detail.into() }.into();
-            assert_eq!(super::subscription_setup_failure(&error).0, want);
-        }
     }
 
     #[test]
@@ -4019,6 +4010,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 account_id: "dev@example.com".into(),
                 account_fingerprint: String::new(),
                 sell_proxy: None,
+                antigravity_project: None,
                 session_id: None,
                 upstream_account_id: self.0.map(String::from),
                 upstream_base: None,
@@ -4064,6 +4056,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 account_id: "dev@example.com".into(),
                 account_fingerprint: String::new(),
                 sell_proxy: None,
+                antigravity_project: None,
                 session_id: None,
                 upstream_account_id: None,
                 upstream_base: None,
@@ -4131,6 +4124,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                     account_id: "dev@example.com".into(),
                     account_fingerprint: String::new(),
                     sell_proxy: None,
+                    antigravity_project: None,
                     session_id: None,
                     upstream_account_id: Some("acc-stored".into()),
                 upstream_base: None,

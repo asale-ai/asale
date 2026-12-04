@@ -118,6 +118,8 @@ pub const LANE_BREAKER_THRESHOLD: u32 = LANE_COOLDOWN_LADDER.len() as u32 + 1;
 pub enum PauseReason {
     /// Upstream 429. Comes back at `resume_at`.
     RateLimit,
+    /// Upstream model capacity. Comes back at `resume_at`.
+    ModelCapacity,
     /// Rolling window or daily sell cap spent. Comes back at the rollover.
     Quota,
     /// 401 (or a 403 the upstream framed as a credential problem) — the
@@ -177,6 +179,7 @@ impl PauseReason {
     pub fn as_str(self) -> &'static str {
         match self {
             PauseReason::RateLimit => "rate_limit",
+            PauseReason::ModelCapacity => "model_capacity",
             PauseReason::Quota => "quota",
             PauseReason::Auth => "auth",
             PauseReason::Blocked => "blocked",
@@ -192,6 +195,7 @@ impl PauseReason {
     pub fn parse(s: &str) -> Option<PauseReason> {
         Some(match s {
             "rate_limit" => PauseReason::RateLimit,
+            "model_capacity" => PauseReason::ModelCapacity,
             "quota" => PauseReason::Quota,
             "auth" => PauseReason::Auth,
             "blocked" => PauseReason::Blocked,
@@ -362,6 +366,8 @@ pub fn apply_price_band(lane: &mut LaneState, market: Option<i32>, offered: Opti
 pub enum UpstreamErrorKind {
     /// 429 — cool down until the given reset (or the rate-limit default).
     RateLimited { reset_at: Option<i64> },
+    /// The upstream reported that this model is at capacity.
+    ModelCapacity { reset_at: Option<i64> },
     /// 5xx / transport error — short cooldown.
     ServerError,
     /// 401/403 — the token is bad; keep the account out until it is refreshed.
@@ -401,6 +407,7 @@ pub struct AccountRuntime {
     /// Keychain reference for the access token (never the token itself).
     pub keychain_ref: String,
     pub sell_proxy: crate::http::ProxyPref,
+    pub antigravity_project: Option<String>,
     /// The id the vendor knows this subscription by, when its upstream requires
     /// that id to travel with the bearer (Codex's `chatgpt-account-id`). Not a
     /// secret, and not the same thing as `account_id` — that one is asale's own
@@ -534,6 +541,7 @@ impl AccountRuntime {
             account_id: account_id.to_string(),
             keychain_ref: keychain_ref.to_string(),
             sell_proxy: crate::http::ProxyPref::default(),
+            antigravity_project: None,
             upstream_account_id: None,
             upstream_base: None,
             upstream_wire: None,
@@ -656,6 +664,7 @@ pub struct PickedAccount {
     pub account_id: String,
     pub keychain_ref: String,
     pub sell_proxy: crate::http::ProxyPref,
+    pub antigravity_project: Option<String>,
     /// See [`AccountRuntime::upstream_account_id`]. Carried on the pick because
     /// the caller that injects the bearer is the same one that has to send it.
     pub upstream_account_id: Option<String>,
@@ -988,6 +997,7 @@ impl AccountPool {
             account_id: a.account_id.clone(),
             keychain_ref: a.keychain_ref.clone(),
             sell_proxy: a.sell_proxy.clone(),
+            antigravity_project: a.antigravity_project.clone(),
             upstream_account_id: a.upstream_account_id.clone(),
             upstream_base: a.upstream_base.clone(),
             upstream_wire: model.map_or(a.upstream_wire, |m| a.wire_for(m)),
@@ -1052,9 +1062,17 @@ impl AccountPool {
             if a.quota_remaining != UNCAPPED {
                 a.quota_remaining = a.quota_remaining.saturating_sub(tokens_used);
             }
-            a.cooldown_until = None; // a success clears any stale cooldown
+            // A request already in flight can finish after a newer Antigravity
+            // request has received a rate limit. Keep that cooldown until its reset.
+            let now = crate::antigravity::unix_now();
+            if provider != "antigravity" || a.cooldown_until.is_none_or(|until| until <= now) {
+                a.cooldown_until = None;
+            }
             if let Some(lane) = a.lanes.get_mut(model) {
                 lane.fail_streak = 0;
+                if provider == "antigravity" && matches!(lane.pause_at(now), Some(PauseReason::RateLimit | PauseReason::ModelCapacity)) {
+                    return;
+                }
                 lane.cooldown_until = None;
                 lane.last_error.clear();
                 // A success does *not* clear a pause that needs the operator:
@@ -1086,27 +1104,35 @@ impl AccountPool {
         let a = self.find(provider, account_id)?;
         a.in_use = a.in_use.saturating_sub(1);
         match kind {
-            UpstreamErrorKind::RateLimited { reset_at } => {
-                // A subscription's rate limit is account-wide — the window it
-                // exhausted is shared by every model — so this one *does* cool
-                // the account as well as the lane it surfaced on.
+            UpstreamErrorKind::RateLimited { reset_at } | UpstreamErrorKind::ModelCapacity { reset_at } => {
+                let model_capacity = matches!(kind, UpstreamErrorKind::ModelCapacity { .. });
                 let until = reset_at
                     .filter(|r| *r > now)
-                    .unwrap_or(now + COOLDOWN_RATE_LIMIT_SECS);
-                // C5: capped account-wide. A model-scoped window (Opus's own
-                // weekly cap) arrives as a 429 with a days-long Retry-After, and
-                // that must not take Sonnet/Haiku down with it; the lane below
-                // keeps the upstream's instant.
-                let account_until = until.min(now + ACCOUNT_COOLDOWN_CAP_SECS);
-                a.cooldown_until = Some(account_until.max(a.cooldown_until.unwrap_or(0)));
+                    .unwrap_or(now + if model_capacity { SERVER_ERROR_BACKOFF[0] } else { COOLDOWN_RATE_LIMIT_SECS });
+                // A limit with no confirmed model scope also cools the account.
+                // Keep the existing account cap for other providers.
+                if !model_capacity {
+                    let account_until = if provider == "antigravity" && reset_at.is_some() {
+                        until
+                    } else {
+                        until.min(now + ACCOUNT_COOLDOWN_CAP_SECS)
+                    };
+                    a.cooldown_until = Some(account_until.max(a.cooldown_until.unwrap_or(0)));
+                }
                 let lane = a.lanes.entry(model.to_string()).or_default();
+                if let Some(held) = lane.pause_at(now) {
+                    if held.requires_user() || lane.resume_at > until {
+                        return None;
+                    }
+                }
                 lane.last_error = detail.to_string();
                 // Not a fault: the upstream told us when to come back, so this
                 // resumes itself and never reaches the breaker.
-                lane.paused = Some(PauseReason::RateLimit);
+                let reason = if model_capacity { PauseReason::ModelCapacity } else { PauseReason::RateLimit };
+                lane.paused = Some(reason);
                 lane.resume_at = until;
-                lane.cooldown_until = Some(until);
-                Some(PauseReason::RateLimit)
+                lane.cooldown_until = Some(lane.cooldown_until.unwrap_or(0).max(until));
+                Some(reason)
             }
             // Both ride the same ladder and differ only in where it ends. A 5xx
             // that keeps coming back means this lane is broken; a refusal aimed
@@ -1359,7 +1385,11 @@ impl AccountPool {
             .filter(|a| a.sell_enabled)
             .filter_map(|a| a.sell_window_pause_until)
             .filter(|t| *t > now);
-        lanes.chain(quotas).chain(window_resets).min()
+        let account_cooldowns = self.accounts.iter()
+            .filter(|a| a.sell_enabled)
+            .filter_map(|a| a.cooldown_until)
+            .filter(|t| *t > now);
+        lanes.chain(quotas).chain(window_resets).chain(account_cooldowns).min()
     }
 
     /// Every lane's current state, for the UI and for building the supply
@@ -1413,7 +1443,8 @@ impl AccountPool {
                         },
                         _ => 0,
                     },
-                    cooldown_until: lane.cooldown_until.filter(|c| *c > now),
+                    cooldown_until: lane.cooldown_until.into_iter()
+                        .chain(a.cooldown_until).filter(|c| *c > now).max(),
                     fail_streak: lane.fail_streak,
                     last_error: lane.last_error.clone(),
                     // The lane's own switch, not the account's: a model the
@@ -2064,6 +2095,36 @@ mod tests {
         assert!(p.pick_for_sale("claude", HAIKU, None, now).is_some(), "its sibling keeps selling");
         assert!(!p.any_sellable("claude", OPUS, now));
         assert!(p.any_sellable("claude", HAIKU, now));
+    }
+
+    #[test]
+    fn antigravity_model_capacity_leaves_sibling_models_on_sale() {
+        let now = crate::antigravity::unix_now();
+        let opus = "claude-opus-5-5";
+        let neon = "gemini-4-neon";
+        let mut account = AccountRuntime::new("antigravity", "a", "ref").with_models([opus, neon]);
+        account.sell_enabled = true;
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![account]);
+        pool.pick_for_sale("antigravity", opus, None, now).unwrap();
+        pool.pick_for_sale("antigravity", opus, None, now).unwrap();
+
+        assert_eq!(pool.on_error("antigravity", "a", opus, UpstreamErrorKind::ModelCapacity {
+            reset_at: Some(now + 45),
+        }, "MODEL_CAPACITY_EXHAUSTED", now), Some(PauseReason::ModelCapacity));
+        // A concurrent request that finishes successfully cannot shorten this reset.
+        pool.on_success("antigravity", "a", opus, 5);
+        assert!(!pool.any_sellable("antigravity", opus, now + 44));
+        assert!(pool.any_sellable("antigravity", neon, now));
+        assert_eq!(pool.next_auto_resume(now), Some(now + 45));
+        assert!(pool.any_sellable("antigravity", opus, now + 45));
+
+        pool.pick_for_sale("antigravity", opus, None, now + 45).unwrap();
+        pool.on_error("antigravity", "a", opus, UpstreamErrorKind::RateLimited {
+            reset_at: Some(now + 75),
+        }, "429", now + 45);
+        assert!(!pool.any_sellable("antigravity", neon, now + 74));
+        assert!(pool.any_sellable("antigravity", neon, now + 75));
     }
 
     /// C4: a run of 5xx backs the lane off on a capped cycle and never needs

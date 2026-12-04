@@ -416,16 +416,28 @@ async fn record_antigravity_refresh(store: &LocalStore, account_id: &str, result
                 let empty = asale_client_core::antigravity::Account { project: String::new(), models: Vec::new() };
                 let _ = save_antigravity_listing(store, account_id, &empty).await;
             }
+            if let Some(upstream) = error.downcast_ref::<asale_client_core::antigravity::ApiError>() {
+                if upstream.status == 429 {
+                    let now = now_secs();
+                    let retry = upstream.reset_at.filter(|&at| at > now)
+                        .unwrap_or(now + asale_client_core::pool::COOLDOWN_RATE_LIMIT_SECS);
+                    let _ = store.set_setting(&antigravity_retry_key(account_id), &retry.to_string()).await;
+                }
+            }
             tracing::warn!(account = %account_id, "Antigravity entitlement refresh failed: {error}");
         }
     }
 }
 
-async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store::ToolRow) -> CustomListing {
+fn antigravity_retry_key(account_id: &str) -> String {
+    format!("antigravity_models_retry:{account_id}")
+}
+
+async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store::ToolRow) -> (CustomListing, Option<String>) {
     let cached: Option<AntigravityListing> = store.get_setting(&format!("antigravity_models:{}", tool.account_id)).await.ok().flatten()
         .and_then(|s| serde_json::from_str(&s).ok());
     let now = now_secs();
-    let retry_key = format!("antigravity_models_retry:{}", tool.account_id);
+    let retry_key = antigravity_retry_key(&tool.account_id);
     let retry = store.get_setting(&retry_key).await.ok().flatten().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     if cached.as_ref().is_none_or(|c| now - c.fetched_at >= 3600) && now >= retry {
         // A marker is persisted before spawning to keep reloads from flooding Google.
@@ -439,10 +451,14 @@ async fn antigravity_listing(store: &LocalStore, tool: &asale_client_core::store
             record_antigravity_refresh(&bg, &row.account_id, result).await;
         });
     }
-    let Some(cached) = cached else { return CustomListing::default() };
+    let Some(cached) = cached else { return (CustomListing::default(), None) };
+    let Some(project) = asale_client_core::antigravity::project_id(&cached.account.project) else {
+        return (CustomListing::default(), None);
+    };
     let catalog = load_catalog(store).await;
     let tradable: Vec<String> = catalog.as_ref().map(|c| c.by_provider.get("antigravity").cloned().unwrap_or_default()).unwrap_or_default();
-    CustomListing { fetched_at: cached.fetched_at, aliases: index_custom_models(&cached.account.models, &tradable) }
+    let listing = CustomListing { fetched_at: cached.fetched_at, aliases: index_custom_models(&cached.account.models, &tradable) };
+    (listing, Some(project.to_owned()))
 }
 
 /// The provider id a custom endpoint account is stored under.
@@ -1609,6 +1625,7 @@ impl TokenProvider for PoolTokens {
                 upstream_wire: picked.upstream_wire,
                 upstream_model: picked.upstream_model,
                 sell_proxy: Some(picked.sell_proxy),
+                antigravity_project: picked.antigravity_project,
             }),
             None => {
                 // Keychain entry vanished — release the lease and flag the account.
@@ -1651,6 +1668,10 @@ impl TokenProvider for PoolTokens {
                 TaskOutcome::RateLimited { reset_at } => {
                     let d = "upstream rate limit (429)";
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::RateLimited { reset_at }, d, now), d.to_string())
+                }
+                TaskOutcome::ModelCapacity { reset_at } => {
+                    let d = "Antigravity: upstream model capacity exhausted";
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::ModelCapacity { reset_at }, d, now), d.to_string())
                 }
                 TaskOutcome::ServerError => {
                     let d = "upstream error (5xx/transport)";
@@ -1841,8 +1862,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         // traffic zeroed it, pulled every lane of the account off the market,
         // and left the only seller of a model unbuyable until the next five
         // minute poll put it back. The subscription's real limit is the
-        // subscription's to state: a 429 cools the whole account until the reset
-        // it names (`AccountPool::on_error`).
+        // subscription's to state. See `AccountPool::on_error` for rate limits.
         let gate = crate::commands::usage::account_quota_gate(store, &tool.provider, &tool.account_id, now_secs()).await;
         // Two ways an account stops, and neither is an estimate:
         //
@@ -1866,8 +1886,13 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         // The endpoint's own `/models`, indexed by market id. Only a custom
         // account has one; the aliases ride onto the account below so the
         // executor can put the endpoint's own spelling back into the body.
+        let mut antigravity_project = None;
         let listing = match tool.provider.as_str() {
-            "antigravity" => Some(antigravity_listing(store, tool).await),
+            "antigravity" => {
+                let (listing, project) = antigravity_listing(store, tool).await;
+                antigravity_project = project;
+                Some(listing)
+            }
             CUSTOM_PROVIDER => Some(custom_endpoint_models(store, tool).await),
             // Alibaba serves a different set from the one OpenRouter prices
             // under `qwen/*`, so its own `/models` decides — see
@@ -1908,6 +1933,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         };
         let mut a = AccountRuntime::new(&tool.provider, &tool.account_id, &tool.keychain_ref)
             .with_models(sellable_models(&catalog, &tool.provider, entitled.as_deref()));
+        a.antigravity_project = antigravity_project;
         a.upstream_account_id = store
             .get_setting(&upstream_acct_key(&tool.provider, &tool.account_id))
             .await
@@ -2564,7 +2590,7 @@ pub fn account_setting_keys(provider: &str, account_id: &str) -> Vec<String> {
     ];
     if provider == "antigravity" {
         keys.push(format!("antigravity_models:{account_id}"));
-        keys.push(format!("antigravity_models_retry:{account_id}"));
+        keys.push(antigravity_retry_key(account_id));
     }
     keys
 }
@@ -2614,6 +2640,47 @@ mod tests {
         record_antigravity_refresh(&store, "test", Err(anyhow::anyhow!("UNSUPPORTED_CLIENT: migrate"))).await;
         let raw = store.get_setting("antigravity_models:test").await.unwrap().unwrap();
         assert!(serde_json::from_str::<AntigravityListing>(&raw).unwrap().account.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_rate_limit_delays_the_next_catalog_refresh() {
+        let store = LocalStore::open_memory().await.unwrap();
+        let reset = now_secs() + 120;
+        let error = asale_client_core::antigravity::ApiError {
+            status: 429,
+            detail: "quota exhausted".into(),
+            reset_at: Some(reset),
+        };
+        record_antigravity_refresh(&store, "test", Err(error.into())).await;
+        let key = antigravity_retry_key("test");
+        assert_eq!(store.get_setting(&key).await.unwrap(), Some(reset.to_string()));
+    }
+
+    #[tokio::test]
+    async fn antigravity_project_is_leased_with_the_cached_model_catalog() {
+        let store = LocalStore::open_memory().await.unwrap();
+        let provider = "antigravity";
+        let model = "claude-opus-5-5";
+        store.upsert_tool(provider, "test", "unused", &["oauth"], "oauth").await.unwrap();
+        store.set_tool_sell(provider, "test", true, 0).await.unwrap();
+        let catalog = SellableCatalog {
+            fetched_at: now_secs(),
+            by_provider: [(provider.into(), vec![model.into()])].into(),
+            ..Default::default()
+        };
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog).unwrap()).await.unwrap();
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+
+        for (project, expected) in [("projects/asale-test", Some("asale-test")), ("outside-of-project", None)] {
+            let account = asale_client_core::antigravity::Account {
+                project: project.into(),
+                models: vec![model.into()],
+            };
+            save_antigravity_listing(&store, "test", &account).await.unwrap();
+            rebuild_pool(&store, &pool).await;
+            let picked = pool.lock().unwrap().pick_for_sale(provider, model, None, now_secs());
+            assert_eq!(picked.and_then(|lease| lease.antigravity_project).as_deref(), expected);
+        }
     }
 
     #[test]

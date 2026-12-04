@@ -34,6 +34,7 @@ pub struct Account {
 pub struct ApiError {
     pub status: u16,
     pub detail: String,
+    pub reset_at: Option<i64>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -77,11 +78,20 @@ async fn request_json(
             anyhow::anyhow!("{method} at {url}: {cause}")
         })?;
     let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.trim().parse::<i64>().ok());
     let bytes = resp.bytes().await?;
     if !status.is_success() {
+        let detail = String::from_utf8_lossy(&bytes).into_owned();
         return Err(ApiError {
             status: status.as_u16(),
-            detail: String::from_utf8_lossy(&bytes).into_owned(),
+            reset_at: (status.as_u16() == 429)
+                .then(|| throttling(&detail).reset_at(retry_after, unix_now()))
+                .flatten(),
+            detail,
         }
         .into());
     }
@@ -94,24 +104,151 @@ async fn request_json(
     Ok(value)
 }
 
-fn project(value: &Value) -> Option<String> {
-    [
-        "cloudaicompanionProject",
-        "cloudaicompanion_project",
-        "projectId",
-        "project",
-    ]
-    .into_iter()
-    .find_map(|key| {
-        let v = &value[key];
-        v.as_str()
-            .or_else(|| v["id"].as_str())
-            .and_then(project_id)
-            .map(str::to_owned)
-    })
+#[derive(Default)]
+pub(crate) struct Throttling {
+    pub model_capacity: bool,
+    pub quota_exhausted: bool,
+    retry_seconds: Option<i64>,
 }
 
-fn project_id(value: &str) -> Option<&str> {
+impl Throttling {
+    pub fn reset_at(&self, retry_after: Option<i64>, now: i64) -> Option<i64> {
+        retry_after
+            .into_iter()
+            .chain(self.retry_seconds)
+            .filter(|seconds| *seconds > 0)
+            .max()
+            .map(|seconds| now.saturating_add(seconds))
+    }
+}
+
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+pub(crate) fn throttling(body: &str) -> Throttling {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Throttling::default();
+    };
+    let root = match value.as_array().map(Vec::as_slice) {
+        Some([single]) => single,
+        Some(_) => return Throttling::default(),
+        None => &value,
+    };
+    let error = root
+        .get("error")
+        .or_else(|| root.pointer("/response/error"));
+    let Some(details) = error.and_then(|e| e["details"].as_array()) else {
+        return Throttling::default();
+    };
+    let mut model_capacity = false;
+    let mut other_reason = false;
+    let mut quota_exhausted = false;
+    let mut retry_seconds = None;
+    let mut add_delay = |value: &Value| {
+        if let Some(seconds) = value.as_str().and_then(retry_delay_seconds) {
+            retry_seconds =
+                Some(retry_seconds.map_or(seconds, |previous: i64| previous.max(seconds)));
+        }
+    };
+    for detail in details {
+        match detail["@type"].as_str() {
+            Some("type.googleapis.com/google.rpc.ErrorInfo") => {
+                if detail["reason"] == "MODEL_CAPACITY_EXHAUSTED" {
+                    model_capacity = true;
+                } else {
+                    other_reason = true;
+                }
+                quota_exhausted |= matches!(
+                    detail["reason"].as_str(),
+                    Some(
+                        "QUOTA_EXHAUSTED"
+                            | "QUOTA_ENDPOINT_EXHAUSTED"
+                            | "QUOTA_PRODUCT_EXHAUSTED"
+                            | "QUOTA_RECIPE_EXHAUSTED"
+                    )
+                );
+                add_delay(&detail["metadata"]["quotaResetDelay"]);
+                add_delay(&detail["metadata"]["quota_reset_delay"]);
+            }
+            Some("type.googleapis.com/google.rpc.RetryInfo") => {
+                add_delay(&detail["retryDelay"]);
+                add_delay(&detail["retry_delay"]);
+            }
+            Some("type.googleapis.com/google.rpc.QuotaFailure") => {
+                other_reason = true;
+                quota_exhausted = true;
+            }
+            _ => {}
+        }
+    }
+    Throttling {
+        model_capacity: model_capacity && !other_reason,
+        quota_exhausted,
+        retry_seconds,
+    }
+}
+
+fn retry_delay_seconds(delay: &str) -> Option<i64> {
+    // Google RPC durations are decimal seconds with an optional fractional part.
+    let delay = delay.strip_suffix('s')?;
+    let (whole, fraction) = match delay.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (delay, ""),
+    };
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || fraction.len() > 9
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let seconds = whole.parse::<i64>().ok()?;
+    seconds.checked_add(i64::from(fraction.bytes().any(|b| b != b'0')))
+}
+
+const PROJECT_FIELDS: [&str; 4] = [
+    "cloudaicompanionProject",
+    "cloudaicompanion_project",
+    "projectId",
+    "project",
+];
+
+fn project_text(field: &Value) -> Option<&str> {
+    field.as_str().or_else(|| field["id"].as_str())
+}
+
+fn project(value: &Value) -> Option<String> {
+    PROJECT_FIELDS
+        .iter()
+        .filter_map(|key| value.get(key))
+        .find_map(|field| project_text(field).and_then(project_id).map(str::to_owned))
+}
+
+/// Describe unsuccessful lookup without copying account data into login errors.
+fn missing_project_shape(value: &Value) -> &'static str {
+    for key in PROJECT_FIELDS {
+        let Some(field) = value.get(key).filter(|field| !field.is_null()) else {
+            continue;
+        };
+        match project_text(field) {
+            Some(id) if id.trim().is_empty() => continue,
+            Some(_) => return "unusable-id",
+            None if field.as_object().is_some_and(|fields| fields.is_empty()) => continue,
+            None => return "unrecognized-field-format",
+        }
+    }
+    if PROJECT_FIELDS.iter().any(|key| value.get(key).is_some()) {
+        "empty"
+    } else {
+        "missing"
+    }
+}
+
+pub fn project_id(value: &str) -> Option<&str> {
     let value = value.trim_matches(' ');
     let id = match value.split_once('/') {
         Some((prefix, id)) if prefix.eq_ignore_ascii_case("projects") => id,
@@ -216,10 +353,6 @@ fn check_eligibility(value: &Value, selected: Option<&str>) -> anyhow::Result<()
     Ok(())
 }
 
-pub async fn resolve_project(http: &reqwest::Client, token: &str) -> anyhow::Result<String> {
-    resolve_project_at(http, INFERENCE, INFERENCE, token).await
-}
-
 async fn load_code_assist(
     http: &reqwest::Client,
     control: &str,
@@ -252,7 +385,8 @@ async fn resolve_project_at(
     let routed = onboarding_base(&loaded);
     tokio::time::timeout(Duration::from_secs(30), async {
         let base = routed.as_deref().unwrap_or(inference);
-        if let Some(id) = onboard(http, base, inference, token, tier).await? {
+        let operation = onboard(http, base, inference, token, tier).await?;
+        if let Some(id) = project(&operation["response"]).or_else(|| project(&operation)) {
             return Ok(id);
         }
         // The completed operation can omit the project. Read it from account
@@ -262,7 +396,11 @@ async fn resolve_project_at(
         check_eligibility(&loaded, Some(reloaded_tier))?;
         check_eligibility(&reloaded, Some(reloaded_tier))?;
         project(&reloaded).ok_or_else(|| anyhow::anyhow!(
-            "Google returned no Antigravity project after onboarding. Open Google Antigravity with the same account and complete any setup prompts, then reconnect in Asale."
+            "Google returned no Antigravity project after onboarding (eligibility: {}, operation response: {}, operation: {}, recheck: {}). Try sending a message in Google Antigravity with the same account, then reconnect in Asale.",
+            missing_project_shape(&loaded),
+            missing_project_shape(&operation["response"]),
+            missing_project_shape(&operation),
+            missing_project_shape(&reloaded),
         ))
     })
     .await
@@ -292,7 +430,7 @@ async fn onboard(
     fallback: &str,
     token: &str,
     tier: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Value> {
     let body = json!({"tierId":tier, "metadata":{"ideType":"ANTIGRAVITY"}});
     let mut operation = match call(http, base, "onboardUser", token, body.clone()).await {
         Err(error)
@@ -316,7 +454,7 @@ async fn onboard(
             operation = request_json(http.get(&url), "poll onboarding", &url, token).await?;
         }
     }
-    Ok(project(&operation["response"]).or_else(|| project(&operation)))
+    Ok(operation)
 }
 
 /// Both login and periodic publication use the account's actual model catalog.
@@ -645,6 +783,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn structured_throttle_separates_capacity_from_quota_and_keeps_the_longest_delay() {
+        let capacity = json!({"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"MODEL_CAPACITY_EXHAUSTED"});
+        let retry =
+            json!({"@type":"type.googleapis.com/google.rpc.RetryInfo", "retryDelay":"12.125s"});
+        let quota = json!({"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"QUOTA_EXHAUSTED", "metadata":{"quotaResetDelay":"120s"}});
+        let throttle = throttling(
+            &json!([{"response":{"error":{"details":[capacity.clone(), retry.clone()]}}}])
+                .to_string(),
+        );
+        assert!(throttle.model_capacity);
+        assert_eq!(throttle.reset_at(Some(4), 1_000), Some(1_013));
+        assert_eq!(throttle.reset_at(Some(21), 1_000), Some(1_021));
+
+        let throttle =
+            throttling(&json!({"error":{"details":[capacity, retry, quota]}}).to_string());
+        assert!(!throttle.model_capacity);
+        assert!(throttle.quota_exhausted);
+        assert_eq!(throttle.reset_at(Some(21), 1_000), Some(1_120));
+
+        let generic = throttling(r#"{"error":{"message":"MODEL_CAPACITY_EXHAUSTED"}}"#);
+        assert!(!generic.model_capacity);
+        assert_eq!(generic.reset_at(None, 1_000), None);
+    }
+
+    #[test]
     fn onboarding_selects_a_granted_tier_and_requires_a_safe_operation_path() {
         assert_eq!(selected_tier(&json!({})), None);
         assert_eq!(
@@ -660,6 +823,25 @@ mod tests {
             .starts_with("UNSUPPORTED_CLIENT:"));
         assert!(onboard_poll_url(INFERENCE, "https://other.invalid/operations/abc").is_err());
         assert!(onboard_poll_url(INFERENCE, "operations/../abc").is_err());
+    }
+
+    #[test]
+    fn missing_project_diagnostic_distinguishes_absence_from_unusable_fields() {
+        for (response, expected) in [
+            (json!({"other": "private account metadata"}), "missing"),
+            (json!({"cloudaicompanionProject": {}}), "empty"),
+            (
+                json!({"cloudaicompanionProject": {"id": "projects/agy-sobi-project"}}),
+                "unusable-id",
+            ),
+            (
+                json!({"cloudaicompanionProject": {"name": "private project metadata"}}),
+                "unrecognized-field-format",
+            ),
+        ] {
+            assert_eq!(project(&response), None);
+            assert_eq!(missing_project_shape(&response), expected);
+        }
     }
 
     #[test]
@@ -873,10 +1055,11 @@ mod tests {
             .await
             .unwrap();
             if empty_operation && reloaded_project.is_none() {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("no Antigravity project after onboarding"));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("no Antigravity project after onboarding"));
+                assert!(error.contains("eligibility: missing"));
+                assert!(error.contains("recheck: unusable-id"));
+                assert!(!error.contains("agy-sobi-project"));
             } else {
                 let account = result.unwrap();
                 assert_eq!(account.project, "managed");

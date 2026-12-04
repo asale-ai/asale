@@ -259,6 +259,7 @@
     },
     "lanePause": {
       "rate_limit": "觸發限流",
+      "model_capacity": "上游模型容量不足",
       "quota": "額度用盡",
       "auth": "需重新登入",
       "blocked": "上游拒絕本機",

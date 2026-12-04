@@ -259,6 +259,7 @@
     },
     "lanePause": {
       "rate_limit": "rate limited",
+      "model_capacity": "upstream model at capacity",
       "quota": "quota spent",
       "auth": "sign-in needed",
       "blocked": "upstream refused",

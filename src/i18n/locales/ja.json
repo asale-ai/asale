@@ -259,6 +259,7 @@
     },
     "lanePause": {
       "rate_limit": "レート制限",
+      "model_capacity": "上流モデルの処理枠が不足",
       "quota": "残量なし",
       "auth": "再ログインが必要",
       "blocked": "上流がこの端末を拒否",
