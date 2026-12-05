@@ -21,6 +21,7 @@ pub mod frame;
 pub mod ids;
 pub mod payload;
 pub mod providers;
+pub mod recovery;
 pub mod search;
 pub mod upstream_error;
 

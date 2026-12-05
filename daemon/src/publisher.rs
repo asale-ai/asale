@@ -1594,6 +1594,7 @@ pub type LaneSender = tokio::sync::mpsc::UnboundedSender<LaneEvent>;
 pub struct PoolTokens {
     pub pool: Arc<StdMutex<AccountPool>>,
     pub lanes: Option<LaneSender>,
+    pub store: Option<Arc<LocalStore>>,
 }
 
 impl PoolTokens {
@@ -1609,7 +1610,52 @@ impl PoolTokens {
     }
 }
 
+#[async_trait]
 impl TokenProvider for PoolTokens {
+    fn acquire_recovery(&self, provider: &str, model: &str) -> Option<LeasedToken> {
+        let (picked, recovery) = self.pool.lock().ok()?.pick_for_recovery(provider, model, now_secs())?;
+        let Some(token) = keychain::get(&picked.keychain_ref).ok().flatten() else {
+            if let Ok(mut pool) = self.pool.lock() {
+                pool.release_recovery(provider, &picked.account_id, 0);
+            }
+            return None;
+        };
+        Some(LeasedToken {
+            token,
+            account_id: picked.account_id,
+            upstream_account_id: picked.upstream_account_id,
+            upstream_base: picked.upstream_base,
+            upstream_wire: picked.upstream_wire,
+            upstream_model: picked.upstream_model,
+            sell_proxy: Some(picked.sell_proxy),
+            antigravity_project: picked.antigravity_project,
+            recovery: Some(recovery),
+            ..Default::default()
+        })
+    }
+
+    fn release_recovery(&self, provider: &str, lease: &LeasedToken, tokens_used: u64) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.release_recovery(provider, &lease.account_id, tokens_used);
+        }
+        self.emit(provider, &lease.account_id, "", None, "");
+    }
+
+    async fn recover(&self, provider: &str, model: &str, lease: &LeasedToken) {
+        let Some(checked) = &lease.recovery else { return; };
+        if keychain::get(checked.keychain_ref()).ok().flatten().as_deref() != Some(lease.token.as_str()) {
+            return;
+        }
+        if !self.pool.lock().is_ok_and(|mut pool| pool.finish_recovery(provider, &lease.account_id, model, checked, now_secs())) {
+            return;
+        }
+        if let (Some(store), Some(reason)) = (&self.store, checked.pause_reason()) {
+            if let Err(error) = store.clear_lane_pause_if_reason(provider, &lease.account_id, model, reason.as_str()).await {
+                tracing::warn!(provider, model, %error, "could not persist recovered lane");
+            }
+        }
+    }
+
     // `token_for` keeps the trait default (`None`): no lane is ever leased for
     // an empty model, so the old override could only ever answer `None` too.
 
@@ -1648,6 +1694,7 @@ impl TokenProvider for PoolTokens {
                 upstream_model: picked.upstream_model,
                 sell_proxy: Some(picked.sell_proxy),
                 antigravity_project: picked.antigravity_project,
+                recovery: None,
             }),
             None => {
                 // Keychain entry vanished — release the lease and flag the account.
@@ -2388,6 +2435,7 @@ pub async fn start(state: &AppState) -> anyhow::Result<PublisherHandle> {
         Arc::new(PoolTokens {
             pool: state.pool.clone(),
             lanes: Some(lane_tx.clone()),
+            store: Some(state.store.clone()),
         }),
         Arc::new(PoolSupplySource { store: state.store.clone(), pool: state.pool.clone() }),
         Some(Arc::new(StoreRecordSink {
@@ -2852,7 +2900,7 @@ mod tests {
         let mut pool = AccountPool::new(asale_client_core::Strategy::FillFirst);
         pool.set_accounts(vec![a]);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx) };
+        let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx), store: None };
 
         tokens.report("claude", "me@x", "claude-opus-5", TaskOutcome::AuthFailed);
 
@@ -2890,7 +2938,7 @@ mod tests {
         rebuild_pool(&store, &pool).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let writer = spawn_lane_loop(store.clone(), Default::default(), rx);
-        let tokens = PoolTokens { pool: pool.clone(), lanes: Some(tx) };
+        let tokens = PoolTokens { pool: pool.clone(), lanes: Some(tx), store: None };
         tokens.report(provider, seller, flash, TaskOutcome::Blocked);
         let lanes = pool.lock().unwrap().lane_views(now_secs());
         let sibling = lanes.iter().find(|l| l.account_id == seller && l.model == opus).unwrap();
@@ -3631,7 +3679,7 @@ mod tests {
         account.sell_enabled = true;
         let pool = Arc::new(StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst)));
         pool.lock().unwrap().set_accounts(vec![account]);
-        let tokens = PoolTokens { pool: pool.clone(), lanes: None };
+        let tokens = PoolTokens { pool: pool.clone(), lanes: None, store: None };
         let reset_at = now_secs() + 120;
         tokens.report(provider, "test", opus, TaskOutcome::RateLimited { reset_at: Some(reset_at) });
 

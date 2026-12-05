@@ -447,6 +447,13 @@ impl LocalStore {
         Ok(())
     }
 
+    pub async fn clear_lane_pause_if_reason(&self, provider: &str, account_id: &str, model: &str, reason: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM lane_state WHERE provider = ? AND account_id = ? AND model = ? AND reason = ?")
+            .bind(provider).bind(account_id).bind(model).bind(reason)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Forget every lane pause of one account that is held for `reason`.
     ///
     /// What a fresh credential is allowed to clear. Re-authenticating answers

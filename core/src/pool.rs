@@ -219,7 +219,7 @@ impl PauseReason {
 }
 
 /// Per-`(account, model)` serving state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneState {
     /// Auto-clearing exclusion (ladder rungs, rate-limit resets).
     pub cooldown_until: Option<i64>,
@@ -811,6 +811,33 @@ pub struct AntigravityRecovery {
     resume_at: i64,
 }
 
+/// The local state that was tested. A newer pause or an account edit takes precedence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryState {
+    lane: LaneState,
+    expires_at: Option<i64>,
+    keychain_ref: String,
+    upstream_base: Option<String>,
+    upstream_wire: Option<Wire>,
+    upstream_model: Option<String>,
+    proxy: crate::http::ProxyPref,
+    cooldown_until: Option<i64>,
+    auth_failed: bool,
+    quota_pause: Option<i64>,
+    window_pause: Option<i64>,
+    revision: u64,
+}
+
+impl RecoveryState {
+    pub fn keychain_ref(&self) -> &str {
+        &self.keychain_ref
+    }
+
+    pub fn pause_reason(&self) -> Option<PauseReason> {
+        self.lane.paused
+    }
+}
+
 impl AccountPool {
     pub fn new(strategy: Strategy) -> AccountPool {
         AccountPool { strategy, accounts: Vec::new() }
@@ -966,6 +993,62 @@ impl AccountPool {
         self.pick_where(provider, Some(model), wire, now, true)
     }
 
+    /// Lease at most one sell-enabled account for a recovery probe. A runtime
+    /// pause may be stale. Seller configuration and active quotas still bind.
+    pub fn pick_for_recovery(&mut self, provider: &str, model: &str, now: i64) -> Option<(PickedAccount, RecoveryState)> {
+        let wire = self.lane_wire(provider, model, now);
+        let account = self.accounts.iter_mut().filter(|a| {
+            a.provider == provider && a.in_use < a.concurrency_max
+                && (wire.is_none() || a.wire_for(model) == wire)
+                && Self::recovery_state(a, model, now).is_some()
+        }).min_by_key(|a| (a.last_used, std::cmp::Reverse(a.quota_remaining)))?;
+        let checked = Self::recovery_state(account, model, now)?;
+        let picked = Self::lease_account(account, Some(model), now);
+        Some((picked, checked))
+    }
+
+    fn recovery_state(a: &AccountRuntime, model: &str, now: i64) -> Option<RecoveryState> {
+        let lane = a.lanes.get(model)?;
+        if !a.sell_enabled || !a.sells_model(model) || a.antigravity_suspended
+            || a.expires_at.is_some_and(|expiry| expiry <= now) || a.quota_remaining == 0
+            || matches!(lane.pause_at(now), Some(PauseReason::Manual | PauseReason::Untradable | PauseReason::TosViolation))
+        {
+            return None;
+        }
+        Some(RecoveryState {
+            lane: lane.clone(), expires_at: a.expires_at, keychain_ref: a.keychain_ref.clone(),
+            upstream_base: a.upstream_base.clone(), upstream_wire: a.wire_for(model),
+            upstream_model: a.model_aliases.get(model).cloned(), proxy: a.sell_proxy.clone(),
+            cooldown_until: a.cooldown_until,
+            auth_failed: a.auth_failed, quota_pause: a.model_quota_pause(model, now).map(|pause| pause.until),
+            window_pause: a.sell_window_pause_until, revision: a.throttle_revision,
+        })
+    }
+
+    /// Release and meter a probe without feeding its result into the sale breaker.
+    pub fn release_recovery(&mut self, provider: &str, account_id: &str, tokens_used: u64) {
+        if let Some(account) = self.find(provider, account_id) {
+            Self::record_usage(account, tokens_used);
+        }
+    }
+
+    pub fn finish_recovery(&mut self, provider: &str, account_id: &str, model: &str, checked: &RecoveryState, now: i64) -> bool {
+        let Some(account) = self.find(provider, account_id) else { return false; };
+        if Self::recovery_state(account, model, now).as_ref() != Some(checked) {
+            return false;
+        }
+        account.auth_failed = false;
+        account.cooldown_until = None;
+        if let Some(lane) = account.lanes.get_mut(model) {
+            lane.paused = None;
+            lane.resume_at = 0;
+            lane.fail_streak = 0;
+            lane.last_error.clear();
+            lane.cooldown_until = None;
+        }
+        true
+    }
+
     /// Whether a failed [`AccountPool::pick_for_sale`] was *only* this account's
     /// own concurrency ceiling.
     ///
@@ -1053,10 +1136,13 @@ impl AccountPool {
             });
         }
         let i = best?;
-        let a = &mut self.accounts[i];
+        Some(Self::lease_account(&mut self.accounts[i], model, now))
+    }
+
+    fn lease_account(a: &mut AccountRuntime, model: Option<&str>, now: i64) -> PickedAccount {
         a.last_used = now;
         a.in_use += 1;
-        Some(PickedAccount {
+        PickedAccount {
             provider: a.provider.clone(),
             account_id: a.account_id.clone(),
             keychain_ref: a.keychain_ref.clone(),
@@ -1070,7 +1156,7 @@ impl AccountPool {
             // there is nothing to translate for it either — a local caller is
             // talking to its own vendor with its own ids.
             upstream_model: model.and_then(|m| a.model_aliases.get(m)).filter(|id| *id != model.unwrap_or("")).cloned(),
-        })
+        }
     }
 
     /// Whether any account could serve `provider` right now (no lease taken).
@@ -1109,23 +1195,27 @@ impl AccountPool {
             .any(|a| a.provider == provider && a.sell_enabled && a.lane_available(model, now))
     }
 
+    fn record_usage(a: &mut AccountRuntime, tokens_used: u64) {
+        a.in_use = a.in_use.saturating_sub(1);
+        // Both halves of the operator's daily cap, so it binds between
+        // rebuilds rather than only once a minute. `rebuild_pool` recomputes
+        // each from the metering rows and overwrites them.
+        //
+        // `UNCAPPED` is a sentinel, not a budget: counting down from it would
+        // leave a number that is neither the sentinel nor a cap, and the
+        // declaration would offer the market `i64::MAX` tokens.
+        a.used_today = a.used_today.saturating_add(tokens_used);
+        if a.quota_remaining != UNCAPPED {
+            a.quota_remaining = a.quota_remaining.saturating_sub(tokens_used);
+        }
+    }
+
     /// Task finished OK: release the slot, decay the quota estimate, and clear
     /// the lane's failure history so the next isolated hiccup starts at the
     /// bottom of the ladder rather than near the breaker.
     pub fn on_success(&mut self, provider: &str, account_id: &str, model: &str, tokens_used: u64) {
         if let Some(a) = self.find(provider, account_id) {
-            a.in_use = a.in_use.saturating_sub(1);
-            // Both halves of the operator's daily cap, so it binds between
-            // rebuilds rather than only once a minute. `rebuild_pool` recomputes
-            // each from the metering rows and overwrites them.
-            //
-            // `UNCAPPED` is a sentinel, not a budget: counting down from it would
-            // leave a number that is neither the sentinel nor a cap, and the
-            // declaration would offer the market `i64::MAX` tokens.
-            a.used_today = a.used_today.saturating_add(tokens_used);
-            if a.quota_remaining != UNCAPPED {
-                a.quota_remaining = a.quota_remaining.saturating_sub(tokens_used);
-            }
+            Self::record_usage(a, tokens_used);
             a.cooldown_until = None;
             if let Some(lane) = a.lanes.get_mut(model) {
                 lane.fail_streak = 0;
@@ -1741,6 +1831,26 @@ mod tests {
     }
 
     const LUNA: &str = "gpt-5.6-luna";
+
+    #[test]
+    fn recovery_keeps_the_lane_paused_until_success_and_respects_new_pauses() {
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("a", (5, 100))]);
+        pool.pause_lane("claude", "a", OPUS, PauseReason::Breaker, 0);
+        let (_, checked) = pool.pick_for_recovery("claude", OPUS, 100).unwrap();
+        assert!(!pool.any_sellable("claude", OPUS, 100));
+        pool.release_recovery("claude", "a", 0);
+        assert!(!pool.any_sellable("claude", OPUS, 100));
+        assert!(pool.finish_recovery("claude", "a", OPUS, &checked, 100));
+        assert!(pool.any_sellable("claude", OPUS, 100));
+
+        pool.pause_lane("claude", "a", OPUS, PauseReason::RateLimit, 200);
+        let (_, checked) = pool.pick_for_recovery("claude", OPUS, 100).unwrap();
+        pool.pause_lane("claude", "a", OPUS, PauseReason::Manual, 0);
+        assert!(!pool.finish_recovery("claude", "a", OPUS, &checked, 100));
+        pool.release_recovery("claude", "a", 0);
+        assert!(pool.pick_for_recovery("claude", OPUS, 100).is_none());
+    }
 
     /// A custom endpoint: OpenAI schema, selling one lite model and one
     /// ordinary one. `responses` is whether its host serves the second route.

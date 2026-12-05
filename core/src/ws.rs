@@ -669,8 +669,12 @@ async fn run_session(
                                     let _ = crate::executor::claude_code_version();
                                     let _ = state_tx.send(ConnState::Online);
                                 }
-                                protocol::T_HTTP_REQUEST => {
+                                protocol::T_HTTP_REQUEST | asale_protocol::frame::T_LANE_RECOVERY => {
                                     if let Ok(reqp) = serde_json::from_value::<HttpRequestPayload>(env.payload) {
+                                        let recovery = env.msg_type == asale_protocol::frame::T_LANE_RECOVERY;
+                                        if recovery != reqp.task_id.starts_with(asale_protocol::frame::LANE_RECOVERY_TASK_PREFIX) {
+                                            continue;
+                                        }
                                         if draining.is_some() {
                                             // Retriable and not a lane fault: the
                                             // gateway places it with somebody else.

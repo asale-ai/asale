@@ -267,6 +267,7 @@ const CLAUDE_NODE_VERSION: &str = "v26.3.0";
 /// account_id when the provider has no pool semantics).
 #[derive(Debug, Clone, Default)]
 pub struct LeasedToken {
+    pub recovery: Option<crate::pool::RecoveryState>,
     pub token: String,
     pub account_id: String,
     /// Install-scoped opaque fingerprint, suitable for admin attribution.
@@ -469,7 +470,17 @@ pub fn rate_limited(status: u16, body: &str) -> bool {
 /// Both hooks carry the model: availability and failure state are tracked per
 /// `(account, model)` lane, so an account that is fine for one model and
 /// broken for another can be described accurately (spec §4.5).
+#[async_trait]
 pub trait TokenProvider: Send + Sync {
+    /// Only authenticated recovery tasks may lease a temporarily paused lane.
+    fn acquire_recovery(&self, _provider: &str, _model: &str) -> Option<LeasedToken> {
+        None
+    }
+
+    fn release_recovery(&self, _provider: &str, _lease: &LeasedToken, _tokens_used: u64) {}
+
+    async fn recover(&self, _provider: &str, _model: &str, _lease: &LeasedToken) {}
+
     /// Return the bearer token for a provider (e.g. "claude"), or None.
     /// Default: none — a pool-backed provider leases per lane via `acquire`
     /// and has no account-less token to hand out.
@@ -722,7 +733,15 @@ pub async fn execute(
     // one of them and goes looking for a different *device*. Which account
     // served is knowable only here, and so is the fact that six others were
     // standing by.
-    let mut failovers_left = protocol::MAX_TASK_ACCOUNT_REPORTS - 1;
+    let recovery = task_id.starts_with(asale_protocol::frame::LANE_RECOVERY_TASK_PREFIX);
+    let recovery_wire = || {
+        let url = req.upstream.url.split('?').next().unwrap_or_default();
+        if url.ends_with("/responses") { Wire::Responses }
+        else if url.ends_with("/messages") { Wire::Claude }
+        else if url.contains(":generateContent") || url.contains(":streamGenerateContent") { Wire::Gemini }
+        else { Wire::Openai }
+    };
+    let mut failovers_left = if recovery { 0 } else { protocol::MAX_TASK_ACCOUNT_REPORTS - 1 };
     // C1: the bearer only ever goes to the vendor's own host, over TLS.
     if provider != "custom" && !upstream_url_allowed(&provider, &req.upstream.url) {
         tracing::warn!(task = %task_id, provider = %provider, url = %req.upstream.url, "refusing relayed request: upstream host is not this provider's");
@@ -739,7 +758,12 @@ pub async fn execute(
     // and returned from *inside* it, so a read that breaks part-way can still
     // fall through to another local account — see the `body:` arm below.
     let (lease, resp, status) = loop {
-        let lease = match lease_for_task(tokens, &provider, &model, &mut cancel).await {
+        let lease_result = if recovery {
+            tokens.acquire_recovery(&provider, &model).ok_or(LeaseFailure::NoAccount)
+        } else {
+            lease_for_task(tokens, &provider, &model, &mut cancel).await
+        };
+        let lease = match lease_result {
             Ok(l) => l,
             // Nobody left to read an error, and no account to blame for one.
             Err(LeaseFailure::Canceled) => {
@@ -780,7 +804,7 @@ pub async fn execute(
                 return;
             }
         };
-        if !lease.account_fingerprint.is_empty() {
+        if !recovery && !lease.account_fingerprint.is_empty() {
             let _ = out.send(Envelope::with_id(
                 &task_id,
                 protocol::T_TASK_ACCOUNT,
@@ -912,7 +936,7 @@ pub async fn execute(
                 // asking for an id it does not publish, and come back as a 400 that
                 // reads like a broken account. Failing here says what is wrong.
                 None => {
-                    tokens.report(&provider, &lease.account_id, &model, TaskOutcome::ServerError);
+                    report_outcome(tokens, recovery, &lease, &provider, &model, TaskOutcome::ServerError);
                     send_error(out, &task_id, "UPSTREAM_5XX", "could not set the upstream model id", false);
                     if let Some(r) = records {
                         r.record(&task_id, &provider, &lease.account_id, &model, &Usage::default(), "model_rewrite_failed")
@@ -952,7 +976,7 @@ pub async fn execute(
                 // only 401 and then be misread as a revoked credential. Reconnecting
                 // the account through asale's own Codex login fills it in.
                 None => {
-                    tokens.report(&provider, &lease.account_id, &model, TaskOutcome::AuthFailed);
+                    report_outcome(tokens, recovery, &lease, &provider, &model, TaskOutcome::AuthFailed);
                     send_error(
                         out,
                         &task_id,
@@ -977,7 +1001,7 @@ pub async fn execute(
                 tokio::select! {
                     result = crate::gemini::resolve_project(http, &token) => result,
                     _ = &mut cancel => {
-                        finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                        finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &Usage::default()).await;
                         return;
                     }
                 }
@@ -992,7 +1016,7 @@ pub async fn execute(
                 Err(e) => {
                     let (outcome, code) = if project_failed { gemini_setup_failure(&e.to_string()) }
                         else { (TaskOutcome::Success { tokens_used: 0 }, protocol::codes::UPSTREAM_4XX) };
-                    tokens.report(&provider, &lease.account_id, &model, outcome);
+                    report_outcome(tokens, recovery, &lease, &provider, &model, outcome);
                     let name = if antigravity_subscription { "Antigravity" } else { "Gemini Code Assist" };
                     tracing::warn!(task = %task_id, provider = %provider, model = %model, code, "subscription request setup failed");
                     send_error(out, &task_id, code, &format!("{name} setup: {e}"), project_failed);
@@ -1024,7 +1048,7 @@ pub async fn execute(
         // anyone else hears of them (CLIProxyAPI's TPU micro-retry: preempted
         // TPUs, a resource-exhausted queue, a 429 that says "retry in 300ms").
         // Taken after the body is attached so every retry resends it.
-        let micro_template = if antigravity_subscription { builder.try_clone() } else { None };
+        let micro_template = if antigravity_subscription && !recovery { builder.try_clone() } else { None };
         let again = |micro: u32| {
             (micro < crate::antigravity_error::MAX_TPU_RETRIES)
                 .then(|| micro_template.as_ref().and_then(|t| t.try_clone()))
@@ -1047,7 +1071,7 @@ pub async fn execute(
                 // and close the connection, which is what stops the generation.
                 _ = &mut cancel => {
                     tracing::info!(task = %task_id, "consumer left before the upstream answered; abandoning the call");
-                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &Usage::default()).await;
                     return;
                 }
             };
@@ -1080,7 +1104,7 @@ pub async fn execute(
                     b = resp.bytes() => b,
                     _ = &mut cancel => {
                         tracing::info!(task = %task_id, "consumer left while the upstream was answering; abandoning the call");
-                        finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                        finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &Usage::default()).await;
                         return;
                     }
                 };
@@ -1125,7 +1149,7 @@ pub async fn execute(
                 _ = tokio::time::sleep(wait) => {}
                 _ = &mut cancel => {
                     tracing::info!(task = %task_id, "consumer left during an upstream retry; abandoning the call");
-                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &Usage::default()).await;
                     return;
                 }
             }
@@ -1147,9 +1171,8 @@ pub async fn execute(
                 // the report: a handed-off failure steps the lane aside without
                 // charging its streak (C4).
                 let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
-                tokens.report(
+                report_outcome(tokens, recovery, &lease,
                     &provider,
-                    &lease.account_id,
                     &model,
                     if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
                 );
@@ -1312,7 +1335,7 @@ pub async fn execute(
                 TaskOutcome::ServerError if handoff => TaskOutcome::HandedOff,
                 o => o,
             };
-            tokens.report(&provider, &lease.account_id, &model, reported);
+            report_outcome(tokens, recovery, &lease, &provider, &model, reported);
             if antigravity_subscription {
                 tracing::warn!(task = %task_id, provider = %provider, model = %model, status,
                     kind = ?decision.as_ref().map(|d| d.kind),
@@ -1385,7 +1408,7 @@ pub async fn execute(
                 b = resp.bytes() => b.map(|b| b.to_vec()),
                 _ = &mut cancel => {
                     tracing::info!(task = %task_id, "consumer left while the upstream was answering; abandoning the call");
-                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &Usage::default()).await;
+                    finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &Usage::default()).await;
                     return;
                 }
             },
@@ -1411,9 +1434,8 @@ pub async fn execute(
                 // Same C4 rule as the send failure above: only the account that
                 // fails the request for good is charged a streak.
                 let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
-                tokens.report(
+                report_outcome(tokens, recovery, &lease,
                     &provider,
-                    &lease.account_id,
                     &model,
                     if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
                 );
@@ -1444,9 +1466,8 @@ pub async fn execute(
                 tracing::warn!(task = %task_id, provider = %provider, model = %model, finish = %reason,
                     "Antigravity returned no output");
                 let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
-                tokens.report(
+                report_outcome(tokens, recovery, &lease,
                     &provider,
-                    &lease.account_id,
                     &model,
                     if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
                 );
@@ -1475,7 +1496,7 @@ pub async fn execute(
                 result = crate::builtin_search::complete(template, request, &body, req.budget_tokens, max_searches, &progress) => result,
                 _ = &mut cancel => {
                     let usage = *progress.lock().unwrap();
-                    finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &usage).await;
+                    finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &usage).await;
                     return;
                 }
             };
@@ -1484,7 +1505,7 @@ pub async fn execute(
                 Err(message) => {
                     send_error(out, &task_id, "UPSTREAM_4XX", &message, true);
                     let usage = *progress.lock().unwrap();
-                    tokens.report(&provider, &lease.account_id, &model, TaskOutcome::Success { tokens_used: usage.quota_tokens().max(0) as u64 });
+                    report_outcome(tokens, recovery, &lease, &provider, &model, TaskOutcome::Success { tokens_used: usage.quota_tokens().max(0) as u64 });
                     if let Some(r) = records { r.record(&task_id, &provider, &lease.account_id, &model, &usage, "search_failed").await; }
                     return;
                 }
@@ -1494,13 +1515,18 @@ pub async fn execute(
             match crate::gemini::response(&body) {
                 Ok(body) => body,
                 Err(e) => {
-                    tokens.report(&provider, &lease.account_id, &model, TaskOutcome::ServerError);
+                    report_outcome(tokens, recovery, &lease, &provider, &model, TaskOutcome::ServerError);
                     send_error(out, &task_id, protocol::codes::UPSTREAM_5XX, &e.to_string(), true);
                     return;
                 }
             }
         } else { body };
         let usage = usage_from_body(&body);
+        if recovery && (200..300).contains(&status)
+            && asale_protocol::recovery::healthy(recovery_wire(), &body, false)
+        {
+            tokens.recover(&provider, &model, &lease).await;
+        }
         let _ = out.send(Envelope::with_id(
             &task_id,
             protocol::T_HTTP_RESPONSE,
@@ -1515,9 +1541,8 @@ pub async fn execute(
                 }
             }),
         ));
-        tokens.report(
+        report_outcome(tokens, recovery, &lease,
             &provider,
-            &lease.account_id,
             &model,
             TaskOutcome::Success { tokens_used: usage.quota_tokens().max(0) as u64 },
         );
@@ -1541,6 +1566,7 @@ pub async fn execute(
     let mut seq: u64 = 0;
     let mut scan = UsageScanner::new();
     let mut budget_hit = false;
+    let mut recovery_reply = recovery.then(Vec::new);
 
     loop {
         let next = tokio::select! {
@@ -1553,7 +1579,7 @@ pub async fn execute(
                     task = %task_id, out_tokens = usage.output_tokens,
                     "consumer left mid-stream; abandoning the rest of the answer"
                 );
-                finish_canceled(tokens, records, &provider, &lease.account_id, &model, &task_id, &usage).await;
+                finish_canceled(tokens, records, recovery, &provider, &lease, &model, &task_id, &usage).await;
                 return;
             }
         };
@@ -1561,7 +1587,7 @@ pub async fn execute(
         let bytes = match chunk {
             Ok(b) => b,
             Err(e) => {
-                tokens.report(&provider, &lease.account_id, &model, TaskOutcome::ServerError);
+                report_outcome(tokens, recovery, &lease, &provider, &model, TaskOutcome::ServerError);
                 send_error_detail(
                     out, &task_id, "UPSTREAM_5XX", &format!("stream: {e}"),
                     &format!("the upstream stream broke after {seq} chunks: {}", error_chain(&e)), true,
@@ -1573,6 +1599,13 @@ pub async fn execute(
                 return;
             }
         };
+        if let Some(reply) = &mut recovery_reply {
+            if reply.len() + bytes.len() <= asale_protocol::recovery::MAX_REPLY_BYTES {
+                reply.extend_from_slice(&bytes);
+            } else {
+                recovery_reply = None;
+            }
+        }
         scan.push(&bytes);
         // Budget guard: interrupt if output exceeds the granted budget.
         //
@@ -1615,6 +1648,11 @@ pub async fn execute(
     // stream_end with the best usage we have — including a final frame that
     // arrived without a trailing newline.
     let usage = scan.flush();
+    if recovery && (200..300).contains(&status) && !budget_hit
+        && recovery_reply.as_deref().is_some_and(|body| asale_protocol::recovery::healthy(recovery_wire(), body, true))
+    {
+        tokens.recover(&provider, &model, &lease).await;
+    }
     let _ = out.send(Envelope::with_id(
         &task_id,
         protocol::T_STREAM_END,
@@ -1629,9 +1667,8 @@ pub async fn execute(
     ));
 
     // Release the pool lease with the measured usage (quota decay, spec §4).
-    tokens.report(
+    report_outcome(tokens, recovery, &lease,
         &provider,
-        &lease.account_id,
         &model,
         TaskOutcome::Success { tokens_used: usage.quota_tokens().max(0) as u64 },
     );
@@ -1655,20 +1692,39 @@ pub async fn execute(
 async fn finish_canceled(
     tokens: &dyn TokenProvider,
     records: Option<&dyn RecordSink>,
+    recovery: bool,
     provider: &str,
-    account_id: &str,
+    lease: &LeasedToken,
     model: &str,
     task_id: &str,
     usage: &Usage,
 ) {
-    tokens.report(
-        provider,
-        account_id,
+    report_outcome(
+        tokens, recovery, lease, provider,
         model,
         TaskOutcome::Success { tokens_used: usage.quota_tokens().max(0) as u64 },
     );
     if let Some(r) = records {
-        r.record(task_id, provider, account_id, model, usage, "canceled").await;
+        r.record(task_id, provider, &lease.account_id, model, usage, "canceled").await;
+    }
+}
+
+fn report_outcome(
+    tokens: &dyn TokenProvider,
+    recovery: bool,
+    lease: &LeasedToken,
+    provider: &str,
+    model: &str,
+    outcome: TaskOutcome,
+) {
+    if recovery {
+        let tokens_used = match outcome {
+            TaskOutcome::Success { tokens_used } => tokens_used,
+            _ => 0,
+        };
+        tokens.release_recovery(provider, lease, tokens_used);
+    } else {
+        tokens.report(provider, &lease.account_id, model, outcome);
     }
 }
 
@@ -4266,6 +4322,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 upstream_base: None,
                 upstream_wire: None,
                 upstream_model: None,
+                recovery: None,
             })
         }
     }
@@ -4312,6 +4369,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                 upstream_base: None,
                 upstream_wire: None,
                 upstream_model: None,
+                recovery: None,
             })
         }
     }
@@ -4379,7 +4437,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
                     upstream_account_id: Some("acc-stored".into()),
                 upstream_base: None,
                 upstream_wire: None,
-                upstream_model: None,
+                    upstream_model: None,
+                    recovery: None,
                 })
             }
         }
