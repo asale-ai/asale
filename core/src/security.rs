@@ -164,6 +164,12 @@ impl QuotaVerifier {
         })
     }
 
+    pub fn verify_sale_price(&self, task_id: &str, exp: i64, price: &asale_protocol::payload::SalePrice) -> bool {
+        let Ok(bytes) = B64.decode(&price.signature) else { return false };
+        let Ok(signature) = Signature::from_slice(&bytes) else { return false };
+        self.key.verify(price.signed_message(task_id, exp).as_bytes(), &signature).is_ok()
+    }
+
     /// Check a grant. `now_secs` is unix time; the signed body is
     /// `task_id|model|budget_tokens|exp`, matching the server's `sign_quota`.
     pub fn verify(

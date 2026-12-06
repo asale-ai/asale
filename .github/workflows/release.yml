@@ -415,6 +415,16 @@ jobs:
           # Don't let the job pass green.
           [[ -n "$(ls -A artifacts/)" ]] || { echo "::error::no installer artifacts were produced"; exit 1; }
 
+      # The hashes of the programs inside those installers, as an installed copy
+      # will run them — what a certification report's executable_sha256 is
+      # compared with. Needs this runner's own tools (hdiutil / msiexec /
+      # dpkg-deb), so it runs here rather than in the release job. Best-effort:
+      # it warns and never fails the build.
+      - name: Hash shipped executables
+        if: env.PACKAGE == 'true'
+        shell: bash
+        run: node scripts/exe-hashes.mjs artifacts "${{ matrix.artifact }}"
+
       - uses: actions/upload-artifact@v6
         if: env.PACKAGE == 'true'
         with:
@@ -459,6 +469,10 @@ jobs:
           # "What's Changed" — so every release carries a real changelog instead of the
           # same paragraph every time. The pre-publish checklist is internal: it goes to
           # the run summary, not to the public release page.
+          #
+          # dl/ also holds executables-<platform>.json (see the build job's "Hash
+          # shipped executables" step); they go up as ordinary assets, and the server's
+          # certification check reads them from the published release.
           gh release create "$tag" dl/* \
             --draft \
             --title "Asale client $tag" \

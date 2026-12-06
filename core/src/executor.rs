@@ -503,6 +503,15 @@ pub trait TokenProvider: Send + Sync {
         self.token_for(provider).map(|token| LeasedToken { token, ..Default::default() })
     }
 
+    fn acquire_priced(
+        &self,
+        provider: &str,
+        model: &str,
+        _price: Option<&asale_protocol::payload::SalePrice>,
+    ) -> Option<LeasedToken> {
+        self.acquire(provider, model)
+    }
+
     /// Whether an [`acquire`](TokenProvider::acquire) that came back empty did so
     /// only because every account for this lane is at its own concurrency
     /// ceiling — the lane is healthy and a slot frees up when a call in flight
@@ -569,11 +578,12 @@ async fn lease_for_task(
     tokens: &dyn TokenProvider,
     provider: &str,
     model: &str,
+    price: Option<&asale_protocol::payload::SalePrice>,
     cancel: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<LeasedToken, LeaseFailure> {
     let deadline = Instant::now() + LEASE_WAIT;
     loop {
-        if let Some(lease) = tokens.acquire(provider, model) {
+        if let Some(lease) = tokens.acquire_priced(provider, model, price) {
             return Ok(lease);
         }
         // Nothing to wait for: no account on this device can serve this lane at
@@ -710,6 +720,11 @@ pub async fn execute(
         }
     }
 
+    if req.sale_price.as_ref().is_some_and(|price| !quota.verify_sale_price(&task_id, req.exp, price)) {
+        send_error(out, &task_id, "QUOTA_SIG_INVALID", "invalid sale price signature", true);
+        return;
+    }
+
     // The lane this task belongs to. Prefer the model the quota grant names —
     // it is the id the gateway keys its own lane state on, so using it keeps
     // both sides' bookkeeping about the same lane. The request body is the
@@ -761,7 +776,7 @@ pub async fn execute(
         let lease_result = if recovery {
             tokens.acquire_recovery(&provider, &model).ok_or(LeaseFailure::NoAccount)
         } else {
-            lease_for_task(tokens, &provider, &model, &mut cancel).await
+            lease_for_task(tokens, &provider, &model, req.sale_price.as_ref(), &mut cancel).await
         };
         let lease = match lease_result {
             Ok(l) => l,
@@ -779,7 +794,11 @@ pub async fn execute(
                 match held.take() {
                     Some(f) => f.report(out, records, &task_id, &provider, &model).await,
                     None => {
-                        send_error(out, &task_id, "TOKEN_EXPIRED", "no local token for provider", true);
+                        if req.sale_price.is_some() {
+                            send_error(out, &task_id, protocol::codes::LANE_BUSY, "no local account offers this model at the quoted price", true);
+                        } else {
+                            send_error(out, &task_id, "TOKEN_EXPIRED", "no local token for provider", true);
+                        }
                         if let Some(r) = records {
                             r.record(&task_id, &provider, "", &model, &Usage::default(), "no_token").await;
                         }
@@ -3276,6 +3295,7 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":13,"outpu
             id: "t1".into(),
             task_id: "t1".into(),
             quota_sig: sig,
+            sale_price: None,
             budget_tokens: budget,
             stream: true,
             model: model.to_string(),

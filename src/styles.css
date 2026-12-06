@@ -852,13 +852,22 @@ p, li, .sub { text-wrap: pretty; }
 .pill svg { width: 12px; height: 12px; }
 .pill.tiny { font-size: var(--fs-micro); padding: 1px var(--s6); }
 .pill.tiny::before { width: 4px; height: 4px; }
+/* Certified tier: the pill stays neutral and the shield alone carries the
+   accent, so it reads as a kind of lane beside the status pills, not as one
+   more status. */
+.pill.seg-certified svg { color: var(--accent); }
 /* A pill that is also a button — a label you can act on, so it keeps the pill's
    quiet and earns its affordance on hover rather than borrowing a button's. */
 .pill.act { cursor: pointer; transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease); }
 .pill.act svg { flex-shrink: 0; opacity: 0.45; transition: opacity var(--dur) var(--ease); }
 .pill.act:hover:not(:disabled) { background: var(--surface-3); color: var(--fg); }
 .pill.act:hover:not(:disabled) svg { opacity: 1; }
+/* The certified shield is the badge, not a hint that the pill can be pressed. */
+.pill.seg-certified.act svg { opacity: 1; }
 .pill.act:disabled { cursor: default; opacity: 0.6; }
+/* The account row strips its pills down to bare labels; one that can be pressed
+   keeps its chip there, or nothing would say it is a button. */
+.acct-meta .pill.act { padding: var(--s2) var(--s8); background: var(--surface-2); }
 
 /* A quiet count next to a card title. */
 .count-chip {
@@ -1208,6 +1217,10 @@ select.input {
 /* A settable value shown as a value, with the pencil that turns it into an
    input — same weight and colour as the read-only facts beside it. */
 .value-row { display: flex; align-items: center; gap: var(--s6); min-height: 26px; }
+/* Two readings of one setting — what was set, and what is in force — stacked so
+   the second reads as a note on the first rather than as a setting of its own. */
+.value-stack { display: flex; flex-direction: column; min-width: 0; }
+.sell-rule-controls .value-stack { align-items: flex-end; max-width: 100%; }
 .value-row .value-strong { font-size: var(--fs-body); font-weight: 600; color: var(--fg); letter-spacing: -0.02em; }
 .value-row .value-note { font-size: var(--fs-meta); color: var(--fg-2); }
 .value-row .value-note.ok { color: var(--success); }
@@ -1307,6 +1320,11 @@ select.input {
 .dr-swatch.selling { background: var(--success); }
 .dr-swatch.price { background: repeating-linear-gradient(45deg, var(--accent) 0 3px, var(--accent-hover) 3px 6px); }
 .dr-swatch.blocked { background: var(--warning); }
+/* The split price: where the open market stops and the certified segment
+   starts. A hairline in the text colour, drawn over the bar, because it is a
+   position on the scale and not a third state a lane can be in. */
+.dr-split { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--fg); }
+.dr-swatch.split { width: 2px; border-radius: 0; background: var(--fg); }
 .dr-scale { margin-left: auto; }
 .dr-nodata { font-size: var(--fs-micro); color: var(--fg-3); }
 
@@ -1740,6 +1758,8 @@ table.tbl tbody tr:first-child td { padding-top: var(--s12); }
 /* A numeric column: right-aligned in both the head and the body. */
 table.tbl th.num, table.tbl td.num { text-align: right; }
 table.tbl .nowrap { white-space: nowrap; }
+/* A model id with the tier it was served from beside it. */
+.rec-model { display: inline-flex; align-items: center; gap: var(--s6); }
 table.tbl .td-note { font-size: var(--fs-micro); color: var(--fg-3); font-weight: 400; margin-top: 1px; }
 
 /* ── Row menu ───────────────────────────────────────────────────────────────
@@ -2763,6 +2783,39 @@ table.tbl .td-note { font-size: var(--fs-micro); color: var(--fg-3); font-weight
 
 .modal.verify-modal { width: min(760px, 100%); }
 .verify-body { padding: 0 var(--s20) var(--s20); overflow-y: auto; }
+
+/* ── Certification application ──────────────────────────────────────────
+   Four steps down one sheet. The lists inside it are the model checklist's
+   frame — one hairline box, rule-separated rows — because they are the same
+   kind of thing: lines to be read one by one before agreeing to them. */
+.modal.cert-modal { width: min(600px, 100%); }
+.cert-body {
+  display: flex; flex-direction: column; gap: var(--s12);
+  padding: 0 var(--s20) var(--s16); overflow-y: auto;
+}
+.cert-body .callout, .cert-body .feedback { margin: 0; }
+.cert-fine { margin: 0; font-size: var(--fs-meta); line-height: 1.5; color: var(--fg-2); }
+.cert-step { display: flex; flex-direction: column; gap: var(--s12); margin-top: var(--s12); }
+.cert-modal .step-num svg { width: 14px; height: 14px; }
+.cert-items { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); }
+.cert-item {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--s4) var(--s12); align-items: start;
+  padding: var(--s8) var(--s12); font-size: var(--fs-meta);
+}
+.cert-item.row { grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; }
+.cert-item + .cert-item { border-top: 1px solid var(--rule); }
+.cert-k { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.cert-name { font-weight: 500; color: var(--fg); }
+.cert-desc { line-height: 1.4; color: var(--fg-2); }
+/* Collected values are shown whole — a hash or an origin cut with an ellipsis
+   would be consent to something the reader could not read. */
+.cert-v { min-width: 0; color: var(--fg); overflow-wrap: anywhere; }
+.cert-consent {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s8); align-items: start; font-size: var(--fs-sub); cursor: pointer;
+}
+.cert-consent input { margin-top: var(--s2); }
 .check-head {
   display: flex; align-items: baseline; justify-content: space-between;
   gap: var(--s8);

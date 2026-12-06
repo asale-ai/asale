@@ -5,7 +5,7 @@ import { groupModelsByFamily } from "@shared/model-groups";
 import {
   invoke, inTauri, realTauri, runOAuthFlow, submitOAuthCode, fmtTokens,
   isSignedOut, gotoSignIn, requireSignIn, DaemonError, toDaemonError,
-  type AccountStatus, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
+  type AccountStatus, type CertificationState, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
   type OAuthFlowStart, type SellProxy, type SupplyTest,
 } from "../lib";
 import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Empty, Mark, CopyChip, FoldToggle } from "../ui";
@@ -14,6 +14,7 @@ import {
   IconZap, IconX, IconCheck, IconAlert, IconChevronDown, IconCopy, IconExternal, IconGlobe,
 } from "../icons";
 import { ModelMultiSelect, type ModelOption } from "../components/ModelPicker";
+import { CertificationDialog } from "../components/CertificationDialog";
 import { errText } from "../errors";
 import { openExternal } from "../shell";
 import { formatAge } from "./Limits";
@@ -235,6 +236,8 @@ const shortSource = (s: string) =>
  *  market is allowed to go. */
 const RATIO_MIN = 5;
 const RATIO_MAX = 100;
+/** The highest a certified lane lists at; 100% and up is the official tier's. */
+const CERTIFIED_MAX = 99;
 const RATIO_DEFAULT = 10;
 const clampRatio = (n: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, n));
 /** The floor in force for an account. Unset — null, or the 0 a row written
@@ -243,6 +246,39 @@ const clampRatio = (n: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, n));
  *  halve what an upgraded seller asks. */
 const floorOf = (a: { sell_min_ratio?: number | null }) =>
   a.sell_min_ratio && a.sell_min_ratio > 0 ? clampRatio(a.sell_min_ratio) : RATIO_DEFAULT;
+/** The floor a lane actually asks at, given its model's split price.
+ *
+ *  An open-market lane may not ask at or above the split, so a floor set there
+ *  is carried just under it instead of taking the lane off sale. The setting is
+ *  kept — it comes back into force by itself when the split moves up — which is
+ *  why the page shows both numbers rather than rewriting the one the seller
+ *  typed. A certified lane is left as set: its range starts at the split, and
+ *  what the market does with a floor below that is the server's to say, not
+ *  something to guess at here. */
+/** One percentage, or the range a set of them covers — "40%" / "40–55%". */
+const pctSpan = (sorted: number[]) =>
+  sorted.length === 0 ? "" : sorted.length === 1 || sorted[0] === sorted[sorted.length - 1]
+    ? `${sorted[0]}%`
+    : `${sorted[0]}–${sorted[sorted.length - 1]}%`;
+/** Whether an account's lanes can sell in the certified segment at all.
+ *
+ *  Certification is about a subscription sold from a reviewed device, so it
+ *  covers the families a person signs in to and not the ones that are a key or
+ *  an endpoint: a key says nothing about where it is being used from. The same
+ *  rule the server applies — kept in step with it by reading the credential
+ *  kind off the shared provider table rather than listing ids here. */
+const certifiable = (provider: string) => {
+  if (provider === "custom") return false;
+  const kind = ALL_PROVIDERS.find((p) => p.id === provider)?.credential;
+  return kind === "oauth" || kind === "device_flow";
+};
+const effectiveFloor = (floor: number, split: number | null | undefined, certified: boolean) => {
+  if (split == null) return floor;
+  // A certified lane lists from the split up, never below it — the mirror of
+  // the open market's cap, and the same arithmetic the server does.
+  if (certified) return Math.min(CERTIFIED_MAX, Math.max(floor, split));
+  return floor >= split ? Math.max(RATIO_MIN, split - 1) : floor;
+};
 
 /** Floors worth one click. */
 const BAND_PRESETS = [RATIO_MIN, RATIO_DEFAULT, 50, 60, 80];
@@ -311,10 +347,13 @@ const RANK_VISIBLE = 8;
  *  meaningful against an axis that does not move when the prices do.
  */
 function DiscountRank({
-  lanes, floor, now, onResume, onReauth, resuming, verdicts, gated,
+  lanes, floor, certified, now, onResume, onReauth, resuming, verdicts, gated,
 }: {
   lanes: Lane[];
   floor: number;
+  /** These lanes sell in the certified segment, so the split price is where
+   *  their range starts rather than where it ends. */
+  certified: boolean;
   now: number;
   onResume: (lane: Lane) => void;
   /** Take the operator back through this account's sign-in. Absent for the
@@ -433,11 +472,16 @@ function DiscountRank({
           // The newest version leads its family and carries the fold; the rest
           // are its history, set back a step.
           const head = l === fam.latest;
+          const split = l.split_pct ?? null;
+          const eff = effectiveFloor(floor, split, certified);
+          const splitNote = split == null ? "" : eff !== floor
+            ? t("publish.split.rowCapped", { set: floor, eff, split })
+            : t("publish.split.rowSplit", { split });
           return (
             <div
               key={lk}
               className={`dr-row ${tone}${l.requires_user ? " attention" : ""}${head ? "" : " sub"}`}
-              title={`${l.model} · ${state}${detail ? `\n${detail}` : ""}`}
+              title={`${l.model} · ${state}${splitNote ? `\n${splitNote}` : ""}${detail ? `\n${detail}` : ""}`}
             >
               <span className="dr-model mono">
                 <span className="dr-name">{l.model}</span>
@@ -458,10 +502,15 @@ function DiscountRank({
                     every account has a floor now. */}
                 <span
                   className="dr-band to-top"
-                  style={{ left: `${floor}%`, width: `${RATIO_MAX - floor}%` }}
+                  style={{ left: `${eff}%`, width: `${RATIO_MAX - eff}%` }}
                 />
                 {r != null && (
                   <span className="dr-fill" style={{ width: `${clampRatio(r)}%` }} />
+                )}
+                {/* Where this model's market divides. Per row, because the
+                    split is the model's and not the account's. */}
+                {split != null && (
+                  <span className="dr-split" style={{ left: `${clampRatio(split)}%` }} />
                 )}
               </div>
               <span className="dr-val mono tabular">{r == null ? "—" : `${r}%`}</span>
@@ -520,6 +569,11 @@ function DiscountRank({
         <span className="dr-key">
           <i className="dr-swatch blocked" /> {t("publish.rank.otherwiseOff")}
         </span>
+        {rows.some((l) => l.split_pct != null) && (
+          <span className="dr-key">
+            <i className="dr-swatch split" /> {t("publish.split.legend")}
+          </span>
+        )}
         <span className="dr-scale">
           {t("publish.rank.bandFloor", { lo: floor })}
           {priceCount > 0 && ` · ${t("publish.rank.heldCount", { n: priceCount })}`}
@@ -1263,6 +1317,11 @@ export function Publish() {
    *  "" = none. It only reports — the switch it follows is already written. */
   const [gate, setGate] = useState("");
   const [verification, setVerification] = useState<VerifyOverview | null>(null);
+  /** This device's certification standing, and whether its dialog is open.
+   *  Null until read — and after a failed read, which is drawn as "not
+   *  certified": the entry stays, and the dialog says what went wrong. */
+  const [cert, setCert] = useState<CertificationState | null>(null);
+  const [certOpen, setCertOpen] = useState(false);
 
   /** Which account tiles the operator has folded open or shut, by the same key.
    *
@@ -1465,6 +1524,24 @@ export function Publish() {
     const id = setInterval(() => { void loadVerification(); }, 60000);
     return () => clearInterval(id);
   }, [loadVerification]);
+
+  // The device's certification standing. Decided by a reviewer, so it moves on
+  // a human timescale; read at the same slow rhythm as verification, and again
+  // whenever the dialog changes it. Silent on failure for the same reason.
+  const loadCert = useCallback(() => {
+    if (!inTauri) return;
+    invoke<CertificationState>("certification_status")
+      .then(setCert)
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!inTauri) return;
+    loadCert();
+    const id = setInterval(loadCert, 60000);
+    return () => clearInterval(id);
+  }, [loadCert]);
+  const certStatus = cert?.devices.find((d) => d.this_device)?.certification?.status ?? null;
+  const deviceCertified = certStatus === "approved";
 
   // Reputation standing. The gateway reports it once per supply declaration
   // (every 60s), so polling faster than that would only re-read the same value.
@@ -2226,6 +2303,9 @@ export function Publish() {
               const modelOptions: ModelOption[] = own
                 .map((l) => ({ id: l.model, label: marketModels[l.model]?.label, vendor: marketModels[l.model]?.vendor }))
                 .sort((x, y) => (x.vendor ?? "").localeCompare(y.vendor ?? "") || x.id.localeCompare(y.id));
+              // A plan change can hide a saved pick. Keep the explicit selection
+              // count even when it has no eligible models left.
+              const selectedModels = a.sell_models.filter((id) => modelOptions.some((option) => option.id === id));
               const floor = floorOf(a);
               // How many requests this subscription serves at once, as declared
               // to the market. Named `slots` here because `lanes` in this scope
@@ -2245,6 +2325,14 @@ export function Publish() {
               // meant a restart quietly dropped the banner and left six lanes
               // labelled "sign-in needed" with nothing on the page saying why.
               const legacyGemini = a.provider === "gemini";
+              const canCertify = !legacyGemini && certifiable(a.provider);
+              // Lanes whose open-market ask is being carried under their
+              // model's split price instead of at the floor set here.
+              const capped = canCertify && deviceCertified
+                ? []
+                : own.filter((l) => effectiveFloor(floor, l.split_pct, false) !== floor);
+              const cappedAt = [...new Set(capped.map((l) => effectiveFloor(floor, l.split_pct, false)))].sort((x, y) => x - y);
+              const splits = [...new Set(own.flatMap((l) => (l.split_pct != null ? [l.split_pct] : [])))].sort((x, y) => x - y);
               const deadCred = a.login_expired || a.status === "expired" || own.some((l) => l.paused_reason === "auth");
               const open = openAcct[k] ?? openByDefault;
               return (
@@ -2267,6 +2355,35 @@ export function Publish() {
                         {a.shared_with_local_cli
                           ? <span className="pill warn" title={t("publish.sharedHint")}>{t("publish.sharedBadge")}</span>
                           : <span className="pill on" title={t("publish.ownedHint")}>{t("publish.ownedBadge")}</span>}
+                        {/* The segment this account sells in. Certification is
+                            the device's, so every account that can be certified
+                            shows the same standing — and the same way in. */}
+                        {canCertify && (deviceCertified ? (
+                          // Still a way in once approved: the standing, the
+                          // reviewer's note and giving the certification up
+                          // all live in the same dialog.
+                          <button
+                            type="button"
+                            className="pill plain seg-certified act"
+                            onClick={() => setCertOpen(true)}
+                            disabled={!inTauri}
+                            title={t("cert.entryCertifiedTip")}
+                          >
+                            <IconShield />
+                            {t("segment.certified")}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="pill plain act"
+                            onClick={() => setCertOpen(true)}
+                            disabled={!inTauri}
+                            title={t("cert.entryTip")}
+                          >
+                            <IconShield />
+                            {t(certStatus === "pending" ? "cert.entryPending" : "cert.apply")}
+                          </button>
+                        ))}
                       </div>
                     </div>
                     <div className="acct-actions">
@@ -2427,7 +2544,7 @@ export function Publish() {
                       <span className="mono tabular">{slots} <span className="faint">{t("publish.unitRequests")}</span></span>
                       <span>
                         {a.sell_models.length > 0
-                          ? t("publish.sellModelsSome", { n: a.sell_models.length, total: modelOptions.length })
+                          ? t("publish.sellModelsSome", { n: selectedModels.length, total: modelOptions.length })
                           : t("publish.sellModelsAll", { n: modelOptions.length })}
                       </span>
                     </div>
@@ -2615,7 +2732,27 @@ export function Publish() {
                     )}
                     <SellRule
                       label={t("publish.bandLabel")}
-                      hint={t("publish.bandHintFloor", { lo: floor })}
+                      hint={(
+                        <>
+                          {t("publish.bandHintFloor", { lo: floor })}
+                          {/* Where the split price sits for what this account
+                              sells, and which side of it the account is on.
+                              Said here because the floor is the setting it
+                              bears on — and only when a model has one. */}
+                          {splits.length > 0 && (
+                            <>
+                              {" "}
+                              {t(canCertify && deviceCertified ? "publish.split.certifiedNote" : "publish.split.openNote", { split: pctSpan(splits) })}
+                            </>
+                          )}
+                          {capped.length > 0 && (
+                            <>
+                              {" "}
+                              {t("publish.split.cappedNote", { n: capped.length, eff: pctSpan(cappedAt) })}
+                            </>
+                          )}
+                        </>
+                      )}
                     >
                       {bandEditing === k ? (
                         <div className="band-edit">
@@ -2660,21 +2797,41 @@ export function Publish() {
                           </div>
                         </div>
                       ) : (
-                        <div className="value-row">
-                          <span className="value-strong mono tabular">
-                            {`≥ ${floor}%`}
-                          </span>
-                          <span className="unit">{t("publish.unitOfList")}</span>
-                          <button
-                            className="icon-btn sm"
-                            onClick={() => editBand(a)}
-                            disabled={!inTauri || !!pending[k]}
-                            title={t("publish.bandEdit")}
-                            aria-label={t("publish.bandEdit")}
-                          >
-                            <IconPencil />
-                          </button>
-                          {bandSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
+                        <div className="value-stack">
+                          <div className="value-row">
+                            {capped.length > 0 && <span className="band-cap">{t("publish.split.set")}</span>}
+                            <span className="value-strong mono tabular">
+                              {`≥ ${floor}%`}
+                            </span>
+                            <span className="unit">{t("publish.unitOfList")}</span>
+                            <button
+                              className="icon-btn sm"
+                              onClick={() => editBand(a)}
+                              disabled={!inTauri || !!pending[k]}
+                              title={t("publish.bandEdit")}
+                              aria-label={t("publish.bandEdit")}
+                            >
+                              <IconPencil />
+                            </button>
+                            {bandSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
+                          </div>
+                          {/* The ask actually on the market, when it is not the
+                              one set above. Both stay on screen: the setting is
+                              still the seller's and still comes back. */}
+                          {capped.length > 0 && (
+                            <div
+                              className="value-row"
+                              title={capped
+                                .map((l) => `${l.model} · ${t("publish.split.rowCapped", {
+                                  set: floor, eff: effectiveFloor(floor, l.split_pct, false), split: l.split_pct,
+                                })}`)
+                                .join("\n")}
+                            >
+                              <span className="band-cap">{t("publish.split.effective")}</span>
+                              <span className="value-strong mono tabular">{pctSpan(cappedAt)}</span>
+                              <span className="unit">{t("publish.split.effModels", { n: capped.length, total: own.length })}</span>
+                            </div>
+                          )}
                         </div>
                       )}
                     </SellRule>
@@ -2747,14 +2904,14 @@ export function Publish() {
                       <div className="value-row">
                         <span className="value-strong">
                           {a.sell_models.length > 0
-                            ? t("publish.sellModelsSome", { n: a.sell_models.length, total: modelOptions.length })
+                            ? t("publish.sellModelsSome", { n: selectedModels.length, total: modelOptions.length })
                             : t("publish.sellModelsAll", { n: modelOptions.length })}
                         </span>
                         {modelsSaved === k && <span className="value-note ok">{t("publish.limitSaved")}</span>}
                       </div>
                       <ModelMultiSelect
                         options={modelOptions}
-                        value={a.sell_models}
+                        value={selectedModels}
                         onChange={(next) => saveModels(a, next)}
                         disabled={!inTauri || !!pending[k]}
                         title={t("publish.sellModelsPick")}
@@ -2774,6 +2931,7 @@ export function Publish() {
                         <DiscountRank
                           lanes={own}
                           floor={floor}
+                          certified={canCertify && deviceCertified}
                           now={now}
                           onResume={resume}
                           onReauth={canReauth(a) ? () => reconnect(a) : undefined}
@@ -2859,6 +3017,9 @@ export function Publish() {
           initialProxy={signIn.proxy}
           onClose={() => closeSignIn(signIn.flow.flow_id)}
         />
+      )}
+      {certOpen && (
+        <CertificationDialog onClose={() => setCertOpen(false)} onChanged={loadCert} />
       )}
       {proxyAccount && (
         <AccountProxyDialog

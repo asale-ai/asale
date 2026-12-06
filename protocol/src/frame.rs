@@ -184,6 +184,16 @@ pub const H_TOOL: &str = "x-asale-tool";
 /// can only ever make a request pickier than the key already is.
 pub const H_MAX_RATIO: &str = "x-asale-max-ratio";
 
+/// Which market segments this request may be served by: comma-separated names
+/// out of `open`, `certified`, `official`.
+///
+/// Like [`H_MAX_RATIO`] it comes from the local buy proxy and can only narrow:
+/// the gateway intersects it with the scope written on the api key
+/// (`api_keys.segments`), and a request whose two scopes share nothing is
+/// refused rather than served from a segment neither of them named. Absent
+/// means the key's scope alone.
+pub const H_SEGMENTS: &str = "x-asale-segments";
+
 /// The exact bytes both sides sign and verify. Defined once so the two can
 /// never disagree about field order or separator.
 pub fn handshake_signing_body(

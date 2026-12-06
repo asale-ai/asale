@@ -316,6 +316,17 @@
     "unitOfList": "（佔原價）",
     "bandQuick": "快捷：",
     "bandHintFloor": "市價低於原價的 {{lo}}% 時停售，回升至底價時恢復。",
+    "split": {
+      "legend": "分割價",
+      "openNote": "開放市場通道只能掛在分割價以下（這些模型的分割價為 {{split}}），認證訂閱通道從分割價起掛單。",
+      "certifiedNote": "這台裝置已通過認證：這些通道在認證訂閱檔出售，從分割價（{{split}}）起掛單，最高 99%。",
+      "cappedNote": "其中 {{n}} 個模型的底價不低於分割價，改以 {{eff}} 掛單，不會下架。設定值保留，分割價上調後自動恢復。",
+      "set": "設定",
+      "effective": "生效",
+      "effModels": "（{{total}} 個模型中的 {{n}} 個）",
+      "rowCapped": "設定 {{set}}% · 生效 {{eff}}%（分割價 {{split}}%）",
+      "rowSplit": "分割價 {{split}}%"
+    },
     "sellModelsLabel": "賣出的模型",
     "sellModelsAll": "全部 {{n}} 個模型",
     "sellModelsSome": "{{total}} 個中的 {{n}} 個",
@@ -437,12 +448,14 @@
     "openedFolder": "該設定檔尚未產生，已改為開啟所在資料夾 {{path}}。",
     "reapply": "重新套用",
     "repaired": "{{tools}} 的設定曾被其他程式改動，已自動重新指向 Asale。重新啟動該工具後生效。",
+    "rulesTitle": "買入規則",
+    "rulesDesc": "決定請求可以由哪些通道應答，以及最高以什麼價格成交。Asale 的市場價是官方價的一個百分比，會隨供給浮動。",
+    "scopeHintAll": "三檔都可以應答。範圍越窄，可用通道越少；官方直連為固定價，預設是官方價的 100%。只對本機的工具生效，在別處使用的 Key 依它自己的範圍。",
+    "scopeHint": "只有選中的檔位會應答請求。範圍越窄，可用通道越少，更容易遇到暫無供應；官方直連為固定價，預設是官方價的 100%。只對本機的工具生效，在別處使用的 Key 依它自己的範圍。",
     "maxPriceTitle": "最高買入價",
-    "maxPriceDesc": "Asale 的市場價是官方價的一個百分比，會隨供給浮動。超過這裡設定的上限，請求會被拒絕，而不是以你沒同意過的價格成交。",
-    "maxPriceLabel": "上限（官方價的百分比）",
     "maxPriceSave": "儲存",
     "maxPriceHint": "市場要價高於官方價的 {{pct}}% 時拒絕成交。只對本機的工具生效；在別處使用的 Key 依它自己的上限，於「API Key」頁設定。",
-    "maxPriceHintOff": "100% 就是官方價，市場價永遠不會超過它，等於不限制。調低才會限制你實際支付的價格。"
+    "maxPriceHintOff": "留空時使用 API Key 的買入上限。"
   },
   "apikeys": {
     "title": "API 金鑰",
@@ -525,10 +538,13 @@
     "sample": "範例",
     "sampleUsesRealKey": "範例中已填入你的真實金鑰，請勿把這段程式分享出去。",
     "sampleUsesPlaceholder": "把佔位符換成你的金鑰，或點擊上方某把金鑰右側的眼睛圖示顯示它。",
+    "colScope": "通道範圍",
+    "scopeHint": "這把 Key 的請求可以由哪些檔位的通道應答。範圍越窄，可用通道越少；官方直連為固定價，預設是官方價的 100%。",
+    "scopeTip": "這把 Key 的請求可以由哪些檔位的通道應答，點擊可修改。",
     "colMaxRatio": "買入價上限",
     "maxRatioNone": "不限制",
-    "maxRatioTip": "這把 Key 最多以官方價的百分之多少買入，點擊可修改。100% 就是官方價，市場價永遠不會超過它，等於不限制。",
-    "maxRatioHint": "這把 Key 最多以官方價的百分之多少買入。100% 就是官方價，市場價永遠不會超過它，等於不限制。",
+    "maxRatioTip": "最高買入價，以官方價的百分比表示。",
+    "maxRatioHint": "最高買入價，以官方價的百分比表示。",
     "colLimit": "額度",
     "limitNone": "不限額",
     "limitTip": "這把金鑰最多花多少，花完就停止運作，點擊可修改。錢仍從帳戶餘額扣——這只是防腳本跑飛的保險絲。",
@@ -1098,6 +1114,10 @@
     "daemonDesc": "本機守護行程，承載全部原生與伺服器通訊邏輯；桌面殼與瀏覽器都是它的前端。",
     "daemonVersion": "版本",
     "daemonData": "資料目錄",
+    "buildChannel": "建置類型",
+    "buildChannelRelease": "正式版",
+    "buildChannelDev": "開發建置",
+    "buildHash": "執行檔 SHA-256",
     "daemonUnreachable": "無法連線守護行程：{{msg}}",
     "shellOnlyNote": "開機自啟與應用內更新由桌面殼提供；瀏覽器模式下請用系統工具（如 systemd）管理 asaled 服務。",
     "proxyTitle": "上游代理",
@@ -1150,6 +1170,123 @@
     "reinstallError": "無法啟動安裝程式：{{msg}}",
     "autoUpdateLabel": "自動更新",
     "autoUpdateDesc": "自動檢查並安裝可直接替換的更新。需要授權或安裝失敗時保留目前的客戶端，暫停該版本的自動重試；請點選安裝更新以重試。"
+  },
+  "segment": {
+    "certifiedAndAbove": "認證訂閱及以上",
+    "open": "開放市場",
+    "certified": "認證訂閱",
+    "official": "官方直連",
+    "all": "全部通道",
+    "scope": "通道範圍",
+    "openTip": "開放市場：預設檔，賣家共享的通道，其中對話模型通道上架前都要通過平台的基線驗證。三檔中價格最低。",
+    "certifiedTip": "認證訂閱：賣家的訂閱通道，所在裝置通過了平台審核，並接受持續抽檢。",
+    "officialTip": "官方直連：平台自己接入的官方 API（含 OpenRouter）。固定價，預設是官方價的 100%。",
+    "keepOne": "至少保留一項。"
+  },
+  "cert": {
+    "apply": "申請認證",
+    "entryPending": "認證審核中",
+    "entryTip": "認證針對這台裝置：通過平台審核並接受持續抽檢後，它的訂閱通道在「認證訂閱」檔出售。",
+    "entryCertifiedTip": "這台裝置已通過認證，訂閱通道在「認證訂閱」檔出售。點擊查看認證狀態與審核備註。",
+    "title": "申請認證訂閱",
+    "intro": "認證針對這台裝置，不針對某個帳號。通過平台審核後，這台裝置上的訂閱通道在「認證訂閱」檔出售，並接受平台的持續抽檢；抽檢不通過時認證可能被撤銷。API Key 類帳號和自訂通道不參與認證。",
+    "noDevice": "這台裝置還沒有在平台登記。登入並上線一次後再來申請。",
+    "step1Title": "申請條件",
+    "step2Title": "採集清單與授權",
+    "step3Title": "建置驗證",
+    "step4Title": "提交並等待審核",
+    "step1Desc": "條件由平台設定，三項都達成才能繼續。",
+    "step2Desc": "申請時會提交這台裝置的環境資訊。下面逐項列出每一項，以及它在本機的實際取值。",
+    "step3Desc": "尚未上線，這一步目前不需要做任何事。",
+    "step4Desc": "提交後由平台人工審核，結果顯示在這裡。",
+    "req": {
+      "device_age": "裝置接入時長",
+      "sold": "成交紀錄",
+      "reputation": "信譽分"
+    },
+    "need": {
+      "device_age": "至少 {{n}} 天",
+      "sold": "至少 {{n}} 筆",
+      "reputation": "不低於 {{n}}"
+    },
+    "have": {
+      "device_age": "{{n}} 天",
+      "sold": "{{n}} 筆",
+      "soldCapped": "≥ {{n}} 筆",
+      "reputation": "{{n}}"
+    },
+    "met": "已達成",
+    "unmet": "未達成",
+    "notEligible": "還有條件未達成，暫時不能申請。達成後再回到這裡。",
+    "collect": {
+      "os": {
+        "name": "作業系統",
+        "desc": "系統類型，例如 macos、windows、linux。"
+      },
+      "os_version": {
+        "name": "系統版本",
+        "desc": "作業系統的版本號。"
+      },
+      "arch": {
+        "name": "處理器架構",
+        "desc": "例如 aarch64、x86_64。"
+      },
+      "client_version": {
+        "name": "用戶端版本",
+        "desc": "Asale 用戶端的版本號。"
+      },
+      "build_channel": {
+        "name": "建置類型",
+        "desc": "這份用戶端屬於哪種建置：release 是正式發行版，dev 是開發建置。由用戶端自己回報。"
+      },
+      "executable_sha256": {
+        "name": "執行檔 SHA-256",
+        "desc": "正在執行的 Asale 服務程式（asaled）檔案的雜湊值。"
+      },
+      "proxy_env": {
+        "name": "代理設定",
+        "desc": "代理相關環境變數的取值，只保留主機和連接埠，不含使用者名稱、密碼和路徑。"
+      },
+      "provider_base_urls": {
+        "name": "上游位址",
+        "desc": "已連接帳號的請求發往哪裡，依服務商列出；只保留協定和主機（含連接埠），不含路徑、參數和金鑰。"
+      }
+    },
+    "valueEmpty": "（空）",
+    "onlyThese": "環境報告就是以上 {{n}} 項，取值與這裡顯示的一致。申請同時會帶上這台裝置的裝置 ID。",
+    "consent": "我已查看以上各項，同意把它們提交給 Asale 平台，用於認證審核。",
+    "componentNone": "執行期建置驗證尚未上線，現在沒有需要安裝或操作的東西。",
+    "componentNoProof": "申請裡只有上一步列出的環境報告，沒有別的。這份報告是用戶端對本機的自述，不附帶任何建置證明。",
+    "componentReview": "審核結論以平台人工審核為準，通過後還會持續抽檢。",
+    "componentAttested": "這份用戶端為環境報告產生了建置證明，但申請暫時不會帶上它。送出的仍然只有上一步列出的那些內容。",
+    "submitNote": "提交後進入人工審核，審核期間可以隨時撤回。出結果之前，這台裝置的通道照常在開放市場出售。",
+    "submit": "提交申請",
+    "submitting": "提交中…",
+    "status": {
+      "pending": "審核中",
+      "approved": "已認證",
+      "rejected": "未通過",
+      "revoked": "已撤銷",
+      "withdrawn": "已撤回"
+    },
+    "statusLine": {
+      "pending": "申請已提交，等待平台人工審核。出結果之前，這台裝置的通道照常在開放市場出售。",
+      "approved": "這台裝置已通過平台審核，它的訂閱通道在「認證訂閱」檔出售。平台會持續抽檢，抽檢不通過時認證可能被撤銷。",
+      "rejected": "這次申請沒有通過審核。",
+      "revoked": "平台已撤銷這台裝置的認證。",
+      "withdrawn": "這份申請已撤回。"
+    },
+    "note": "審核備註",
+    "previous": "上一次申請的結果：{{status}}。",
+    "previousNote": "審核備註：{{note}}",
+    "submittedAt": "提交時間",
+    "reviewedAt": "審核時間",
+    "withdraw": "撤回申請",
+    "giveUp": "放棄認證",
+    "withdrawAsk": "確定撤回這份申請？",
+    "giveUpAsk": "放棄後，這台裝置的通道回到開放市場；再要認證需重新申請。",
+    "back": "上一步",
+    "next": "下一步"
   },
   "common": {
     "copy": "複製",
@@ -1238,7 +1375,8 @@
       "missing": "請求缺少 API Key。",
       "badPrefix": "API Key 格式不正確。",
       "unknown": "API Key 不存在。",
-      "disabled": "API Key 已被停用。"
+      "disabled": "API Key 已被停用。",
+      "badSegments": "通道範圍至少要選一項：開放市場、認證訂閱或官方直連。"
     },
     "gateway": {
       "unknownDialect": "此介面不支援路徑 {{path}}。",
@@ -1249,7 +1387,9 @@
       "noSupply": "目前沒有賣家在售 {{model}}。",
       "modelNotTraded": "本平台不交易 {{model}}。",
       "laneUnverified": "本機的 {{model}} 通道還沒通過模型驗證，市場暫時不會把請求路由過來。跑一次驗證就能開始出售。",
-      "priceAboveCap": "{{model}} 目前市價是官方價的 {{ask}}%，高於你設定的上限 {{cap}}%。可以等價格回落，或到「買 Token」頁把上限調高。"
+      "priceAboveCap": "{{model}} 目前市價是官方價的 {{ask}}%，高於你設定的上限 {{cap}}%。可以等價格回落，或到「買 Token」頁把上限調高。",
+      "noSegmentInScope": "這次請求指定的通道類型不在這把 Key 允許買入 {{model}} 的範圍內。請放寬 Key 的通道範圍，或修改請求。",
+      "badSegmentsHeader": "請求標頭 x-asale-segments 的值「{{value}}」不是有效的通道類型。可用的值是 open、certified、official，多個用逗號分隔。這次請求沒有成交。"
     },
     "wallet": {
       "insufficientBalance": "餘額不足。",
@@ -1330,7 +1470,10 @@
       "disputeActionInvalid": "操作必須是退款或駁回。",
       "disputeNotPending": "申訴 {{id}} 不在待處理狀態（狀態 {{status}}）。",
       "noRefundableSettlement": "任務 {{task}} 沒有可退款的結算紀錄。",
-      "disputeRaceLost": "申訴 {{id}} 剛剛已被他人處理。"
+      "disputeRaceLost": "申訴 {{id}} 剛剛已被他人處理。",
+      "badSplit": "分割價必須在官方價的 {{min}}% 到 {{max}}% 之間。",
+      "badSegment": "平台通道只能設為開放市場或官方直連。",
+      "platformDeviceReserve": "平台通道不能設為備用裝置。"
     },
     "daemon": {
       "unreachable": "Asale 服務未執行，請重新啟動應用程式或檢查 asaled。",
@@ -1408,6 +1551,14 @@
       "unknownTool": "這不是本機認得的代理。",
       "unknownMode": "這不是防火牆的三種模式之一。",
       "badPatch": "防火牆設定必須以物件形式提交。"
+    },
+    "certification": {
+      "alreadyFiled": "這台裝置已有待審核或已通過的認證。",
+      "badDecision": "審核結論只能是通過、拒絕或撤銷。",
+      "alreadyDecided": "這份申請的狀態已變化，不能再做這個操作。請重新整理後再看。",
+      "consentRequired": "申請前需要先同意採集環境資訊。",
+      "badReport": "環境資訊缺失或格式不對。請更新用戶端後重試。",
+      "notEligible": "這台裝置還沒有達到申請認證的條件。"
     }
   },
   "tray": {

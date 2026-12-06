@@ -693,16 +693,16 @@ async fn send_market(
     if let Some(tool) = tool {
         req = req.header(asale_protocol::frame::H_TOOL, tool);
     }
-    // The most the user is willing to pay for this model, as a percentage of
-    // the vendor's list price. The market ratio moves on its own — a request
-    // that finds no supply at the published price raises it to wherever the
-    // cheapest reserve is — so without this a buyer who came for the discount
-    // can be served at close to list without ever agreeing to it. Sent only
-    // when a ceiling was actually set: 100 is list price, which the market can
-    // never exceed anyway, so the header would be pure noise.
-    let ceiling = crate::commands::buy::max_ratio_pct(&st.store).await;
-    if ceiling < 100 {
+    if let Some(ceiling) = crate::commands::buy::max_ratio_pct(&st.store).await {
         req = req.header(asale_protocol::frame::H_MAX_RATIO, ceiling.to_string());
+    }
+    // Which market segments the user buys from. Same shape as the ceiling: it
+    // only narrows what the api key allows, and it is sent only when the user
+    // actually narrowed it — "all three" is what an absent header already means.
+    // Has to be added here by hand, because this proxy rebuilds the request and
+    // nothing a tool sent would reach the gateway on its own.
+    if let Some(scope) = crate::commands::buy::buy_segments(&st.store).await {
+        req = req.header(asale_protocol::frame::H_SEGMENTS, scope);
     }
     req.body(bytes.to_vec()).send().await
 }
@@ -1366,6 +1366,53 @@ mod tests {
             raw.contains(&format!("{}: opencode", asale_protocol::frame::H_TOOL)),
             "the gateway hop did not name the tool it came from:\n{raw}"
         );
+    }
+
+    /// The buy page's channel scope is a promise about where the money goes —
+    /// "official only" that never left this machine would buy from the open
+    /// market under a setting that says it does not. Nothing a tool sends
+    /// reaches the gateway on its own, so the header has to be put there, and
+    /// this is the only thing that notices if it stops being.
+    #[tokio::test]
+    async fn a_narrowed_buy_scope_travels_to_the_gateway() {
+        let (addr, rx) = capturing_gateway().await;
+        let mut st = state(Some("sk-asale-test")).await;
+        st.server_api_base = format!("http://{addr}");
+        // Stored out of order and with a name this build does not know: the
+        // header is written cheapest-first from the names it recognises.
+        st.store.set_setting(crate::commands::buy::SEGMENTS_KEY, "official, bogus ,certified").await.unwrap();
+        let port = serve(st).await;
+
+        let resp = post_message(port, "claude-fable-5").await;
+        assert_eq!(resp.status(), 200);
+        let raw = String::from_utf8_lossy(&rx.await.unwrap()).to_ascii_lowercase();
+        assert!(
+            raw.contains(&format!("{}: certified,official", asale_protocol::frame::H_SEGMENTS)),
+            "the gateway hop did not carry the buy scope:\n{raw}"
+        );
+    }
+
+    /// "All three" is what an absent header already means, and a scope that
+    /// names nothing this build knows must not become "buy from nowhere".
+    #[tokio::test]
+    async fn an_unnarrowed_buy_scope_sends_no_header() {
+        for stored in [None, Some("open,certified,official"), Some("bogus")] {
+            let (addr, rx) = capturing_gateway().await;
+            let mut st = state(Some("sk-asale-test")).await;
+            st.server_api_base = format!("http://{addr}");
+            if let Some(v) = stored {
+                st.store.set_setting(crate::commands::buy::SEGMENTS_KEY, v).await.unwrap();
+            }
+            let port = serve(st).await;
+
+            let resp = post_message(port, "claude-fable-5").await;
+            assert_eq!(resp.status(), 200);
+            let raw = String::from_utf8_lossy(&rx.await.unwrap()).to_ascii_lowercase();
+            assert!(
+                !raw.contains(asale_protocol::frame::H_SEGMENTS),
+                "scope {stored:?} narrows nothing and still sent a header:\n{raw}"
+            );
+        }
     }
 
     /// The same body reaches OpenAI- and Gemini-shaped routes; a vendor header

@@ -69,6 +69,19 @@ struct SellableCatalog {
     /// two are refreshed on different clocks.
     #[serde(default)]
     priced_at: i64,
+    /// The administrator's split price per model, in whole percent of list
+    /// price — the line between the open market (which may ask at most one
+    /// below it) and the certified segment (which starts at it). A model
+    /// missing from the map has no split.
+    ///
+    /// **Display only.** The gateway applies the cap to whatever this device
+    /// declares; nothing here changes a declared price. It is cached so the
+    /// sell page can show a floor's *effective* value beside the one the
+    /// operator set. It rides the catalog pull rather than the price pull
+    /// because `/market/ratios` does not carry it, so it can be ten minutes
+    /// behind the server.
+    #[serde(default)]
+    splits: std::collections::BTreeMap<String, i32>,
 }
 
 /// Fallback advertised models, used only until the first successful catalog
@@ -958,12 +971,16 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
         .ok_or_else(|| anyhow::anyhow!("market/models returned {status}: {body}"))?;
 
     let mut by_provider: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut splits: std::collections::BTreeMap<String, i32> = Default::default();
     for row in rows {
         let model = row.get("model").and_then(|v| v.as_str()).unwrap_or_default();
         let vendor = row.get("provider").and_then(|v| v.as_str()).unwrap_or_default();
         let modality = row_modality(row);
         if model.is_empty() {
             continue;
+        }
+        if let Some(split) = row_split_pct(row) {
+            splits.insert(model.to_string(), split);
         }
         // An image, video or speech row goes to the one family that has an
         // endpoint for it, and to nobody else — the vendor map is about *whose
@@ -1009,6 +1026,7 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
         by_provider,
         ratios: previous.ratios,
         priced_at: previous.priced_at,
+        splits,
     };
     store.set_setting(CATALOG_KEY, &serde_json::to_string(&fresh)?).await?;
     if changed {
@@ -1019,6 +1037,22 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
         tracing::info!("sellable catalog updated: {:?}", fresh.by_provider);
     }
     Ok(changed)
+}
+
+/// A catalog row's split price, when it has one worth showing.
+///
+/// Optional on purpose: the platform's own fallback rows carry no `split_pct`
+/// at all, a model without a split carries `null`, and a server that predates
+/// segments sends neither. All three mean "no split" and must read the same.
+fn row_split_pct(row: &serde_json::Value) -> Option<i32> {
+    let split = row.get("split_pct")?.as_i64()?;
+    // Below 2 there is no price left under it for the open market to ask.
+    (2..=100).contains(&split).then_some(split as i32)
+}
+
+/// The cached split price per model — see [`SellableCatalog::splits`].
+pub async fn split_prices(store: &LocalStore) -> std::collections::BTreeMap<String, i32> {
+    load_catalog(store).await.map(|c| c.splits).unwrap_or_default()
 }
 
 /// Pull what the market currently pays for every tradable model and cache it.
@@ -1668,6 +1702,10 @@ impl TokenProvider for PoolTokens {
     }
 
     fn acquire(&self, provider: &str, model: &str) -> Option<LeasedToken> {
+        self.acquire_priced(provider, model, None)
+    }
+
+    fn acquire_priced(&self, provider: &str, model: &str, price: Option<&asale_protocol::payload::SalePrice>) -> Option<LeasedToken> {
         // Sale traffic may only ever be served by an account the user switched
         // on for selling, on a lane that is not cooling or paused —
         // `pick_for_sale`, not `pick`.
@@ -1680,7 +1718,10 @@ impl TokenProvider for PoolTokens {
             let mut pool = self.pool.lock().ok()?;
             let now = now_secs();
             let wire = pool.lane_wire(provider, model, now);
-            pool.pick_for_sale(provider, model, wire, now)?
+            match price {
+                Some(price) => pool.pick_at_sale_price(provider, model, wire, now, price)?,
+                None => pool.pick_for_sale(provider, model, wire, now)?,
+            }
         };
         match keychain::get(&picked.keychain_ref).ok().flatten() {
             Some(token) => Some(LeasedToken {
@@ -2702,6 +2743,23 @@ fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    /// The three ways a row says "no split" must read the same, and a catalog
+    /// cached by a client that predates segments must still load.
+    #[test]
+    fn a_split_price_is_optional_on_every_catalog_row() {
+        use super::{row_split_pct, SellableCatalog};
+        use serde_json::json;
+        assert_eq!(row_split_pct(&json!({"model": "m", "split_pct": 40})), Some(40));
+        assert_eq!(row_split_pct(&json!({"model": "m", "split_pct": null})), None);
+        assert_eq!(row_split_pct(&json!({"model": "m", "provider": "platform"})), None);
+        assert_eq!(row_split_pct(&json!({"model": "m", "split_pct": "40"})), None);
+        assert_eq!(row_split_pct(&json!({"model": "m", "split_pct": 0})), None);
+        assert_eq!(row_split_pct(&json!({"model": "m", "split_pct": 1})), None);
+        let old: SellableCatalog =
+            serde_json::from_str(r#"{"fetched_at":1,"by_provider":{},"ratios":{"m":30},"priced_at":2}"#).unwrap();
+        assert!(old.splits.is_empty());
+    }
+
     #[test]
     fn a_credits_pause_follows_the_polled_signal_not_a_fixed_day() {
         use super::{credits_resume_at, CreditsSignal};
@@ -3821,6 +3879,7 @@ mod tests {
             by_provider,
             ratios: [("claude-opus-5".to_string(), 34)].into_iter().collect(),
             priced_at: now_secs(),
+            ..Default::default()
         };
         store.set_setting(CATALOG_KEY, &serde_json::to_string(&cat).unwrap()).await.unwrap();
 

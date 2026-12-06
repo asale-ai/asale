@@ -25,6 +25,23 @@ pub struct HttpRequestPayload {
     /// Quota signature expiry, unix seconds (part of the quota_sig body).
     #[serde(default)]
     pub exp: i64,
+    /// Optional on mixed-version deployments. Authenticated separately from quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sale_price: Option<SalePrice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SalePrice {
+    pub basis_points: i64,
+    /// The documented open-market discount when the seller's floor exceeds this cap.
+    pub open_cap_basis_points: i64,
+    pub signature: String,
+}
+
+impl SalePrice {
+    pub fn signed_message(&self, task_id: &str, exp: i64) -> String {
+        format!("asale:sale-price:v1|{task_id}|{exp}|{}|{}", self.basis_points, self.open_cap_basis_points)
+    }
 }
 
 /// The upstream call a publisher is asked to make. Authorization is injected by

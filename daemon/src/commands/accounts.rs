@@ -581,7 +581,17 @@ pub async fn list_lanes(state: &AppState) -> R<Value> {
         let pool = state.pool.lock().map_err(|_| "pool lock poisoned".to_string())?;
         pool.lane_views(now_secs())
     };
-    Ok(json!({ "lanes": views }))
+    // The split price is the market's, not the lane's, so it is attached here
+    // rather than carried through the pool: the pool decides what to sell and
+    // must not grow a field that looks like it takes part in that. `null`
+    // means the model has no split (or none has been read yet).
+    let splits = publisher::split_prices(&state.store).await;
+    let mut lanes = serde_json::to_value(&views).map_err(err)?;
+    for lane in lanes.as_array_mut().into_iter().flatten() {
+        let split = lane["model"].as_str().and_then(|m| splits.get(m)).copied();
+        lane["split_pct"] = json!(split);
+    }
+    Ok(json!({ "lanes": lanes }))
 }
 
 /// Resume selling a lane the operator was asked to fix.

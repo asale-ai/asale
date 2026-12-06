@@ -2,24 +2,26 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   invoke, inTauri, pricePerMillion, fmtContext, isSignedOut, gotoSignIn, requireSignIn,
-  DaemonError, type BuyTool, type BuyTools, type MarketModel, type ToolProcesses,
+  DaemonError, SEGMENTS, normalizeSegments,
+  type BuyTool, type BuyTools, type MarketModel, type Segment, type ToolProcesses,
 } from "../lib";
-import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Mark } from "../ui";
+import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Mark, SegmentScope } from "../ui";
 import { ModelMultiSelect, type ModelOption } from "../components/ModelPicker";
 import { IconRoute, IconConsume, IconRefresh, IconCheck, IconAlert, IconX, IconExternal, IconWallet } from "../icons";
 import { errText } from "../errors";
 
 /** Where the daemon keeps this machine's price ceiling (`commands::buy::MAX_RATIO_KEY`). */
 const MAX_RATIO_KEY = "buy_max_ratio";
+/** Which market tiers this machine buys from (`commands::buy::SEGMENTS_KEY`):
+ *  comma-separated names, and unset or empty means all of them. */
+const SEGMENTS_KEY = "buy_segments";
 const CATALOG_TTL_MS = 2 * 60 * 60 * 1000;
 
-/** The range the market can actually quote in: below 5% no trade has ever
- *  existed, and 100% is list price, which is the market's own ceiling. Anything
- *  outside it — or anything that is not a number — reads as "no ceiling". */
-function clampPct(v: string | number): number {
+/** An empty setting delegates pricing limits entirely to the key. */
+function clampPct(v: string): string {
+  if (!v.trim()) return "";
   const n = Math.round(Number(v));
-  if (!Number.isFinite(n)) return 100;
-  return Math.min(100, Math.max(5, n));
+  return Number.isFinite(n) ? String(Math.min(300, Math.max(5, n))) : "";
 }
 
 const priceOf = (m: MarketModel, type: string) => m.prices.find((p) => p.token_type === type);
@@ -98,12 +100,16 @@ export function Consume() {
   /** The highest market price this machine will buy at, in whole percent of the
    *  vendor's list price. Kept as the string the input holds — an empty box mid
    *  edit is not the number 0. */
-  const [maxRatio, setMaxRatio] = useState("100");
-  const [savedRatio, setSavedRatio] = useState("100");
+  const [maxRatio, setMaxRatio] = useState("");
+  const [savedRatio, setSavedRatio] = useState("");
   const [savingRatio, setSavingRatio] = useState(false);
   /** Its own error slot: this card sits above the tools list, and a failure
    *  reported at the bottom of the page is a failure nobody sees. */
   const [ratioErr, setRatioErr] = useState("");
+  /** The tiers this machine buys from, as the explicit selection — all three
+   *  when nothing narrows it, which is also what an unset setting means. */
+  const [scope, setScope] = useState<Segment[]>(SEGMENTS);
+  const [savingScope, setSavingScope] = useState(false);
 
   const loadTools = useCallback(() => {
     if (!inTauri) return Promise.resolve();
@@ -191,22 +197,45 @@ export function Consume() {
     Promise.allSettled([
       loadTools(),
       loadCatalog().catch(() => {}),
-      // Never written = no ceiling. A failed read is the same case: the proxy
-      // reads the setting itself, so showing 100 here matches what it does.
       invoke<string | null>("get_setting", { key: MAX_RATIO_KEY })
         .then((v) => {
-          const pct = String(clampPct(v ?? "100"));
+          const pct = clampPct(v ?? "");
           setMaxRatio(pct);
           setSavedRatio(pct);
+        })
+        .catch(() => {}),
+      // Same reading as the proxy's: unset, empty or unreadable is every tier.
+      invoke<string | null>("get_setting", { key: SEGMENTS_KEY })
+        .then((v) => {
+          const picked = normalizeSegments((v ?? "").split(",").map((s) => s.trim()));
+          setScope(picked.length ? picked : SEGMENTS);
         })
         .catch(() => {}),
     ]).finally(() => setLoading(false));
   }, [loadTools, loadCatalog, t]);
 
+  /** Persist the tier scope. A complete selection is stored as the empty
+   *  string — "all" — so a tier added to the market later is in scope without
+   *  anyone having to tick it. Read per request, like the ceiling. */
+  async function saveScope(next: Segment[]) {
+    const before = scope;
+    setScope(next);
+    setRatioErr("");
+    setSavingScope(true);
+    try {
+      await invoke("set_setting", { key: SEGMENTS_KEY, value: normalizeSegments(next).join(",") });
+    } catch (e) {
+      setRatioErr(errText(e));
+      setScope(before);
+    } finally {
+      setSavingScope(false);
+    }
+  }
+
   /** Persist the price ceiling. The proxy reads the setting per request, so
    *  this takes effect on the next call without restarting anything. */
   async function saveMaxRatio() {
-    const pct = String(clampPct(maxRatio));
+    const pct = clampPct(maxRatio);
     setMaxRatio(pct);
     if (pct === savedRatio) return;
     setRatioErr("");
@@ -309,18 +338,30 @@ export function Consume() {
 
       <Card
         icon={<IconWallet />}
-        title={t("consume.maxPriceTitle")}
-        desc={t("consume.maxPriceDesc")}
+        title={t("consume.rulesTitle")}
+        desc={t("consume.rulesDesc")}
       >
         <div className="field">
-          <label htmlFor="buy-max-ratio">{t("consume.maxPriceLabel")}</label>
+          <label id="buy-segments-label">{t("segment.scope")}</label>
+          <SegmentScope
+            value={scope}
+            onChange={saveScope}
+            disabled={!inTauri || savingScope}
+            labelledBy="buy-segments-label"
+          />
+          <div className="acct-sub-label after">
+            {scope.length === SEGMENTS.length ? t("consume.scopeHintAll") : t("consume.scopeHint")}
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="buy-max-ratio">{t("consume.maxPriceTitle")}</label>
           <div className="input-row">
             <input
               id="buy-max-ratio"
               className="input mono"
               type="number"
               min={5}
-              max={100}
+              max={300}
               step={1}
               value={maxRatio}
               disabled={!inTauri || savingRatio}
@@ -335,13 +376,13 @@ export function Consume() {
             <button
               className="btn sm"
               onClick={saveMaxRatio}
-              disabled={!inTauri || savingRatio || clampPct(maxRatio) === Number(savedRatio)}
+              disabled={!inTauri || savingRatio || clampPct(maxRatio) === savedRatio}
             >
               {t("consume.maxPriceSave")}
             </button>
           </div>
           <div className="acct-sub-label after">
-            {savedRatio === "100" ? t("consume.maxPriceHintOff") : t("consume.maxPriceHint", { pct: savedRatio })}
+            {savedRatio === "" ? t("consume.maxPriceHintOff") : t("consume.maxPriceHint", { pct: savedRatio })}
           </div>
           <Err>{ratioErr}</Err>
         </div>

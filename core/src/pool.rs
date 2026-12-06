@@ -963,14 +963,14 @@ impl AccountPool {
     /// subscription locally is not a sale, so neither the sell switch nor the
     /// lane pauses (which are about selling) apply.
     pub fn pick(&mut self, provider: &str, now: i64) -> Option<PickedAccount> {
-        self.pick_where(provider, None, None, now, false)
+        self.pick_where(provider, None, None, now, false, None)
     }
 
     /// Pick an account for local (non-sale) use of one model. Honours the
     /// lane's cooldown — a lane that just failed is unhealthy for local traffic
     /// too — but not its market pauses.
     pub fn pick_local(&mut self, provider: &str, model: &str, now: i64) -> Option<PickedAccount> {
-        self.pick_where(provider, Some(model), None, now, false)
+        self.pick_where(provider, Some(model), None, now, false, None)
     }
 
     /// Pick an account that is switched on for selling *and* whose lane for
@@ -990,7 +990,18 @@ impl AccountPool {
         wire: Option<Wire>,
         now: i64,
     ) -> Option<PickedAccount> {
-        self.pick_where(provider, Some(model), wire, now, true)
+        self.pick_where(provider, Some(model), wire, now, true, None)
+    }
+
+    pub fn pick_at_sale_price(
+        &mut self,
+        provider: &str,
+        model: &str,
+        wire: Option<Wire>,
+        now: i64,
+        price: &asale_protocol::payload::SalePrice,
+    ) -> Option<PickedAccount> {
+        self.pick_where(provider, Some(model), wire, now, true, Some(price))
     }
 
     /// Lease at most one sell-enabled account for a recovery probe. A runtime
@@ -1089,6 +1100,7 @@ impl AccountPool {
         wire: Option<Wire>,
         now: i64,
         sell_only: bool,
+        price: Option<&asale_protocol::payload::SalePrice>,
     ) -> Option<PickedAccount> {
         let mut best: Option<usize> = None;
         for (i, a) in self.accounts.iter().enumerate() {
@@ -1104,6 +1116,21 @@ impl AccountPool {
                 continue;
             }
             let ok = match (model, sell_only) {
+                (Some(m), true) if price.is_some() => {
+                    let price = price.unwrap();
+                    let minimum = a.sell_min_ratio * 100;
+                    let minimum = if price.open_cap_basis_points > 0 {
+                        minimum.min(price.open_cap_basis_points)
+                    } else {
+                        minimum
+                    };
+                    (minimum..=a.sell_max_ratio * 100).contains(&price.basis_points)
+                        && a.sells_model(m) && a.available(now)
+                        && a.model_quota_pause(m, now).is_none()
+                        && a.lanes.get(m).is_some_and(|lane| {
+                            lane.pause_at(now).is_none() && !lane.cooldown_until.is_some_and(|c| c > now)
+                        })
+                }
                 (Some(m), true) => a.lane_available(m, now),
                 (Some(m), false) => a.lane_usable(m, now),
                 (None, _) => a.local_status(now) == "available" && a.in_use < a.concurrency_max,
@@ -1831,6 +1858,21 @@ mod tests {
     }
 
     const LUNA: &str = "gpt-5.6-luna";
+
+    #[test]
+    fn signed_trade_price_selects_an_account_inside_its_selling_band() {
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("cheap", (5, 30)), banded("certified", (40, 80))]);
+        let price = |basis_points, open_cap_basis_points| asale_protocol::payload::SalePrice {
+            basis_points, open_cap_basis_points, signature: String::new(),
+        };
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(8_001, 0)).is_none());
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 0)).is_none());
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(4_000, 0)).is_some());
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("open", (40, 80))]);
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 3_900)).is_some());
+    }
 
     #[test]
     fn recovery_keeps_the_lane_paused_until_success_and_respects_new_pauses() {

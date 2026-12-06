@@ -316,6 +316,17 @@
     "unitOfList": "of list price",
     "bandQuick": "Quick:",
     "bandHintFloor": "Sales pause below {{lo}}% of list price and resume when the price reaches that floor.",
+    "split": {
+      "legend": "split price",
+      "openNote": "Open-market lanes can only be listed below the split price ({{split}} for these models); certified lanes are listed from the split price up.",
+      "certifiedNote": "This device is certified: these lanes sell in the Certified tier, listed from the split price ({{split}}) up to 99%.",
+      "cappedNote": "On {{n}} of these models the floor is at or above the split price, so the listing is at {{eff}} instead — nothing is taken off sale. Your setting is kept and applies again once the split price is raised.",
+      "set": "Set",
+      "effective": "Effective",
+      "effModels": "on {{n}} of {{total}} models",
+      "rowCapped": "set {{set}}% · effective {{eff}}% (split price {{split}}%)",
+      "rowSplit": "split price {{split}}%"
+    },
     "sellModelsLabel": "Models on sale",
     "sellModelsAll": "All {{n}} models",
     "sellModelsSome": "{{n}} of {{total}} models",
@@ -437,12 +448,14 @@
     "openedFolder": "That file has not been written yet — opened the folder {{path}} instead.",
     "reapply": "Re-apply",
     "repaired": "{{tools}}: the config had been changed by something else and was pointed back at Asale. Restart the tool for it to take effect.",
+    "rulesTitle": "Buying rules",
+    "rulesDesc": "Which channels may answer your requests, and the most you will pay. Asale prices every model as a percentage of the vendor's list price, and that percentage moves with supply.",
+    "scopeHintAll": "All three tiers may answer. The narrower the scope, the fewer lanes there are to serve you; Official API is a fixed price, 100% of list price by default. Applies to the tools on this machine; a key used from somewhere else carries its own scope.",
+    "scopeHint": "Only the selected tiers answer your requests. The narrower the scope, the fewer lanes there are to serve you, and the more often there is no supply; Official API is a fixed price, 100% of list price by default. Applies to the tools on this machine; a key used from somewhere else carries its own scope.",
     "maxPriceTitle": "Highest price to buy at",
-    "maxPriceDesc": "Asale prices every model as a percentage of the vendor's list price, and that percentage moves with supply. Above the ceiling set here, a request is refused instead of being served at a price you did not agree to.",
-    "maxPriceLabel": "Ceiling, as % of list price",
     "maxPriceSave": "Save",
     "maxPriceHint": "Requests are refused when the market is asking more than {{pct}}% of list price. Applies to the tools on this machine; a key used from somewhere else carries its own ceiling, set on the API keys page.",
-    "maxPriceHintOff": "100% is list price, which the market can never exceed — no request is refused on price. Lower it to cap what you pay."
+    "maxPriceHintOff": "Follow the API key price limit when this field is empty."
   },
   "apikeys": {
     "title": "API keys",
@@ -525,10 +538,13 @@
     "sample": "Sample",
     "sampleUsesRealKey": "This sample carries a real key of yours. Do not share the snippet.",
     "sampleUsesPlaceholder": "Replace the placeholder with one of your keys, or reveal a key above with its eye button.",
+    "colScope": "Channel scope",
+    "scopeHint": "Which tiers may answer requests made with this key. The narrower the scope, the fewer lanes there are to serve it; Official API is a fixed price, 100% of list price by default.",
+    "scopeTip": "Which tiers may answer requests made with this key. Click to change.",
     "colMaxRatio": "Price cap",
     "maxRatioNone": "No cap",
-    "maxRatioTip": "The most this key will pay, as a percentage of the vendor's list price. Click to change. 100% is list price, which the market never exceeds — that is no cap at all.",
-    "maxRatioHint": "The most this key will pay, as a percentage of the vendor's list price. 100% is list price, which the market never exceeds — no cap.",
+    "maxRatioTip": "Maximum price as a percentage of the vendor’s list price.",
+    "maxRatioHint": "Maximum price as a percentage of the vendor’s list price.",
     "colLimit": "Limit",
     "limitNone": "No limit",
     "limitTip": "The most this key may spend before it stops working. Click to change. Your balance still pays — this is a fuse against a runaway script.",
@@ -1098,6 +1114,10 @@
     "daemonDesc": "The local daemon that runs all native and server logic. The desktop shell and browsers are both frontends over it.",
     "daemonVersion": "Version",
     "daemonData": "Data directory",
+    "buildChannel": "Build",
+    "buildChannelRelease": "Release build",
+    "buildChannelDev": "Development build",
+    "buildHash": "Executable SHA-256",
     "daemonUnreachable": "Daemon unreachable: {{msg}}",
     "shellOnlyNote": "Auto-start and in-app updates are provided by the desktop shell. In browser mode, manage the asaled service with your system tools (e.g. systemd).",
     "proxyTitle": "Upstream proxy",
@@ -1150,6 +1170,123 @@
     "reinstallError": "Could not start the installer: {{msg}}",
     "autoUpdateLabel": "Automatic updates",
     "autoUpdateDesc": "Automatically checks and installs updates that can be applied directly. If authorization is needed or installation fails, the current client stays available and automatic retries for that release pause. Click Install update to retry."
+  },
+  "segment": {
+    "certifiedAndAbove": "Certified and above",
+    "open": "Open market",
+    "certified": "Certified",
+    "official": "Official API",
+    "all": "All channels",
+    "scope": "Channel scope",
+    "openTip": "Open market: the default tier — lanes shared by sellers. Chat-model lanes pass the platform's baseline verification before they are listed. The lowest-priced of the three.",
+    "certifiedTip": "Certified: a seller's subscription lane on a device that passed platform review and is spot-checked on an ongoing basis.",
+    "officialTip": "Official API: the vendor's API as connected by the platform itself (including through OpenRouter). Fixed price, 100% of list price by default.",
+    "keepOne": "At least one has to stay selected."
+  },
+  "cert": {
+    "apply": "Apply for certification",
+    "entryPending": "Certification in review",
+    "entryTip": "Certification is for this device: once it passes platform review, and while it stays subject to spot checks, its subscription lanes sell in the Certified tier.",
+    "entryCertifiedTip": "This device is certified: its subscription lanes sell in the Certified tier. Click to see the certification status and the reviewer's note.",
+    "title": "Apply for certification",
+    "intro": "Certification belongs to this device, not to an account. Once the platform has reviewed it, the subscription lanes on this device sell in the Certified tier and stay subject to ongoing spot checks; failing one can get the certification revoked. API-key accounts and custom endpoints are not part of it.",
+    "noDevice": "This device is not registered with the platform yet. Sign in and go online once, then come back.",
+    "step1Title": "Requirements",
+    "step2Title": "What is collected, and your consent",
+    "step3Title": "Build verification",
+    "step4Title": "Submit and wait for review",
+    "step1Desc": "Set by the platform. All three have to be met to continue.",
+    "step2Desc": "Applying sends an environment report from this device. Every item is listed below, with the value read on this machine.",
+    "step3Desc": "Not live yet — there is nothing to do at this step.",
+    "step4Desc": "The platform reviews applications by hand. The result shows up here.",
+    "req": {
+      "device_age": "Device age",
+      "sold": "Completed sales",
+      "reputation": "Reputation"
+    },
+    "need": {
+      "device_age": "at least {{n}} days",
+      "sold": "at least {{n}}",
+      "reputation": "{{n}} or higher"
+    },
+    "have": {
+      "device_age": "{{n}} days",
+      "sold": "{{n}}",
+      "soldCapped": "≥ {{n}}",
+      "reputation": "{{n}}"
+    },
+    "met": "Met",
+    "unmet": "Not met",
+    "notEligible": "Some requirements are not met yet, so you cannot apply for now. Come back once they are.",
+    "collect": {
+      "os": {
+        "name": "Operating system",
+        "desc": "The kind of system, e.g. macos, windows, linux."
+      },
+      "os_version": {
+        "name": "OS version",
+        "desc": "The version of the operating system."
+      },
+      "arch": {
+        "name": "CPU architecture",
+        "desc": "For example aarch64 or x86_64."
+      },
+      "client_version": {
+        "name": "Client version",
+        "desc": "The version of the Asale client."
+      },
+      "build_channel": {
+        "name": "Build",
+        "desc": "Which kind of build this client is: release is a packaged release, dev is a development build. The client reports this about itself."
+      },
+      "executable_sha256": {
+        "name": "Executable SHA-256",
+        "desc": "The hash of the Asale service binary (asaled) that is running."
+      },
+      "proxy_env": {
+        "name": "Proxy settings",
+        "desc": "The values of the proxy environment variables, reduced to host and port — no username, password or path."
+      },
+      "provider_base_urls": {
+        "name": "Upstream addresses",
+        "desc": "Where your connected accounts send their requests, by provider — scheme and host (with port) only, without path, query or credentials."
+      }
+    },
+    "valueEmpty": "(empty)",
+    "onlyThese": "The environment report is these {{n}} items, with exactly the values shown here. The application also carries this device's ID.",
+    "consent": "I have read the items above and agree to send them to the Asale platform for certification review.",
+    "componentNone": "Runtime build verification is not live yet. There is nothing to install or do right now.",
+    "componentNoProof": "The application carries the environment report listed in the previous step and nothing else. That report is this client's own description of the machine, with no build attestation attached.",
+    "componentReview": "The decision rests on manual review by the platform, and spot checks continue after approval.",
+    "componentAttested": "This build produced a build attestation for the report, but the application does not carry it yet. What is sent is still exactly the items listed in the previous step.",
+    "submitNote": "Submitting sends the application to manual review; you can withdraw it at any time. Until there is a decision, this device's lanes keep selling in the open market.",
+    "submit": "Submit application",
+    "submitting": "Submitting…",
+    "status": {
+      "pending": "In review",
+      "approved": "Certified",
+      "rejected": "Not approved",
+      "revoked": "Revoked",
+      "withdrawn": "Withdrawn"
+    },
+    "statusLine": {
+      "pending": "The application is submitted and waiting for manual review by the platform. Until there is a decision, this device's lanes keep selling in the open market.",
+      "approved": "This device passed platform review, and its subscription lanes sell in the Certified tier. The platform keeps spot-checking it; failing a check can get the certification revoked.",
+      "rejected": "This application was not approved.",
+      "revoked": "The platform has revoked this device's certification.",
+      "withdrawn": "This application was withdrawn."
+    },
+    "note": "Reviewer's note",
+    "previous": "Result of the last application: {{status}}.",
+    "previousNote": "Reviewer's note: {{note}}",
+    "submittedAt": "Submitted",
+    "reviewedAt": "Reviewed",
+    "withdraw": "Withdraw application",
+    "giveUp": "Give up certification",
+    "withdrawAsk": "Withdraw this application?",
+    "giveUpAsk": "This device's lanes go back to the open market; certifying again means applying again.",
+    "back": "Back",
+    "next": "Next"
   },
   "common": {
     "copy": "Copy",
@@ -1238,7 +1375,8 @@
       "missing": "No API key was sent.",
       "badPrefix": "That API key has the wrong format.",
       "unknown": "That API key is not recognised.",
-      "disabled": "That API key has been disabled."
+      "disabled": "That API key has been disabled.",
+      "badSegments": "Channel scope must include at least one of open market, certified or official."
     },
     "gateway": {
       "unknownDialect": "This endpoint does not accept requests at {{path}}.",
@@ -1249,7 +1387,9 @@
       "noSupply": "No provider is selling {{model}} right now.",
       "modelNotTraded": "{{model}} is not traded on this platform.",
       "laneUnverified": "This device's {{model}} lane has not passed model verification yet, so the market will not route to it. Run the verification and it will start selling.",
-      "priceAboveCap": "{{model}} is trading at {{ask}}% of list price, above your {{cap}}% ceiling. Wait for the price to come down, or raise the ceiling on the Buy page."
+      "priceAboveCap": "{{model}} is trading at {{ask}}% of list price, above your {{cap}}% ceiling. Wait for the price to come down, or raise the ceiling on the Buy page.",
+      "noSegmentInScope": "This request asks for a channel type this key is not allowed to buy {{model}} from. Widen the key's channel scope or change the request.",
+      "badSegmentsHeader": "The x-asale-segments header value \"{{value}}\" is not a channel type. Use open, certified or official, separated by commas. Nothing was bought."
     },
     "wallet": {
       "insufficientBalance": "Insufficient balance.",
@@ -1330,7 +1470,10 @@
       "disputeActionInvalid": "The action must be refund or reject.",
       "disputeNotPending": "Dispute {{id}} is not pending (status {{status}}).",
       "noRefundableSettlement": "Task {{task}} has no refundable settlement.",
-      "disputeRaceLost": "Dispute {{id}} was resolved by someone else just now."
+      "disputeRaceLost": "Dispute {{id}} was resolved by someone else just now.",
+      "badSplit": "The split price must be between {{min}}% and {{max}}% of list price.",
+      "badSegment": "A platform channel is either open market or official.",
+      "platformDeviceReserve": "A platform channel cannot be marked as a reserve device."
     },
     "daemon": {
       "unreachable": "Asale service is not running. Start the app again or check asaled.",
@@ -1408,6 +1551,14 @@
       "unknownTool": "That agent is not one this machine knows about.",
       "unknownMode": "That is not one of the three firewall modes.",
       "badPatch": "Firewall settings must be sent as an object."
+    },
+    "certification": {
+      "alreadyFiled": "This device already has a pending or approved certification.",
+      "badDecision": "Decision must be approve, reject or revoke.",
+      "alreadyDecided": "This application is no longer in a state that decision applies to. Refresh and check again.",
+      "consentRequired": "You need to agree to the environment information being collected before applying.",
+      "badReport": "The environment report is missing or malformed. Update the client and try again.",
+      "notEligible": "This device does not meet the certification requirements yet."
     }
   },
   "tray": {

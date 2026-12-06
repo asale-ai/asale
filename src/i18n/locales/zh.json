@@ -316,6 +316,17 @@
     "unitOfList": "（占原价）",
     "bandQuick": "快捷：",
     "bandHintFloor": "市场价低于原价的 {{lo}}% 时停售，回升至底价时恢复。",
+    "split": {
+      "legend": "分割价",
+      "openNote": "开放市场通道只能挂在分割价以下（这些模型的分割价为 {{split}}），认证订阅通道从分割价起挂单。",
+      "certifiedNote": "这台设备已通过认证：这些通道在认证订阅档出售，从分割价（{{split}}）起挂单，最高 99%。",
+      "cappedNote": "其中 {{n}} 个模型的底价不低于分割价，改按 {{eff}} 挂单，不会下架。设定值保留，分割价上调后自动恢复。",
+      "set": "设定",
+      "effective": "生效",
+      "effModels": "（{{total}} 个模型中的 {{n}} 个）",
+      "rowCapped": "设定 {{set}}% · 生效 {{eff}}%（分割价 {{split}}%）",
+      "rowSplit": "分割价 {{split}}%"
+    },
     "sellModelsLabel": "卖出的模型",
     "sellModelsAll": "全部 {{n}} 个模型",
     "sellModelsSome": "{{total}} 个中的 {{n}} 个",
@@ -437,12 +448,14 @@
     "openedFolder": "该配置文件尚未生成，已改为打开所在文件夹 {{path}}。",
     "reapply": "重新应用",
     "repaired": "{{tools}} 的配置曾被其他程序改动，已自动重新指向 Asale。重启该工具后生效。",
+    "rulesTitle": "买入规则",
+    "rulesDesc": "决定请求可以由哪些通道应答，以及最高按什么价格成交。Asale 的市场价是官方价的一个百分比，会随供给浮动。",
+    "scopeHintAll": "三档都可以应答。范围越窄，可用通道越少；官方直连为固定价，默认是官方价的 100%。只对本机的工具生效，在别处使用的 Key 按它自己的范围走。",
+    "scopeHint": "只有选中的档位会应答请求。范围越窄，可用通道越少，更容易遇到暂无供应；官方直连为固定价，默认是官方价的 100%。只对本机的工具生效，在别处使用的 Key 按它自己的范围走。",
     "maxPriceTitle": "最高买入价",
-    "maxPriceDesc": "Asale 的市场价是官方价的一个百分比，会随供给浮动。超过这里设定的上限，请求会被拒绝，而不是按你没同意过的价格成交。",
-    "maxPriceLabel": "上限（官方价的百分比）",
     "maxPriceSave": "保存",
     "maxPriceHint": "市场要价高于官方价的 {{pct}}% 时拒绝成交。只对本机的工具生效；在别处使用的 Key 按它自己的上限走，在「API Key」页设置。",
-    "maxPriceHintOff": "100% 就是官方价，市场价永远不会超过它，相当于不限制。调低它才会限制你实际支付的价格。"
+    "maxPriceHintOff": "留空时使用 API Key 的买入上限。"
   },
   "apikeys": {
     "title": "API 密钥",
@@ -525,10 +538,13 @@
     "sample": "示例",
     "sampleUsesRealKey": "示例中已填入你的真实密钥，请勿把这段代码分享出去。",
     "sampleUsesPlaceholder": "把占位符换成你的密钥，或点击上方某把密钥右侧的眼睛图标显示它。",
+    "colScope": "通道范围",
+    "scopeHint": "这把 Key 的请求可以由哪些档位的通道应答。范围越窄，可用通道越少；官方直连为固定价，默认是官方价的 100%。",
+    "scopeTip": "这把 Key 的请求可以由哪些档位的通道应答，点击可修改。",
     "colMaxRatio": "买入价上限",
     "maxRatioNone": "不限制",
-    "maxRatioTip": "这把 Key 最多按官方价的百分之多少买入，点击可修改。100% 就是官方价，市场价永远不会超过它，等于不限制。",
-    "maxRatioHint": "这把 Key 最多按官方价的百分之多少买入。100% 就是官方价，市场价永远不会超过它，等于不限制。",
+    "maxRatioTip": "最高买入价，以官方价的百分比表示。",
+    "maxRatioHint": "最高买入价，以官方价的百分比表示。",
     "colLimit": "额度",
     "limitNone": "不限额",
     "limitTip": "这把密钥最多花多少，花完就停止工作，点击可修改。钱仍从账户余额里扣——这只是防脚本跑飞的保险丝。",
@@ -1098,6 +1114,10 @@
     "daemonDesc": "本机守护进程，承载全部原生与服务器通信逻辑；桌面壳与浏览器都是它的前端。",
     "daemonVersion": "版本",
     "daemonData": "数据目录",
+    "buildChannel": "构建类型",
+    "buildChannelRelease": "正式版",
+    "buildChannelDev": "开发构建",
+    "buildHash": "可执行文件 SHA-256",
     "daemonUnreachable": "无法连接守护进程：{{msg}}",
     "shellOnlyNote": "开机自启与应用内更新由桌面壳提供；浏览器模式下请用系统工具（如 systemd）管理 asaled 服务。",
     "proxyTitle": "上游代理",
@@ -1150,6 +1170,123 @@
     "reinstallError": "无法启动安装程序：{{msg}}",
     "autoUpdateLabel": "自动更新",
     "autoUpdateDesc": "自动检查并安装可直接替换的更新。需要授权或安装失败时保留当前客户端，暂停该版本的自动重试，并提示你点击安装更新。"
+  },
+  "segment": {
+    "certifiedAndAbove": "认证订阅及以上",
+    "open": "开放市场",
+    "certified": "认证订阅",
+    "official": "官方直连",
+    "all": "全部通道",
+    "scope": "通道范围",
+    "openTip": "开放市场：默认档，卖家共享的通道，其中对话模型通道上架前都要过平台的基线验证。三档里价格最低。",
+    "certifiedTip": "认证订阅：卖家的订阅通道，所在设备通过了平台审核，并接受持续抽检。",
+    "officialTip": "官方直连：平台自己接入的官方 API（含 OpenRouter）。固定价，默认是官方价的 100%。",
+    "keepOne": "至少保留一项。"
+  },
+  "cert": {
+    "apply": "申请认证",
+    "entryPending": "认证审核中",
+    "entryTip": "认证针对这台设备：通过平台审核并接受持续抽检后，它的订阅通道在「认证订阅」档出售。",
+    "entryCertifiedTip": "这台设备已通过认证，订阅通道在「认证订阅」档出售。点击查看认证状态与审核备注。",
+    "title": "申请认证订阅",
+    "intro": "认证针对这台设备，不针对某个账号。通过平台审核后，这台设备上的订阅通道在「认证订阅」档出售，并接受平台的持续抽检；抽检不通过时认证可能被撤销。API Key 类账号和自定义通道不参与认证。",
+    "noDevice": "这台设备还没有在平台登记。登录并上线一次后再来申请。",
+    "step1Title": "申请条件",
+    "step2Title": "采集清单与授权",
+    "step3Title": "构建校验",
+    "step4Title": "提交并等待审核",
+    "step1Desc": "条件由平台设定，三项都达成才能继续。",
+    "step2Desc": "申请时会提交这台设备的环境信息。下面逐项列出每一项，以及它在本机的实际取值。",
+    "step3Desc": "尚未上线，这一步目前不需要做任何事。",
+    "step4Desc": "提交后由平台人工审核，结果显示在这里。",
+    "req": {
+      "device_age": "设备接入时长",
+      "sold": "成交记录",
+      "reputation": "信誉分"
+    },
+    "need": {
+      "device_age": "至少 {{n}} 天",
+      "sold": "至少 {{n}} 笔",
+      "reputation": "不低于 {{n}}"
+    },
+    "have": {
+      "device_age": "{{n}} 天",
+      "sold": "{{n}} 笔",
+      "soldCapped": "≥ {{n}} 笔",
+      "reputation": "{{n}}"
+    },
+    "met": "已达成",
+    "unmet": "未达成",
+    "notEligible": "还有条件未达成，暂时不能申请。达成后再回到这里。",
+    "collect": {
+      "os": {
+        "name": "操作系统",
+        "desc": "系统类型，例如 macos、windows、linux。"
+      },
+      "os_version": {
+        "name": "系统版本",
+        "desc": "操作系统的版本号。"
+      },
+      "arch": {
+        "name": "处理器架构",
+        "desc": "例如 aarch64、x86_64。"
+      },
+      "client_version": {
+        "name": "客户端版本",
+        "desc": "Asale 客户端的版本号。"
+      },
+      "build_channel": {
+        "name": "构建类型",
+        "desc": "这份客户端属于哪种构建：release 是正式发布版，dev 是开发构建。由客户端自己上报。"
+      },
+      "executable_sha256": {
+        "name": "可执行文件 SHA-256",
+        "desc": "正在运行的 Asale 服务程序（asaled）文件的哈希值。"
+      },
+      "proxy_env": {
+        "name": "代理设置",
+        "desc": "代理相关环境变量的取值，只保留主机和端口，不含用户名、密码和路径。"
+      },
+      "provider_base_urls": {
+        "name": "上游地址",
+        "desc": "已连接账号的请求发往哪里，按服务商列出；只保留协议和主机（含端口），不含路径、参数和密钥。"
+      }
+    },
+    "valueEmpty": "（空）",
+    "onlyThese": "环境报告就是以上 {{n}} 项，取值与这里显示的一致。申请同时会带上这台设备的设备 ID。",
+    "consent": "我已查看以上各项，同意把它们提交给 Asale 平台，用于认证审核。",
+    "componentNone": "运行时构建校验尚未上线，现在没有需要安装或操作的东西。",
+    "componentNoProof": "申请里只有上一步列出的环境报告，没有别的。这份报告是客户端对本机的自述，不附带任何构建证明。",
+    "componentReview": "审核结论以平台人工审核为准，通过后还会持续抽检。",
+    "componentAttested": "这份客户端为环境报告生成了构建证明，但申请暂时不会带上它。发出去的仍然只有上一步列出的那些内容。",
+    "submitNote": "提交后进入人工审核，审核期间可以随时撤回。出结果之前，这台设备的通道照常在开放市场出售。",
+    "submit": "提交申请",
+    "submitting": "提交中…",
+    "status": {
+      "pending": "审核中",
+      "approved": "已认证",
+      "rejected": "未通过",
+      "revoked": "已撤销",
+      "withdrawn": "已撤回"
+    },
+    "statusLine": {
+      "pending": "申请已提交，等待平台人工审核。出结果之前，这台设备的通道照常在开放市场出售。",
+      "approved": "这台设备已通过平台审核，它的订阅通道在「认证订阅」档出售。平台会持续抽检，抽检不通过时认证可能被撤销。",
+      "rejected": "这次申请没有通过审核。",
+      "revoked": "平台已撤销这台设备的认证。",
+      "withdrawn": "这份申请已撤回。"
+    },
+    "note": "审核备注",
+    "previous": "上一次申请的结果：{{status}}。",
+    "previousNote": "审核备注：{{note}}",
+    "submittedAt": "提交时间",
+    "reviewedAt": "审核时间",
+    "withdraw": "撤回申请",
+    "giveUp": "放弃认证",
+    "withdrawAsk": "确定撤回这份申请？",
+    "giveUpAsk": "放弃后，这台设备的通道回到开放市场；再要认证需重新申请。",
+    "back": "上一步",
+    "next": "下一步"
   },
   "common": {
     "copy": "复制",
@@ -1238,7 +1375,8 @@
       "missing": "请求缺少 API Key。",
       "badPrefix": "API Key 格式不正确。",
       "unknown": "API Key 不存在。",
-      "disabled": "API Key 已被停用。"
+      "disabled": "API Key 已被停用。",
+      "badSegments": "通道范围至少要选一项：开放市场、认证订阅或官方直连。"
     },
     "gateway": {
       "unknownDialect": "该接口不支持路径 {{path}}。",
@@ -1249,7 +1387,9 @@
       "noSupply": "当前没有卖家在售 {{model}}。",
       "modelNotTraded": "本平台不交易 {{model}}。",
       "laneUnverified": "本机的 {{model}} 通道还没通过模型验证，市场暂时不会把请求路由过来。跑一次验证就能开始出售。",
-      "priceAboveCap": "{{model}} 当前市价是官方价的 {{ask}}%，高于你设定的上限 {{cap}}%。可以等价格回落，或到「买 Token」页把上限调高。"
+      "priceAboveCap": "{{model}} 当前市价是官方价的 {{ask}}%，高于你设定的上限 {{cap}}%。可以等价格回落，或到「买 Token」页把上限调高。",
+      "noSegmentInScope": "这次请求指定的通道类型不在这把 Key 允许买入 {{model}} 的范围内。请放宽 Key 的通道范围，或修改请求。",
+      "badSegmentsHeader": "请求头 x-asale-segments 的值「{{value}}」不是有效的通道类型。可用的值是 open、certified、official，多个用逗号分隔。这次请求没有成交。"
     },
     "wallet": {
       "insufficientBalance": "余额不足。",
@@ -1330,7 +1470,10 @@
       "disputeActionInvalid": "操作必须是退款或驳回。",
       "disputeNotPending": "申诉 {{id}} 不在待处理状态（状态 {{status}}）。",
       "noRefundableSettlement": "任务 {{task}} 没有可退款的结算记录。",
-      "disputeRaceLost": "申诉 {{id}} 刚刚已被他人处理。"
+      "disputeRaceLost": "申诉 {{id}} 刚刚已被他人处理。",
+      "badSplit": "分割价必须在官方价的 {{min}}% 到 {{max}}% 之间。",
+      "badSegment": "平台通道只能设为开放市场或官方直连。",
+      "platformDeviceReserve": "平台通道不能设为备用设备。"
     },
     "daemon": {
       "unreachable": "Asale 服务未运行，请重新启动应用或检查 asaled。",
@@ -1408,6 +1551,14 @@
       "unknownTool": "这不是本机认识的智能体。",
       "unknownMode": "这不是防火墙的三种模式之一。",
       "badPatch": "防火墙设置必须以对象形式提交。"
+    },
+    "certification": {
+      "alreadyFiled": "这台设备已有待审核或已通过的认证。",
+      "badDecision": "审核结论只能是通过、拒绝或撤销。",
+      "alreadyDecided": "这份申请的状态已变化，不能再做这个操作。请刷新后再看。",
+      "consentRequired": "申请前需要先同意采集环境信息。",
+      "badReport": "环境信息缺失或格式不对。请更新客户端后重试。",
+      "notEligible": "这台设备还没有达到申请认证的条件。"
     }
   },
   "tray": {
