@@ -110,11 +110,9 @@ export function FeaturedPrices() {
 function Tick({ m }: { m: FeaturedModel }) {
   const { t } = useTranslation();
   const trend = trendOf(m.change_24h);
-  // What you pay as a share of the vendor's own rate — the inverse of the
-  // discount, and the only figure on the tile. Measured on output tokens, the
-  // price that dominates a real bill and the one the market board leads with,
-  // so every surface agrees on what "the price" of a model means.
-  const ofList = Math.max(0, Math.round((1 - m.discount) * 100));
+  const marketPct = Math.floor(m.ratio * 100 + 1e-6);
+  const base = m.offer_pct != null && m.offer_pct !== marketPct ? m.offer_pct : m.ratio * 100;
+  const ofList = Math.max(0, Math.ceil(base * (1 + (m.buyer_fee_bp ?? 0) / 10_000) - 1e-6));
 
   return (
     <div className="tk-tile">
@@ -125,7 +123,7 @@ function Tick({ m }: { m: FeaturedModel }) {
         {/* Unlabelled by design — the full sentence is the tile's title, and
             for a pointer-less reader every tile in the row is showing the same
             thing. */}
-        <span className="tk-pct mono tabular" title={t("dashboard.prices.ofList")}>{ofList}%</span>
+        <span className="tk-pct mono tabular" title={t(m.buyer_fee_bp ? "dashboard.prices.ofListWithFee" : "dashboard.prices.ofList")}>{ofList}%</span>
       </span>
     </div>
   );

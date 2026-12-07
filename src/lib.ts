@@ -366,11 +366,11 @@ export interface WithdrawLimits {
   /** Advisory floor shown in the UI — smaller deposits are still credited. */
   deposit_min: number;
   withdraw_min: number;
-  /** Flat fee carved out of the requested amount; the destination receives
-   *  `amount - withdraw_fee`. */
+  /** On-chain (gas) fee, live-quoted. Charged on top of the platform fee;
+   *  both come out of the requested amount. */
   withdraw_fee: number;
-  /** Proportional fee in basis points (1000 = 10%); the charged fee is
-   *  max(withdraw_fee, amount × bp / 10000). Absent on older servers. */
+  /** Platform fee in basis points (800 = 8%); the charged fee is
+   *  ceil(amount × bp / 10000) + withdraw_fee. Absent on older servers. */
   withdraw_fee_bp?: number;
   withdraw_max_single: number;
   withdraw_max_daily: number;

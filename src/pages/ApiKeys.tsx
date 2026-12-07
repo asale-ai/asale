@@ -511,8 +511,8 @@ function CreateForm({
           <div className="hint">{t("apikeys.expiryHint")}</div>
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
-          <label id="ak-scope-label">{t("apikeys.colScope")}</label>
-          <SegmentScope value={scope} onChange={onScope} labelledBy="ak-scope-label" />
+          <label>{t("apikeys.colScope")}</label>
+          <SegmentScope value={scope} onChange={onScope} />
           <div className="hint">{t("apikeys.scopeHint")}</div>
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
@@ -862,10 +862,9 @@ function MaxRatio({
 /** Which market tiers this key may buy from.
  *
  *  Shown as words — "all", or the tiers by name — and edited as the same three
- *  chips the creation form has. The selection commits when the pointer leaves
- *  the chips, not on each toggle: narrowing from three tiers to one passes
- *  through two, and saving the step in between would reload the row out from
- *  under the second click. Outside-press rather than blur, because a button in
+ *  slider the creation form has. The selection commits when the user clicks
+ *  outside the slider, so the user can finish choosing before the row reloads.
+ *  Outside-press rather than blur, because a button in
  *  the desktop webview does not take focus when it is clicked. */
 function Scope({
   row, busy, onSave,
@@ -877,7 +876,7 @@ function Scope({
     return picked.length ? picked : SEGMENTS;
   }, [row.segments]);
   const [draft, setDraft] = useState<Segment[]>(SEGMENTS);
-  const ref = useRef<HTMLSpanElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
   /** The listeners below are bound once per edit; they read the selection
    *  through this so a toggle does not have to rebind them. */
   const live = useRef(draft);
@@ -898,7 +897,10 @@ function Scope({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setEditing(false);
-      if (e.key === "Enter") { e.preventDefault(); commit(); }
+      if (e.key === "Enter" && !ref.current?.contains(e.target as Node)) {
+        e.preventDefault();
+        commit();
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -910,9 +912,9 @@ function Scope({
 
   if (editing) {
     return (
-      <span ref={ref} className="input-row">
+      <div ref={ref} style={{ width: "min(19rem, 100%)" }}>
         <SegmentScope value={draft} onChange={setDraft} />
-      </span>
+      </div>
     );
   }
 

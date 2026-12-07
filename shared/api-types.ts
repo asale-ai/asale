@@ -127,6 +127,10 @@ export interface MarketModel {
    *  same fact (`"text+image->video"`) and is what the board renders. */
   output_modalities?: string[];
   prices: MarketModelPrice[];
+  /** Buyer fee added to the base price, in basis points. */
+  buyer_fee_bp?: number;
+  /** Cheapest available lane’s base price, in whole percent of list. */
+  offer_pct?: number | null;
   /** Market price as a fraction of the vendor's list price, in [0.1, 1.0]. */
   ratio: number;
   /** `1 - ratio`, i.e. how far below list the model is trading. */
@@ -353,6 +357,10 @@ export interface FeaturedModel {
   model_id: string;
   provider: string;
   display_name: string;
+  /** Buyer fee added to the base price, in basis points. */
+  buyer_fee_bp?: number;
+  /** Cheapest available lane’s base price, in whole percent of list. */
+  offer_pct?: number | null;
   /** Market price as a fraction of list price, in [0.1, 1.0]. */
   ratio: number;
   /** `1 - ratio`. */

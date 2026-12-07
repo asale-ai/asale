@@ -820,8 +820,11 @@ function RailWithdraw({
   const addrValid = method.isAddress(to);
   const min = limits?.withdraw_min ?? 0;
   const feeBp = limits?.withdraw_fee_bp ?? 0;
-  /* max(gas floor, amount × rate) — the same rule the server charges. */
-  const fee = Math.max(limits?.withdraw_fee ?? 0, micros > 0 ? Math.ceil((micros * feeBp) / 10_000) : 0);
+  /* Platform fee (amount × rate, rounded up) plus the on-chain fee — the
+     same rule the server charges. */
+  const platformFee = micros > 0 ? Math.ceil((micros * feeBp) / 10_000) : 0;
+  const chainFee = Math.max(0, limits?.withdraw_fee ?? 0);
+  const fee = platformFee + chainFee;
   const maxSingle = limits?.withdraw_max_single ?? 0;
   const belowMin = micros > 0 && min > 0 && micros < min;
   const overSingle = maxSingle > 0 && micros > maxSingle;
@@ -898,10 +901,18 @@ function RailWithdraw({
         </div>
         {fee > 0 && (
           <>
-            <div className="wd-line">
-              <span>{t("wallet.sumFee")}{feeBp > 0 ? ` (${feeBp / 100}%)` : ""}</span>
-              <span className="mono tabular">−{fmtUsdt(fee)} USDT</span>
-            </div>
+            {platformFee > 0 && (
+              <div className="wd-line">
+                <span>{t("wallet.sumPlatformFee")}{feeBp > 0 ? ` (${feeBp / 100}%)` : ""}</span>
+                <span className="mono tabular">−{fmtUsdt(platformFee)} USDT</span>
+              </div>
+            )}
+            {chainFee > 0 && (
+              <div className="wd-line">
+                <span>{t("wallet.sumChainFee")}</span>
+                <span className="mono tabular">−{fmtUsdt(chainFee)} USDT</span>
+              </div>
+            )}
             {/* The fee is deducted from the amount above, so state the arriving
                 figure rather than letting the user find it on the explorer. */}
             <div className="wd-line strong">

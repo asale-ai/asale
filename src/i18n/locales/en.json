@@ -56,7 +56,8 @@
     "earnedToday": "+{{amount}} USDT sold today",
     "goConnect": "Connect an account",
     "prices": {
-      "ofList": "of list price"
+      "ofList": "of list price",
+      "ofListWithFee": "of list price, incl. buyer fee"
     },
     "map": {
       "title": "The network around you",
@@ -319,7 +320,7 @@
     "split": {
       "legend": "split price",
       "openNote": "Open-market lanes can only be listed below the split price ({{split}} for these models); certified lanes are listed from the split price up.",
-      "certifiedNote": "This device is certified: these lanes sell in the Certified tier, listed from the split price ({{split}}) up to 99%.",
+      "certifiedNote": "This device is certified: these lanes sell in the Certified tier, listed from the split price ({{split}}) up to 100%.",
       "cappedNote": "On {{n}} of these models the floor is at or above the split price, so the listing is at {{eff}} instead — nothing is taken off sale. Your setting is kept and applies again once the split price is raised.",
       "set": "Set",
       "effective": "Effective",
@@ -440,6 +441,7 @@
     "refresh": "Refresh",
     "pickModelsFor": "{{tool}} · models to buy",
     "priceMeta": "{{in}} in / {{out}} out per M",
+    "priceMetaWithFee": "{{in}} in / {{out}} out per M, incl. buyer fee",
     "contextMeta": "{{n}} context",
     "noSupply": "No supply",
     "configPaths": "Config",
@@ -450,8 +452,7 @@
     "repaired": "{{tools}}: the config had been changed by something else and was pointed back at Asale. Restart the tool for it to take effect.",
     "rulesTitle": "Buying rules",
     "rulesDesc": "Which channels may answer your requests, and the most you will pay. Asale prices every model as a percentage of the vendor's list price, and that percentage moves with supply.",
-    "scopeHintAll": "All three tiers may answer. The narrower the scope, the fewer lanes there are to serve you; Official API is a fixed price, 100% of list price by default. Applies to the tools on this machine; a key used from somewhere else carries its own scope.",
-    "scopeHint": "Only the selected tiers answer your requests. The narrower the scope, the fewer lanes there are to serve you, and the more often there is no supply; Official API is a fixed price, 100% of list price by default. Applies to the tools on this machine; a key used from somewhere else carries its own scope.",
+    "scopeHint": "Choose the lowest tier to include. Higher tiers are included automatically, within the API key’s scope. This applies to tools on this machine.",
     "maxPriceTitle": "Highest price to buy at",
     "maxPriceSave": "Save",
     "maxPriceHint": "Requests are refused when the market is asking more than {{pct}}% of list price. Applies to the tools on this machine; a key used from somewhere else carries its own ceiling, set on the API keys page.",
@@ -539,12 +540,12 @@
     "sampleUsesRealKey": "This sample carries a real key of yours. Do not share the snippet.",
     "sampleUsesPlaceholder": "Replace the placeholder with one of your keys, or reveal a key above with its eye button.",
     "colScope": "Channel scope",
-    "scopeHint": "Which tiers may answer requests made with this key. The narrower the scope, the fewer lanes there are to serve it; Official API is a fixed price, 100% of list price by default.",
-    "scopeTip": "Which tiers may answer requests made with this key. Click to change.",
+    "scopeHint": "Choose the lowest tier to include. Higher tiers are included automatically.",
+    "scopeTip": "Click to choose the lowest tier. Higher tiers are included automatically.",
     "colMaxRatio": "Price cap",
     "maxRatioNone": "No cap",
-    "maxRatioTip": "Maximum price as a percentage of the vendor’s list price.",
-    "maxRatioHint": "Maximum price as a percentage of the vendor’s list price.",
+    "maxRatioTip": "Maximum base price as a percentage of the vendor’s list price. The buyer fee is charged on top.",
+    "maxRatioHint": "Maximum base price as a percentage of the vendor’s list price. The buyer fee is charged on top.",
     "colLimit": "Limit",
     "limitNone": "No limit",
     "limitTip": "The most this key may spend before it stops working. Click to change. Your balance still pays — this is a fuse against a runaway script.",
@@ -649,6 +650,8 @@
     "factMaxDaily": "Per day",
     "addressHint": "Double-check the address and the network — on-chain transfers cannot be reversed.",
     "sumAmount": "Amount",
+    "sumPlatformFee": "Platform fee",
+    "sumChainFee": "Network fee",
     "sumFee": "Network fee",
     "sumNet": "You receive",
     "sumNetwork": "Network",
@@ -1172,7 +1175,6 @@
     "autoUpdateDesc": "Automatically checks and installs updates that can be applied directly. If authorization is needed or installation fails, the current client stays available and automatic retries for that release pause. Click Install update to retry."
   },
   "segment": {
-    "certifiedAndAbove": "Certified and above",
     "open": "Open market",
     "certified": "Certified",
     "official": "Official API",
@@ -1180,8 +1182,7 @@
     "scope": "Channel scope",
     "openTip": "Open market: the default tier — lanes shared by sellers. Chat-model lanes pass the platform's baseline verification before they are listed. The lowest-priced of the three.",
     "certifiedTip": "Certified: a seller's subscription lane on a device that passed platform review and is spot-checked on an ongoing basis.",
-    "officialTip": "Official API: the vendor's API as connected by the platform itself (including through OpenRouter). Fixed price, 100% of list price by default.",
-    "keepOne": "At least one has to stay selected."
+    "officialTip": "Official API: the vendor's API as connected by the platform itself (including through OpenRouter). Fixed price, 100% of list price by default."
   },
   "cert": {
     "apply": "Apply for certification",

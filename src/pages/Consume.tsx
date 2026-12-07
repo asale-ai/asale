@@ -45,13 +45,24 @@ function toOptions(
     .map((m) => {
       const input = priceOf(m, "input");
       const output = priceOf(m, "output");
+      const effectivePrice = (price: MarketModel["prices"][number]) => {
+        const marketPct = Math.floor(m.ratio * 100 + 1e-6);
+        const base = m.offer_pct != null && m.offer_pct !== marketPct
+          ? Math.max(price.ref_price > 0 ? 1 : 0, Math.round(price.ref_price * m.offer_pct / 100))
+          : price.market_price;
+        return base + Math.round(base * (m.buyer_fee_bp ?? 0) / 10_000);
+      };
       const bits: string[] = [];
-      if (input && output) bits.push(t("consume.priceMeta", { in: usd(input.market_price), out: usd(output.market_price) }));
+      if (input && output) {
+        bits.push(t(m.buyer_fee_bp ? "consume.priceMetaWithFee" : "consume.priceMeta", {
+          in: usd(effectivePrice(input)), out: usd(effectivePrice(output)),
+        }));
+      }
       if (m.context_length > 0) bits.push(t("consume.contextMeta", { n: fmtContext(m.context_length) }));
       // Discount is only meaningful when the market really undercuts the list
       // price; the pricing loop reprices continuously, so this moves around.
-      const off = input && input.ref_price > input.market_price
-        ? Math.round((1 - input.market_price / input.ref_price) * 100)
+      const off = input && input.ref_price > 0
+        ? Math.round((1 - effectivePrice(input) / input.ref_price) * 100)
         : 0;
       return {
         id: m.model,
@@ -342,15 +353,14 @@ export function Consume() {
         desc={t("consume.rulesDesc")}
       >
         <div className="field">
-          <label id="buy-segments-label">{t("segment.scope")}</label>
+          <label>{t("segment.scope")}</label>
           <SegmentScope
             value={scope}
             onChange={saveScope}
             disabled={!inTauri || savingScope}
-            labelledBy="buy-segments-label"
           />
           <div className="acct-sub-label after">
-            {scope.length === SEGMENTS.length ? t("consume.scopeHintAll") : t("consume.scopeHint")}
+            {t("consume.scopeHint")}
           </div>
         </div>
         <div className="field">

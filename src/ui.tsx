@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { IconCopy, IconCheck, IconAlert, IconChevronDown, IconShield } from "./icons";
 import { brandGlyph } from "./brand-marks";
 import { SEGMENTS, type Segment } from "./lib";
+import { SegmentScopeSlider } from "./components/SegmentScopeSlider";
 
 /* Copy-to-clipboard hook: returns [copied, copy]. */
 export function useCopy(resetMs = 1600): [boolean, (text: string) => void] {
@@ -343,47 +344,23 @@ export function SegmentBadge({ segment, tiny = false }: { segment?: string | nul
   );
 }
 
-/* Which tiers a buyer will take, as three chips. `value` is always the explicit
-   selection — all three when nothing narrows it — and the last chip standing
-   cannot be switched off: a scope with no tier in it is not a narrower market,
-   it is no market. */
 export function SegmentScope({
-  value, onChange, disabled = false, labelledBy,
+  value, onChange, disabled,
 }: {
   value: Segment[];
   onChange: (next: Segment[]) => void;
   disabled?: boolean;
-  labelledBy?: string;
 }) {
   const { t } = useTranslation();
   return (
-    <div className="band-presets" role="group" aria-labelledby={labelledBy}>
-      {SEGMENTS.map((s) => {
-        const on = value.includes(s);
-        const last = on && value.length === 1;
-        return (
-          <button
-            key={s}
-            type="button"
-            role="checkbox"
-            aria-checked={on}
-            className={`chip${on ? " on" : ""}`}
-            disabled={disabled}
-            title={last ? t("segment.keepOne") : t(`segment.${s}Tip`)}
-            onClick={() => {
-              if (last) return;
-              onChange(SEGMENTS.filter((x) => (x === s ? !on : value.includes(x))));
-            }}
-          >
-            {on && <IconCheck />}
-            {t(`segment.${s}`)}
-          </button>
-        );
-      })}
-      <button type="button" className="chip" disabled={disabled} onClick={() => onChange(["certified", "official"])}>
-        {t("segment.certifiedAndAbove")}
-      </button>
-    </div>
+    <SegmentScopeSlider
+      tiers={SEGMENTS}
+      value={value}
+      onChange={onChange}
+      label={t("segment.scope")}
+      name={(tier) => t("segment." + tier)}
+      disabled={disabled}
+    />
   );
 }
 

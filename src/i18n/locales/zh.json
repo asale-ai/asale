@@ -56,7 +56,8 @@
     "earnedToday": "今日卖出 +{{amount}} USDT",
     "goConnect": "去连接账号",
     "prices": {
-      "ofList": "占厂商原价"
+      "ofList": "占厂商原价",
+      "ofListWithFee": "含买家手续费，占厂商原价"
     },
     "map": {
       "title": "你所在的网络",
@@ -319,7 +320,7 @@
     "split": {
       "legend": "分割价",
       "openNote": "开放市场通道只能挂在分割价以下（这些模型的分割价为 {{split}}），平台认证通道从分割价起挂单。",
-      "certifiedNote": "这台设备已通过认证：这些通道在平台认证档出售，从分割价（{{split}}）起挂单，最高 99%。",
+      "certifiedNote": "这台设备已通过认证：这些通道在平台认证档出售，从分割价（{{split}}）起挂单，最高 100%。",
       "cappedNote": "其中 {{n}} 个模型的底价不低于分割价，改按 {{eff}} 挂单，不会下架。设定值保留，分割价上调后自动恢复。",
       "set": "设定",
       "effective": "生效",
@@ -440,6 +441,7 @@
     "refresh": "刷新",
     "pickModelsFor": "{{tool}} · 选择买入的模型",
     "priceMeta": "入 {{in}} / 出 {{out}} 每百万",
+    "priceMetaWithFee": "入 {{in}} / 出 {{out}} 每百万，含买家手续费",
     "contextMeta": "{{n}} 上下文",
     "noSupply": "暂无供应",
     "configPaths": "配置文件",
@@ -450,8 +452,7 @@
     "repaired": "{{tools}} 的配置曾被其他程序改动，已自动重新指向 Asale。重启该工具后生效。",
     "rulesTitle": "买入规则",
     "rulesDesc": "决定请求可以由哪些通道应答，以及最高按什么价格成交。Asale 的市场价是官方价的一个百分比，会随供给浮动。",
-    "scopeHintAll": "三档都可以应答。范围越窄，可用通道越少；官方直连为固定价，默认是官方价的 100%。只对本机的工具生效，在别处使用的 Key 按它自己的范围走。",
-    "scopeHint": "只有选中的档位会应答请求。范围越窄，可用通道越少，更容易遇到暂无供应；官方直连为固定价，默认是官方价的 100%。只对本机的工具生效，在别处使用的 Key 按它自己的范围走。",
+    "scopeHint": "选择最低档位，自动包含更高档位。该设置仅适用于本机工具，且受 API 密钥的通道范围限制。",
     "maxPriceTitle": "最高买入价",
     "maxPriceSave": "保存",
     "maxPriceHint": "市场要价高于官方价的 {{pct}}% 时拒绝成交。只对本机的工具生效；在别处使用的 Key 按它自己的上限走，在「API Key」页设置。",
@@ -539,12 +540,12 @@
     "sampleUsesRealKey": "示例中已填入你的真实密钥，请勿把这段代码分享出去。",
     "sampleUsesPlaceholder": "把占位符换成你的密钥，或点击上方某把密钥右侧的眼睛图标显示它。",
     "colScope": "通道范围",
-    "scopeHint": "这把 Key 的请求可以由哪些档位的通道应答。范围越窄，可用通道越少；官方直连为固定价，默认是官方价的 100%。",
-    "scopeTip": "这把 Key 的请求可以由哪些档位的通道应答，点击可修改。",
+    "scopeHint": "选择最低档位，自动包含更高档位。",
+    "scopeTip": "点击选择最低档位，自动包含更高档位。",
     "colMaxRatio": "买入价上限",
     "maxRatioNone": "不限制",
-    "maxRatioTip": "最高买入价，以官方价的百分比表示。",
-    "maxRatioHint": "最高买入价，以官方价的百分比表示。",
+    "maxRatioTip": "最高买入基价，以厂商参考价的百分比表示，另计买家手续费。",
+    "maxRatioHint": "最高买入基价，以厂商参考价的百分比表示，另计买家手续费。",
     "colLimit": "额度",
     "limitNone": "不限额",
     "limitTip": "这把密钥最多花多少，花完就停止工作，点击可修改。钱仍从账户余额里扣——这只是防脚本跑飞的保险丝。",
@@ -649,6 +650,8 @@
     "factMaxDaily": "每日上限",
     "addressHint": "请再次核对地址与网络——链上转账无法撤销。",
     "sumAmount": "提现金额",
+    "sumPlatformFee": "平台手续费",
+    "sumChainFee": "链上手续费",
     "sumFee": "手续费",
     "sumNet": "实际到账",
     "sumNetwork": "网络",
@@ -1172,7 +1175,6 @@
     "autoUpdateDesc": "自动检查并安装可直接替换的更新。需要授权或安装失败时保留当前客户端，暂停该版本的自动重试，并提示你点击安装更新。"
   },
   "segment": {
-    "certifiedAndAbove": "平台认证及以上",
     "open": "开放市场",
     "certified": "平台认证",
     "official": "官方直连",
@@ -1180,8 +1182,7 @@
     "scope": "通道范围",
     "openTip": "开放市场：默认档，卖家共享的通道，其中对话模型通道上架前都要过平台的基线验证。三档里价格最低。",
     "certifiedTip": "平台认证：卖家的订阅通道，所在设备通过了平台审核，并接受持续抽检。",
-    "officialTip": "官方直连：平台自己接入的官方 API（含 OpenRouter）。固定价，默认是官方价的 100%。",
-    "keepOne": "至少保留一项。"
+    "officialTip": "官方直连：平台自己接入的官方 API（含 OpenRouter）。固定价，默认是官方价的 100%。"
   },
   "cert": {
     "apply": "申请认证",

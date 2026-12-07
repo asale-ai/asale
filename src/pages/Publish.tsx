@@ -236,8 +236,8 @@ const shortSource = (s: string) =>
  *  market is allowed to go. */
 const RATIO_MIN = 5;
 const RATIO_MAX = 100;
-/** The highest a certified lane lists at; 100% and up is the official tier's. */
-const CERTIFIED_MAX = 99;
+/** Maximum third-party base price, as a percentage of the vendor reference. */
+const MARKET_TRADE_MAX = 100;
 const RATIO_DEFAULT = 10;
 const clampRatio = (n: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, n));
 /** The floor in force for an account. Unset — null, or the 0 a row written
@@ -273,11 +273,11 @@ const certifiable = (provider: string) => {
   return kind === "oauth" || kind === "device_flow";
 };
 const effectiveFloor = (floor: number, split: number | null | undefined, certified: boolean) => {
-  if (split == null) return floor;
+  if (split == null) return Math.min(MARKET_TRADE_MAX, floor);
   // A certified lane lists from the split up, never below it — the mirror of
   // the open market's cap, and the same arithmetic the server does.
-  if (certified) return Math.min(CERTIFIED_MAX, Math.max(floor, split));
-  return floor >= split ? Math.max(RATIO_MIN, split - 1) : floor;
+  if (certified) return Math.min(MARKET_TRADE_MAX, Math.max(floor, split));
+  return Math.min(floor, Math.max(RATIO_MIN, Math.min(MARKET_TRADE_MAX, split) - 1));
 };
 
 /** Floors worth one click. */
