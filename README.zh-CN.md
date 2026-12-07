@@ -5,9 +5,7 @@
 # Asale 客户端
 
 [![publish](https://img.shields.io/github/actions/workflow/status/asale-ai/asale/release.yml?label=publish&logo=github&style=flat-square)](https://github.com/asale-ai/asale/actions/workflows/release.yml)
-[![release](https://img.shields.io/github/v/release/asale-ai/asale?include_prereleases&label=release&style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![downloads](https://img.shields.io/github/downloads/asale-ai/asale/total?style=flat-square&color=brightgreen)](https://github.com/asale-ai/asale/releases)
+[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://asale.ai/download)
 [![commit activity](https://img.shields.io/github/commit-activity/m/asale-ai/asale?style=flat-square)](https://github.com/asale-ai/asale/commits/main)
 [![license](https://img.shields.io/github/license/asale-ai/asale?style=flat-square)](LICENSE)
 
@@ -98,8 +96,6 @@ Claude Pro / Max · ChatGPT / Codex · Google Gemini · Kimi · xAI Grok
 
 ## 下载与安装
 
-[![最新版本](https://img.shields.io/github/v/release/asale-ai/asale?label=%E6%9C%80%E6%96%B0%E7%89%88&color=2f7d4f)](https://github.com/asale-ai/asale/releases/latest)
-
 免费。一行命令装完——桌面应用，外加 `asale` 命令行：
 
 ```sh
@@ -132,7 +128,7 @@ irm https://asale.ai/dl/install.ps1 | iex
 </details>
 
 <sup>上面刻意没有版本号：每个链接都在你点击的那一刻去解析最新的
-[GitHub release](https://github.com/asale-ai/asale/releases)，所以这里永远不会过期。
+[asale.ai](https://asale.ai/download) 上发布的版本，所以这里永远不会过期。
 该版本没构建的平台会跳回下载区 —— Windows / Linux 版需要在对应系统上构建
 （Tauri 不能跨系统打包），见[开发文档 · 打包](docs/DEVELOPMENT.zh-CN.md#打包)。</sup>
 
@@ -210,13 +206,18 @@ ssh user@你的服务器 'asale url'
 - **全链路加密与签名。** 每一跳都在 TLS 1.2/1.3 信道内；设备用 Ed25519 身份签握手，
   每次派单都验签；客户端**拒绝任何明文远程地址**（非 loopback 必须 https/wss）。
 - **不擅自采集。** 上报字段只有随机 UUID 设备 ID、版本、系统名与心跳；
-  不采硬件指纹、不做 IP 定位，用量统计不出本机。
+  不采硬件指纹、不做 IP 定位，用量统计不出本机。唯一的例外需要你主动发起：申请卖家认证时
+  会提交一份 8 项的环境报告，提交前逐项展示，勾选同意后才发送（[清单](https://asale.ai/zh/docs/privacy)）。
 - **凭证不出本机。** 订阅凭证存在 OS keychain 与 `~/.asale/auths`，服务端只拿到引用。
 
 > **透明声明：** 请求最终由另一位用户的客户端代发给上游，正文那一刻对该客户端可见。
 > 我们不做、也无法做端到端加密，**请勿传输机密信息**。
 
-客户端源码就在本仓库，上面每一条都可以自己核对。
+客户端源码就在本仓库，上面每一条都可以自己核对。唯一的例外是 Claude 订阅请求所用的 Claude Code
+伪装：它是一个单独签名的 WebAssembly 模块，不开源；运行在不提供任何导入的解释器里（没有网络、文件、
+时钟），只看得到交给它的那一个请求（[core/src/cloak.rs](core/src/cloak.rs)、[cloak-host](cloak-host)）。
+检测与计量工具 [llm-verify](https://crates.io/crates/llm-verify)、[token-meter](https://crates.io/crates/token-meter)
+同样开源。
 
 ---
 

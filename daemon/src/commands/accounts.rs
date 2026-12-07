@@ -79,6 +79,25 @@ pub async fn import_cli_all(state: &AppState) -> R<Value> {
     Ok(json!({"imported": imported, "warnings": warnings, "skipped": skipped, "errors": errors}))
 }
 
+/// The ChatGPT plan named by the Codex access token asale itself holds for
+/// this account. Codex tokens carry it as a claim; other providers' do not.
+fn held_codex_plan(provider: &str, account_id: &str) -> Option<String> {
+    if provider != "codex" {
+        return None;
+    }
+    let token = keychain::get(&keychain::token_ref(provider, account_id)).ok().flatten()?;
+    codex_token_plan(&token)
+}
+
+fn codex_token_plan(token: &str) -> Option<String> {
+    cli_import::jwt_claims(token)?
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_plan_type")?
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
 /// Accounts of `provider` whose credential asale holds exclusively — its own
 /// browser login or a pasted key — rather than a copy of a local CLI's.
 async fn exclusively_held_accounts(state: &AppState, provider: &str) -> std::collections::HashSet<String> {
@@ -239,18 +258,30 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
                     .map_err(err)?;
             }
         }
-        if let Some(plan) = &cred.plan {
-            let _ = state.store.set_setting(&format!("plan:{provider}:{account_id}"), plan).await;
-        }
-        // Codex's upstream refuses the bearer without the account id that goes
-        // with it; carrying it out of auth.json here is what keeps a re-import
-        // (or a first import) from producing an account that 401s on its first
-        // sale and is then marked as needing a fresh login.
-        if let Some(up) = &cred.upstream_account_id {
-            let _ = state
-                .store
-                .set_setting(&publisher::upstream_acct_key(&provider, &account_id), up)
-                .await;
+        // The plan and upstream account id describe the *credential*, so they
+        // follow it: an exclusively held account kept its own token above, and
+        // the CLI's copy — often an older login, e.g. a free-tier token from
+        // before the upgrade — must not relabel it. Doing so made a prolite
+        // OAuth login show (and gate its entitlements) as free after every
+        // restart.
+        if !exclusive {
+            if let Some(plan) = &cred.plan {
+                let _ = state.store.set_setting(&format!("plan:{provider}:{account_id}"), plan).await;
+            }
+            // Codex's upstream refuses the bearer without the account id that
+            // goes with it; carrying it out of auth.json here is what keeps a
+            // re-import (or a first import) from producing an account that 401s
+            // on its first sale and is then marked as needing a fresh login.
+            if let Some(up) = &cred.upstream_account_id {
+                let _ = state
+                    .store
+                    .set_setting(&publisher::upstream_acct_key(&provider, &account_id), up)
+                    .await;
+            }
+        } else if let Some(plan) = held_codex_plan(&provider, &account_id) {
+            // Heal rows an older build relabelled from the CLI's copy: the
+            // plan asale's own Codex token names is the one that is true.
+            let _ = state.store.set_setting(&format!("plan:{provider}:{account_id}"), &plan).await;
         }
         // origin=import: this credential is a *copy* of one the locally installed
         // CLI is also using. asale never writes back to the CLI's own store, but
@@ -258,8 +289,30 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
         // rotate the other out — surfaced in the UI as a warning on the sell
         // switch. The chosen source leads the list; the rest are the other
         // stores that hold this same account.
-        let mut sources: Vec<&str> = vec![acct.source.as_str()];
-        sources.extend(acct.sources.iter().map(String::as_str).filter(|s| *s != acct.source));
+        // An exclusively held account keeps naming the credential asale
+        // actually holds first (`oauth`/`api_key`); the CLI stores follow as
+        // "also found here", never as the one in use.
+        let mut owned: Vec<String> = Vec::new();
+        if exclusive {
+            let own = state
+                .store
+                .list_tools()
+                .await
+                .ok()
+                .and_then(|ts| ts.into_iter().find(|t| t.provider == provider && t.account_id == account_id))
+                .and_then(|t| t.source)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "oauth".to_string());
+            owned.push(own);
+        }
+        owned.push(acct.source.clone());
+        owned.extend(acct.sources.iter().cloned());
+        let mut sources: Vec<&str> = Vec::with_capacity(owned.len());
+        for s in &owned {
+            if !sources.contains(&s.as_str()) {
+                sources.push(s.as_str());
+            }
+        }
         state
             .store
             .upsert_tool(&provider, &account_id, &keychain::token_ref(&provider, &account_id), &sources, "import")
@@ -268,7 +321,7 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
         // C1: a store holds one login at a time. Whoever else still lists one
         // of these paths was found there *before* the user switched logins, and
         // the refresh write-back must stop following that row to this file.
-        for s in &sources {
+        for s in sources.iter().filter(|s| !matches!(**s, "oauth" | "api_key")) {
             let _ = state.store.detach_source_from_others(&provider, &account_id, s).await;
         }
 
@@ -581,7 +634,17 @@ pub async fn list_lanes(state: &AppState) -> R<Value> {
         let pool = state.pool.lock().map_err(|_| "pool lock poisoned".to_string())?;
         pool.lane_views(now_secs())
     };
-    Ok(json!({ "lanes": views }))
+    // The split price is the market's, not the lane's, so it is attached here
+    // rather than carried through the pool: the pool decides what to sell and
+    // must not grow a field that looks like it takes part in that. `null`
+    // means the model has no split (or none has been read yet).
+    let splits = publisher::split_prices(&state.store).await;
+    let mut lanes = serde_json::to_value(&views).map_err(err)?;
+    for lane in lanes.as_array_mut().into_iter().flatten() {
+        let split = lane["model"].as_str().and_then(|m| splits.get(m)).copied();
+        lane["split_pct"] = json!(split);
+    }
+    Ok(json!({ "lanes": lanes }))
 }
 
 /// Resume selling a lane the operator was asked to fix.
@@ -1378,6 +1441,20 @@ pub async fn remove_account(state: &AppState, provider: String, account_id: Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_plan_comes_from_the_held_tokens_claim() {
+        use base64::Engine;
+        let enc = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+        let jwt = |claims: serde_json::Value| format!("{}.{}.sig", enc(json!({"alg": "none"})), enc(claims));
+        let prolite = jwt(json!({"https://api.openai.com/auth": {"chatgpt_plan_type": "prolite"}}));
+        assert_eq!(codex_token_plan(&prolite).as_deref(), Some("prolite"));
+        assert_eq!(codex_token_plan(&jwt(json!({"sub": "x"}))), None, "no claim, no plan");
+        let blank = jwt(json!({"https://api.openai.com/auth": {"chatgpt_plan_type": ""}}));
+        assert_eq!(codex_token_plan(&blank), None);
+        assert_eq!(codex_token_plan("not-a-jwt"), None);
+        assert_eq!(held_codex_plan("claude", "a@b"), None, "only Codex tokens name a plan");
+    }
 
     /// C7: a key in the clear only ever goes to this machine or the LAN.
     #[test]

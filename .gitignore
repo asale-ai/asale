@@ -15,10 +15,10 @@ src-tauri/gen/schemas/
 .env.*
 !.env.package.example
 *.pem
-# Tauri updater signing key. The private half never goes in — with it anyone can
-# sign a "legitimate" update. The .pub half is fine (it is already embedded in
-# src-tauri/tauri.conf.json).
-asale-updater.key
+# The retired Tauri updater signing key, should a copy still be lying around.
+# Updates are no longer signed with it (the in-app updater is gone); it is kept
+# out of the repository all the same.
+asale-updater.key*
 
 # Logs
 *.log

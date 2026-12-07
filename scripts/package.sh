@@ -158,6 +158,9 @@ build_linux_cli() {
 # ---------------------------------------------------------------- 打包参数
 [[ -f "$ENV_FILE" ]] || die "缺少 ${ENV_FILE}：cp .env.package.example $ENV_FILE 后填值"
 set -a; . "./$ENV_FILE"; set +a
+# 编译期写进二进制的构建标识：打包脚本出的就是 release，别的方式编出来的一律
+# 是 dev。它只是客户端的自述（卖家认证的环境报告里会带上），不是任何证明。
+export ASALE_BUILD_CHANNEL="${ASALE_BUILD_CHANNEL:-release}"
 
 [[ -n "${ASALE_QUOTA_PUBKEY:-}" ]] || die "ASALE_QUOTA_PUBKEY 为空（见 ${ENV_FILE}）。
    没有它，打出来的客户端会拒绝上市卖出 —— 无法验证网关授权，就等于把自己的
@@ -247,6 +250,7 @@ echo "    ASALE_SERVER_API=$ASALE_SERVER_API"
 echo "    ASALE_GATEWAY_API=$ASALE_GATEWAY_API"
 echo "    ASALE_GATEWAY_WS=$ASALE_GATEWAY_WS"
 echo "    ASALE_QUOTA_PUBKEY=${ASALE_QUOTA_PUBKEY:0:16}…"
+echo "    ASALE_BUILD_CHANNEL=$ASALE_BUILD_CHANNEL"
 
 if [[ $BUILD_APP == 1 && "$os" == Linux ]]; then
   # The Debian package includes a protected updater worker. Build it before

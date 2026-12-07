@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getVersion } from "@tauri-apps/api/app";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { apiBase, daemonToken, invoke, realTauri } from "../lib";
+import { apiBase, daemonToken, invoke, realTauri, type BuildIdentity } from "../lib";
 import { openExternal, shell } from "../shell";
 import { checkForUpdate, loadUpdatePreferences, setAutoUpdate, useInstaller, useUpdateState } from "../lib/updates";
 import { UpdateDialog } from "../components/UpdateDialog";
@@ -58,6 +58,9 @@ export function Settings() {
   const [version, setVersion] = useState("");
   const [daemon, setDaemon] = useState<DaemonInfo | null>(null);
   const [daemonErr, setDaemonErr] = useState("");
+  /** Which build this is. Absent on a daemon that predates the command, in
+   *  which case the two facts are simply not shown. */
+  const [build, setBuild] = useState<BuildIdentity | null>(null);
 
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -90,6 +93,7 @@ export function Settings() {
     invoke<DaemonInfo>("daemon_info")
       .then((d) => { setDaemon(d); if (!realTauri) setVersion(d.version); setDaemonErr(""); })
       .catch((e) => setDaemonErr(errText(e)));
+    invoke<BuildIdentity>("build_identity").then(setBuild).catch(() => {});
     invoke<ProxySettings>("proxy_settings").then(applyProxy).catch((e) => setProxyErr(errText(e)));
 
     // The URL that opens this daemon in a browser. In the shell the token comes
@@ -233,6 +237,20 @@ export function Settings() {
           <FactGrid facts={[
             { k: t("settings.daemonVersion"), v: <span className="mono">{daemon.name} v{daemon.version}</span> },
             { k: t("settings.daemonData"), v: <span className="mono" title={daemon.data_dir}>{daemon.data_dir}</span> },
+            ...(build ? [
+              {
+                k: t("settings.buildChannel"),
+                v: build.build_channel === "release" ? t("settings.buildChannelRelease")
+                  : build.build_channel === "dev" ? t("settings.buildChannelDev")
+                  : <span className="mono">{build.build_channel}</span>,
+              },
+              {
+                k: t("settings.buildHash"),
+                v: build.executable_sha256
+                  ? <span className="mono" title={build.executable_sha256}>{build.executable_sha256.slice(0, 16)}…</span>
+                  : "—",
+              },
+            ] : []),
           ]} />
         ) : daemonErr ? (
           <Err>{t("settings.daemonUnreachable", { msg: daemonErr })}</Err>

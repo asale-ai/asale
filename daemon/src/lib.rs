@@ -256,6 +256,12 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     }
     publisher::rebuild_pool(&app_state.store, &app_state.pool).await;
 
+    // The Claude Code fingerprint is a signed module, not code in this repo:
+    // load the best one on disk before the publisher declares anything (Claude
+    // subscription lanes are only offered with one), then keep it current.
+    asale_client_core::cloak::init(std::path::Path::new(&state::data_dir()));
+    asale_client_core::cloak::spawn_refresh_loop();
+
     // Is this build still allowed to trade at all? Asked on its own slow clock
     // rather than waited for here — the answer gates a dialog, not the daemon,
     // and a machine that is offline must still start (see `version_gate`).

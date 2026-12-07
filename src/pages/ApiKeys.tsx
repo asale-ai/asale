@@ -24,7 +24,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { invoke, type ApiKeyListResp, type ApiKeyRow } from "../lib";
+import { invoke, SEGMENTS, normalizeSegments, type ApiKeyListResp, type ApiKeyRow, type Segment } from "../lib";
 import {
   COMPAT,
   COMPAT_LANGS,
@@ -35,7 +35,7 @@ import {
   type CompatMode,
 } from "@shared/api-compat";
 import { GATEWAY_URL } from "../links";
-import { Card, Empty, Err, Ok, PageHead, Section, Skeleton } from "../ui";
+import { Card, Empty, Err, Ok, PageHead, Section, SegmentScope, Skeleton, segmentScopeText } from "../ui";
 import {
   IconAlert, IconCheck, IconCopy, IconDots, IconEye, IconEyeOff, IconInfo, IconKey,
   IconLock, IconPencil, IconPlus, IconRefresh, IconStar, IconTrash, IconX, IconZap,
@@ -76,12 +76,11 @@ function previewHasTail(preview: string): boolean {
   return /[^•]/.test(preview.replace(/^sk-asale-/, ""));
 }
 
-/** The range the market can actually quote in — 5% is its floor and 100% is
- *  list price, its ceiling. Anything else reads as "no ceiling". */
-function clampRatio(v: string): number {
+/** Clamp an edited percentage to the Key limits returned by the API. */
+function clampRatio(v: string, max: number): number {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n)) return 100;
-  return Math.min(100, Math.max(5, n));
+  return Math.min(max, Math.max(5, n));
 }
 
 /** Whole days from now until `iso`, rounded up. */
@@ -92,6 +91,7 @@ function daysLeft(iso: string): number {
 export function ApiKeys() {
   const { t, i18n } = useTranslation();
   const [data, setData] = useState<ApiKeyListResp | null>(null);
+  const ratioMax = data?.max_ratio_pct_max ?? 100;
   const [err, setErr] = useState("");
   const [ok, setOk] = useState("");
   const [busy, setBusy] = useState(false);
@@ -104,6 +104,8 @@ export function ApiKeys() {
   /** The spend ceiling, in dollars as typed, and how often it resets. */
   const [newBudget, setNewBudget] = useState("");
   const [newPeriod, setNewPeriod] = useState<string>("");
+  /** The market tiers the new key may buy from — all of them unless narrowed. */
+  const [newScope, setNewScope] = useState<Segment[]>(SEGMENTS);
   const nameRef = useRef<HTMLInputElement>(null);
   const [fresh, setFresh] = useState<{ id: number; key: string } | null>(null);
   const [shown, setShown] = useState<Record<number, string>>({});
@@ -176,6 +178,7 @@ export function ApiKeys() {
     setNewRatio("100");
     setNewBudget("");
     setNewPeriod("");
+    setNewScope(SEGMENTS);
   }, []);
 
   async function create() {
@@ -185,9 +188,12 @@ export function ApiKeys() {
       const r = await invoke<{ id: number; key: string }>("create_api_key", {
         label: newLabel.trim(),
         expiresInDays: newTtl,
-        maxRatioPct: clampRatio(newRatio),
+        maxRatioPct: clampRatio(newRatio, ratioMax),
         budgetUsdt: toMicros(newBudget),
         budgetPeriod: newPeriod,
+        // Left out when nothing narrows it: the server reads an absent scope
+        // as every tier, including one that does not exist yet.
+        ...(normalizeSegments(newScope).length ? { segments: normalizeSegments(newScope) } : {}),
       });
       setFresh({ id: r.id, key: r.key });
       setCreating(false);
@@ -196,6 +202,7 @@ export function ApiKeys() {
       setNewRatio("100");
       setNewBudget("");
       setNewPeriod("");
+      setNewScope(SEGMENTS);
       await load();
     } catch (e) {
       setErr(String(e));
@@ -257,6 +264,7 @@ export function ApiKeys() {
     plaintext: fresh?.id === k.id ? fresh.key : shown[k.id],
     editing: editingId === k.id,
     fmtDate,
+    ratioMax,
     onEdit: () => setEditingId(k.id),
     onEditDone: () => setEditingId(null),
     onReveal: () => reveal(k),
@@ -264,6 +272,9 @@ export function ApiKeys() {
     onToggle: () => run(() => invoke("update_api_key", { id: k.id, enabled: !k.enabled })),
     onRenew: () => run(() => invoke("update_api_key", { id: k.id, expiresInDays: 90 })),
     onMaxRatio: (pct) => run(() => invoke("update_api_key", { id: k.id, maxRatioPct: pct })),
+    // An update always names the tiers: on update an absent scope means
+    // "unchanged", so widening back to all has to say all three.
+    onSegments: (segments) => run(() => invoke("update_api_key", { id: k.id, segments })),
     onBudget: (budgetUsdt, budgetPeriod) =>
       run(() => invoke("update_api_key", { id: k.id, budgetUsdt, budgetPeriod })),
     onDefault: () => intend(k, "default"),
@@ -353,14 +364,17 @@ export function ApiKeys() {
               label={newLabel}
               ttl={newTtl}
               ratio={newRatio}
+              ratioMax={ratioMax}
               budget={newBudget}
               period={newPeriod}
+              scope={newScope}
               busy={busy}
               onLabel={setNewLabel}
               onTtl={setNewTtl}
               onRatio={setNewRatio}
               onBudget={setNewBudget}
               onPeriod={setNewPeriod}
+              onScope={setNewScope}
               onSubmit={create}
               onCancel={closeCreate}
             />
@@ -387,8 +401,8 @@ export function ApiKeys() {
             }
           />
         ) : (
-          /* No scroll box: it would clip the row menus, and the five columns
-             fit the desktop window this app owns. */
+          /* No scroll box: it would clip the row menus, and the columns fit
+             the desktop window this app owns. */
           <table className="tbl">
             <thead>
               <tr>
@@ -396,6 +410,7 @@ export function ApiKeys() {
                 <th>{t("apikeys.colKey")}</th>
                 <th>{t("apikeys.colStatus")}</th>
                 <th>{t("apikeys.colExpiry")}</th>
+                <th>{t("apikeys.colScope")}</th>
                 <th>{t("apikeys.colMaxRatio")}</th>
                 <th>{t("apikeys.colLimit")}</th>
                 <th aria-label={t("apikeys.rowActions")} />
@@ -430,21 +445,24 @@ export function ApiKeys() {
 /* ── Creation ────────────────────────────────────────────────────────── */
 
 function CreateForm({
-  nameRef, label, ttl, ratio, budget, period, busy,
-  onLabel, onTtl, onRatio, onBudget, onPeriod, onSubmit, onCancel,
+  nameRef, label, ttl, ratio, ratioMax, budget, period, scope, busy,
+  onLabel, onTtl, onRatio, onBudget, onPeriod, onScope, onSubmit, onCancel,
 }: {
   nameRef: React.RefObject<HTMLInputElement>;
   label: string;
   ttl: number | null;
   ratio: string;
+  ratioMax: number;
   budget: string;
   period: string;
+  scope: Segment[];
   busy: boolean;
   onLabel: (v: string) => void;
   onTtl: (v: number | null) => void;
   onRatio: (v: string) => void;
   onBudget: (v: string) => void;
   onPeriod: (v: string) => void;
+  onScope: (v: Segment[]) => void;
   onSubmit: () => void;
   onCancel: () => void;
 }) {
@@ -493,6 +511,11 @@ function CreateForm({
           <div className="hint">{t("apikeys.expiryHint")}</div>
         </div>
         <div className="field" style={{ marginBottom: 0 }}>
+          <label id="ak-scope-label">{t("apikeys.colScope")}</label>
+          <SegmentScope value={scope} onChange={onScope} labelledBy="ak-scope-label" />
+          <div className="hint">{t("apikeys.scopeHint")}</div>
+        </div>
+        <div className="field" style={{ marginBottom: 0 }}>
           <label htmlFor="ak-ratio">{t("apikeys.colMaxRatio")}</label>
           <div className="input-row">
             <input
@@ -501,7 +524,7 @@ function CreateForm({
               style={{ width: 88 }}
               type="number"
               min={5}
-              max={100}
+              max={ratioMax}
               value={ratio}
               onChange={(e) => onRatio(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && onSubmit()}
@@ -572,6 +595,7 @@ type RowProps = {
   busy: boolean;
   plaintext?: string;
   editing: boolean;
+  ratioMax: number;
   fmtDate: (iso: string) => string;
   onEdit: () => void;
   onEditDone: () => void;
@@ -580,6 +604,7 @@ type RowProps = {
   onToggle: () => void;
   onRenew: () => void;
   onMaxRatio: (pct: number) => void;
+  onSegments: (segments: Segment[]) => void;
   onBudget: (budget: number | null, period: string) => void;
   onDefault: () => void;
   onApply: () => void;
@@ -604,7 +629,10 @@ function Row(p: RowProps) {
         <Expiry row={row} fmtDate={p.fmtDate} />
       </td>
       <td className="nowrap">
-        <MaxRatio row={row} busy={p.busy} onSave={p.onMaxRatio} />
+        <Scope row={row} busy={p.busy} onSave={p.onSegments} />
+      </td>
+      <td className="nowrap">
+        <MaxRatio row={row} ratioMax={p.ratioMax} busy={p.busy} onSave={p.onMaxRatio} />
       </td>
       <td className="nowrap">
         <Budget row={row} busy={p.busy} onSave={p.onBudget} />
@@ -781,16 +809,11 @@ function Expiry({ row, fmtDate }: { row: ApiKeyRow; fmtDate: (iso: string) => st
   );
 }
 
-/** The price ceiling this key buys under, edited in place.
- *
- *  A percentage of the vendor's list price: the market never quotes above 100%,
- *  so that value is the one that refuses nothing and is drawn as such rather
- *  than as a number. Keys used by this machine's own tools are additionally
- *  held to the ceiling on the Buy page — whichever of the two is stricter wins,
- *  so a key can never be talked into paying more than it says here. */
+/** Key price ceiling as a percentage of the vendor's list price.
+ *  The local Buy page may apply a lower ceiling to requests made on this machine. */
 function MaxRatio({
-  row, busy, onSave,
-}: { row: ApiKeyRow; busy: boolean; onSave: (pct: number) => void }) {
+  row, ratioMax, busy, onSave,
+}: { row: ApiKeyRow; ratioMax: number; busy: boolean; onSave: (pct: number) => void }) {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -799,7 +822,8 @@ function MaxRatio({
   if (editing) {
     const commit = () => {
       setEditing(false);
-      const next = clampRatio(draft);
+      if (!draft.trim() || Number(draft) === pct) return;
+      const next = clampRatio(draft, ratioMax);
       if (next !== pct) onSave(next);
     };
     return (
@@ -808,7 +832,7 @@ function MaxRatio({
         style={{ width: 88 }}
         type="number"
         min={5}
-        max={100}
+        max={ratioMax}
         autoFocus
         aria-label={t("apikeys.colMaxRatio")}
         value={draft}
@@ -829,7 +853,77 @@ function MaxRatio({
       title={t("apikeys.maxRatioTip")}
       onClick={() => { setDraft(String(pct)); setEditing(true); }}
     >
-      {pct >= 100 ? t("apikeys.maxRatioNone") : `${pct}%`}
+      {pct}%
+      <IconPencil />
+    </button>
+  );
+}
+
+/** Which market tiers this key may buy from.
+ *
+ *  Shown as words — "all", or the tiers by name — and edited as the same three
+ *  chips the creation form has. The selection commits when the pointer leaves
+ *  the chips, not on each toggle: narrowing from three tiers to one passes
+ *  through two, and saving the step in between would reload the row out from
+ *  under the second click. Outside-press rather than blur, because a button in
+ *  the desktop webview does not take focus when it is clicked. */
+function Scope({
+  row, busy, onSave,
+}: { row: ApiKeyRow; busy: boolean; onSave: (segments: Segment[]) => void }) {
+  const { t } = useTranslation();
+  const [editing, setEditing] = useState(false);
+  const current = useCallback((): Segment[] => {
+    const picked = normalizeSegments(row.segments);
+    return picked.length ? picked : SEGMENTS;
+  }, [row.segments]);
+  const [draft, setDraft] = useState<Segment[]>(SEGMENTS);
+  const ref = useRef<HTMLSpanElement>(null);
+  /** The listeners below are bound once per edit; they read the selection
+   *  through this so a toggle does not have to rebind them. */
+  const live = useRef(draft);
+  live.current = draft;
+  const save = useRef(onSave);
+  save.current = onSave;
+
+  useEffect(() => {
+    if (!editing) return;
+    const commit = () => {
+      setEditing(false);
+      const next = live.current;
+      const was = current();
+      if (next.length !== was.length || next.some((s) => !was.includes(s))) save.current(next);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) commit();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setEditing(false);
+      if (e.key === "Enter") { e.preventDefault(); commit(); }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [editing, current]);
+
+  if (editing) {
+    return (
+      <span ref={ref} className="input-row">
+        <SegmentScope value={draft} onChange={setDraft} />
+      </span>
+    );
+  }
+
+  return (
+    <button
+      className="pill plain act"
+      disabled={busy}
+      title={t("apikeys.scopeTip")}
+      onClick={() => { setDraft(current()); setEditing(true); }}
+    >
+      {segmentScopeText(t, row.segments)}
       <IconPencil />
     </button>
   );

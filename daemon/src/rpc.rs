@@ -475,6 +475,14 @@ rpc_args! {
     RegisterArgs   { email: String, password: String, #[serde(default)] region: String }
     EmailArgs      { email: String }
     ProviderArgs   { provider: String }
+    // The report is what the user was shown; `consent` has no default that
+    // means yes — an absent flag is a refusal, decided in the command.
+    CertificationApplyArgs {
+        #[serde(alias = "env_report")] env_report: Value,
+        #[serde(default)] consent: bool,
+    }
+    // Absent means this device.
+    CertificationWithdrawArgs { #[serde(default, alias = "device_id")] device_id: Option<String> }
     OauthLoginArgs {
         provider: String,
         #[serde(default, alias = "open_local")] open_local: Option<bool>,
@@ -528,6 +536,8 @@ rpc_args! {
         #[serde(default, alias = "max_ratio_pct")] max_ratio_pct: Option<i32>,
         #[serde(default, alias = "budget_usdt")] budget_usdt: Option<i64>,
         #[serde(default, alias = "budget_period")] budget_period: Option<String>,
+        // Market segments the key may be served by; absent = all of them.
+        #[serde(default)] segments: Option<Vec<String>>,
     }
     // `expiresInDays` is three-valued, which `Option<Option<_>>` plus
     // `deserialize_with` is the only way to express: absent leaves the expiry
@@ -546,6 +556,8 @@ rpc_args! {
         #[serde(default, alias = "budget_usdt", deserialize_with = "double_option")]
         budget_usdt: Option<Option<i64>>,
         #[serde(default, alias = "budget_period")] budget_period: Option<String>,
+        // Absent leaves the key's segment scope alone.
+        #[serde(default)] segments: Option<Vec<String>>,
     }
     KeyIdArgs      { id: i64 }
     // Approving an authorization request for a framed app. `app` names which of
@@ -690,6 +702,17 @@ async fn rpc(
         "proxy_status" => commands::proxy_status(st).await?,
         "client_status" => commands::client_status(st).await?,
         "devices_list" => commands::devices_list(st).await?,
+        "build_identity" => commands::build_identity().await?,
+        "certification_status" => commands::certification_status(st).await?,
+        "certification_env_report" => commands::certification_env_report(st).await?,
+        "certification_apply" => {
+            let p: CertificationApplyArgs = args(&a)?;
+            commands::certification_apply(st, p.env_report, p.consent).await?
+        }
+        "certification_withdraw" => {
+            let p: CertificationWithdrawArgs = args(&a)?;
+            commands::certification_withdraw(st, p.device_id).await?
+        }
         "publish_policy_get" => commands::publish_policy_get(st).await?,
         "discovery_scan" => commands::discovery_scan().await?,
         "import_cli_all" => commands::import_cli_all(st).await?,
@@ -773,6 +796,7 @@ async fn rpc(
                 p.max_ratio_pct,
                 p.budget_usdt,
                 p.budget_period,
+                p.segments,
                 p.apply_to_tools.unwrap_or(false),
             )
             .await?
@@ -789,6 +813,7 @@ async fn rpc(
                 p.max_ratio_pct,
                 p.budget_usdt,
                 p.budget_period,
+                p.segments,
                 p.apply_to_tools.unwrap_or(false),
             )
             .await?

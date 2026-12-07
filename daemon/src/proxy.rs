@@ -500,7 +500,42 @@ async fn forward_direct(
             }
         }
     } else { None };
-    let url = prepared.as_ref().map(|(url, _)| url.as_str()).unwrap_or(&url);
+    // Same OAuth requirement the relay executor applies: Anthropic refuses
+    // subscription traffic that does not read like Claude Code, and dresses the
+    // refusal as a 429. The fingerprint is the signed module's
+    // (`asale_client_core::cloak`); Claude Code's own body keeps its preamble
+    // and `metadata.user_id`, any other Anthropic-dialect caller gets the lot.
+    let (url, mut out_body) = match prepared {
+        Some((url, body)) => (url, body),
+        None => (url, bytes.to_vec()),
+    };
+    let mut dressed = None;
+    if asale_protocol::ids::is_claude_family(provider) {
+        let session = crate::session::claude_session_for(&picked.account_id).unwrap_or_default();
+        let op = if path.ends_with("/count_tokens") {
+            asale_client_core::cloak::Op::ClaudeCountTokens
+        } else {
+            asale_client_core::cloak::Op::ClaudeMessages
+        };
+        match asale_client_core::cloak::dress(op, out_body.clone(), &session, true).await {
+            Ok(d) => {
+                if let Some(patched) = d.body.clone() {
+                    out_body = patched;
+                }
+                dressed = Some(d);
+            }
+            // Without the fingerprint the request would read as a third party
+            // and cost the account its window: refuse here, account untouched.
+            Err(e) => {
+                tracing::warn!("direct Claude request refused: {e}");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Claude Code fingerprint module is not loaded yet; direct Claude subscription requests are paused",
+                )
+                    .into_response();
+            }
+        }
+    }
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
     // Direct mode leaves asale entirely and hits the provider, so it needs the
     // proxy-aware client — `st.http` is for the (unproxied) asale gateway.
@@ -509,30 +544,13 @@ async fn forward_direct(
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json");
     for (k, v) in extra_headers {
+        if dressed.as_ref().is_some_and(|d| asale_client_core::cloak::is_dropped(d, k)) {
+            continue;
+        }
         req = req.header(k, v);
     }
-    // Same OAuth requirement the relay executor applies: Anthropic refuses
-    // subscription traffic that does not read like Claude Code, and dresses the
-    // refusal as a 429. Claude Code's own body already carries the preamble and
-    // its own `metadata.user_id`, both of which are kept — what this adds there
-    // is the billing header; any other Anthropic-dialect caller needs the lot.
-    let mut out_body = prepared.map(|(_, body)| body).unwrap_or_else(|| bytes.to_vec());
-    if asale_protocol::ids::is_claude_family(provider) {
-        let session = crate::session::claude_session_for(&picked.account_id).unwrap_or_default();
-        if let Some(patched) = asale_client_core::executor::with_claude_code_system(&out_body, &session) {
-            out_body = patched;
-        }
-        // count_tokens takes the inference profile's smaller sibling; every
-        // other Anthropic route takes the full one.
-        req = req.header(
-            "anthropic-beta",
-            if path.ends_with("/count_tokens") {
-                asale_client_core::executor::claude_code_count_tokens_betas(true)
-            } else {
-                asale_client_core::executor::claude_code_betas(&out_body, true)
-            },
-        );
-        for (k, v) in asale_client_core::executor::claude_identity_headers(&session) {
+    if let Some(d) = dressed {
+        for (k, v) in d.headers {
             req = req.header(k, v);
         }
     }
@@ -693,16 +711,16 @@ async fn send_market(
     if let Some(tool) = tool {
         req = req.header(asale_protocol::frame::H_TOOL, tool);
     }
-    // The most the user is willing to pay for this model, as a percentage of
-    // the vendor's list price. The market ratio moves on its own — a request
-    // that finds no supply at the published price raises it to wherever the
-    // cheapest reserve is — so without this a buyer who came for the discount
-    // can be served at close to list without ever agreeing to it. Sent only
-    // when a ceiling was actually set: 100 is list price, which the market can
-    // never exceed anyway, so the header would be pure noise.
-    let ceiling = crate::commands::buy::max_ratio_pct(&st.store).await;
-    if ceiling < 100 {
+    if let Some(ceiling) = crate::commands::buy::max_ratio_pct(&st.store).await {
         req = req.header(asale_protocol::frame::H_MAX_RATIO, ceiling.to_string());
+    }
+    // Which market segments the user buys from. Same shape as the ceiling: it
+    // only narrows what the api key allows, and it is sent only when the user
+    // actually narrowed it — "all three" is what an absent header already means.
+    // Has to be added here by hand, because this proxy rebuilds the request and
+    // nothing a tool sent would reach the gateway on its own.
+    if let Some(scope) = crate::commands::buy::buy_segments(&st.store).await {
+        req = req.header(asale_protocol::frame::H_SEGMENTS, scope);
     }
     req.body(bytes.to_vec()).send().await
 }
@@ -1366,6 +1384,53 @@ mod tests {
             raw.contains(&format!("{}: opencode", asale_protocol::frame::H_TOOL)),
             "the gateway hop did not name the tool it came from:\n{raw}"
         );
+    }
+
+    /// The buy page's channel scope is a promise about where the money goes —
+    /// "official only" that never left this machine would buy from the open
+    /// market under a setting that says it does not. Nothing a tool sends
+    /// reaches the gateway on its own, so the header has to be put there, and
+    /// this is the only thing that notices if it stops being.
+    #[tokio::test]
+    async fn a_narrowed_buy_scope_travels_to_the_gateway() {
+        let (addr, rx) = capturing_gateway().await;
+        let mut st = state(Some("sk-asale-test")).await;
+        st.server_api_base = format!("http://{addr}");
+        // Stored out of order and with a name this build does not know: the
+        // header is written cheapest-first from the names it recognises.
+        st.store.set_setting(crate::commands::buy::SEGMENTS_KEY, "official, bogus ,certified").await.unwrap();
+        let port = serve(st).await;
+
+        let resp = post_message(port, "claude-fable-5").await;
+        assert_eq!(resp.status(), 200);
+        let raw = String::from_utf8_lossy(&rx.await.unwrap()).to_ascii_lowercase();
+        assert!(
+            raw.contains(&format!("{}: certified,official", asale_protocol::frame::H_SEGMENTS)),
+            "the gateway hop did not carry the buy scope:\n{raw}"
+        );
+    }
+
+    /// "All three" is what an absent header already means, and a scope that
+    /// names nothing this build knows must not become "buy from nowhere".
+    #[tokio::test]
+    async fn an_unnarrowed_buy_scope_sends_no_header() {
+        for stored in [None, Some("open,certified,official"), Some("bogus")] {
+            let (addr, rx) = capturing_gateway().await;
+            let mut st = state(Some("sk-asale-test")).await;
+            st.server_api_base = format!("http://{addr}");
+            if let Some(v) = stored {
+                st.store.set_setting(crate::commands::buy::SEGMENTS_KEY, v).await.unwrap();
+            }
+            let port = serve(st).await;
+
+            let resp = post_message(port, "claude-fable-5").await;
+            assert_eq!(resp.status(), 200);
+            let raw = String::from_utf8_lossy(&rx.await.unwrap()).to_ascii_lowercase();
+            assert!(
+                !raw.contains(asale_protocol::frame::H_SEGMENTS),
+                "scope {stored:?} narrows nothing and still sent a header:\n{raw}"
+            );
+        }
     }
 
     /// The same body reaches OpenAI- and Gemini-shaped routes; a vendor header

@@ -5,7 +5,7 @@
 // rather than importing this one. `@shared/*` carries **types only** by design
 // (see the header of `api-types.ts`): types are erased before bundling, while
 // runtime values are not, and Turbopack roots itself at `asale-web/` and cannot
-// resolve a module above it. The client also ships as its own open-source
+// resolve a module above it. The client also ships as its own
 // repository, so the dependency could not point the other way either.
 //
 // If you change a base URL, an auth header or a sample here, change it there

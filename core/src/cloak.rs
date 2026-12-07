@@ -1,0 +1,311 @@
+//! The Claude Code fingerprint, loaded at run time.
+//!
+//! A Claude *subscription* request has to look like it came from Claude Code:
+//! the billing block in `system`, the `metadata.user_id` shape, the beta list
+//! and the SDK's header identity. None of that lives in this repository. It is
+//! a closed-source WebAssembly module, signed with an Ed25519 key whose public
+//! half is pinned into release builds (`ASALE_CLOAK_PUBKEY`), and run here
+//! through [`asale_cloak_host`] — an interpreter with no imports, so the module
+//! can see nothing but the request it is handed.
+//!
+//! Where a module comes from, best first:
+//!
+//! 1. `ASALE_CLOAK_DIR` — a directory holding `manifest.json` + `cloak.wasm`
+//!    (development: point it at `asale-cloak/dist/<version>`);
+//! 2. the cache under `<data dir>/cloak/`, refreshed from the CDN;
+//! 3. the module baked into this binary by release packaging, if any.
+//!
+//! All three are verified the same way, and the highest version wins. A
+//! version lower than the highest this install has ever verified is refused,
+//! so an old signed module cannot be replayed to roll a fix back.
+//!
+//! With no module, Claude *subscription* lanes are not served (the publisher
+//! does not declare them; a task that arrives anyway is refused without
+//! touching the account). API-key Claude lanes are unaffected: they only ever
+//! got the body patch, and go out as the caller sent them.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+use asale_cloak_host::{Cloak, CloakRequest, MANIFEST_NAME, WASM_NAME};
+pub use asale_cloak_host::{CloakResult, Op};
+
+/// Build-time / run-time name of the pinned public key.
+pub const PUBKEY_ENV: &str = "ASALE_CLOAK_PUBKEY";
+/// Where published modules live; `cloak/latest.json` under it.
+const DEFAULT_BASE: &str = "https://asale-cdn.oss-ap-northeast-1.aliyuncs.com/client";
+/// How often the CDN is asked for a newer module.
+const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// After a failed check, try again sooner.
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// A module is a few hundred KB; anything near this is not one.
+const MAX_WASM: usize = 16 << 20;
+
+static CURRENT: RwLock<Option<Arc<Cloak>>> = RwLock::new(None);
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The pinned verifying key, build time first, then the environment.
+pub fn pinned_pubkey() -> Option<String> {
+    option_env!("ASALE_CLOAK_PUBKEY")
+        .map(str::to_string)
+        .or_else(|| std::env::var(PUBKEY_ENV).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn key() -> Result<ed25519_dalek::VerifyingKey, String> {
+    let b64 = pinned_pubkey().ok_or_else(|| format!("no {PUBKEY_ENV} pinned in this build"))?;
+    asale_cloak_host::parse_pubkey(&b64)
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    DATA_DIR.get().map(|d| d.join("cloak"))
+}
+
+/// Whether a verified module is loaded.
+pub fn available() -> bool {
+    current().is_some() || ASSUME_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static ASSUME_AVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For other crates' tests that build Claude declarations without a module:
+/// makes [`available`] report true. Never called outside tests.
+#[doc(hidden)]
+pub fn assume_available_for_tests() {
+    ASSUME_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The loaded module's version, if any.
+pub fn version() -> Option<u64> {
+    current().map(|c| c.version())
+}
+
+fn current() -> Option<Arc<Cloak>> {
+    CURRENT.read().ok().and_then(|g| g.clone())
+}
+
+/// The highest version this install has ever verified (anti-rollback floor).
+fn highest_seen() -> u64 {
+    cache_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("highest")).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn note_seen(v: u64) {
+    if v <= highest_seen() {
+        return;
+    }
+    if let Some(d) = cache_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = write_atomic(&d.join("highest"), v.to_string().as_bytes());
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Install `c` if it is newer than what is loaded and not below the floor.
+fn offer(c: Cloak, source: &str) -> bool {
+    let v = c.version();
+    if v < highest_seen() {
+        tracing::warn!(version = v, floor = highest_seen(), source, "cloak: refusing a module older than one already verified");
+        return false;
+    }
+    let Ok(mut slot) = CURRENT.write() else { return false };
+    if slot.as_ref().is_some_and(|cur| cur.version() >= v) {
+        return false;
+    }
+    *slot = Some(Arc::new(c));
+    drop(slot);
+    note_seen(v);
+    tracing::info!(version = v, source, "cloak: module loaded");
+    true
+}
+
+fn load_dir(dir: &Path, key: &ed25519_dalek::VerifyingKey) -> Result<Cloak, String> {
+    let manifest = std::fs::read(dir.join(MANIFEST_NAME)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let wasm = std::fs::read(dir.join(WASM_NAME)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Cloak::load(&manifest, &wasm, key)
+}
+
+/// Load the best local module. Call once at start-up with the daemon's data
+/// directory; safe to call again (a lower version never replaces a higher).
+pub fn init(data_dir: &Path) {
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
+    let key = match key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("cloak: {e}; Claude subscription lanes will not be served");
+            return;
+        }
+    };
+    let mut candidates: Vec<(String, Result<Cloak, String>)> = Vec::new();
+    if let Ok(dir) = std::env::var("ASALE_CLOAK_DIR") {
+        if !dir.trim().is_empty() {
+            candidates.push(("ASALE_CLOAK_DIR".into(), load_dir(Path::new(dir.trim()), &key)));
+        }
+    }
+    if let Some(d) = cache_dir() {
+        if d.join(MANIFEST_NAME).exists() {
+            candidates.push(("cache".into(), load_dir(&d, &key)));
+        }
+    }
+    if let Some((m, w)) = asale_cloak_host::bundled() {
+        candidates.push(("bundled".into(), Cloak::load(m, w, &key)));
+    }
+    for (source, c) in candidates {
+        match c {
+            Ok(c) => {
+                offer(c, &source);
+            }
+            Err(e) => tracing::warn!(source, "cloak: {e}"),
+        }
+    }
+}
+
+fn base_url() -> String {
+    std::env::var("ASALE_DL_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE.to_string())
+}
+
+/// Ask the CDN for a newer module; on success it is cached and swapped in.
+/// Returns the version now loaded.
+pub async fn refresh() -> Result<Option<u64>, String> {
+    let key = key()?;
+    let base = base_url();
+    let http = crate::http::upstream();
+    let get = |url: String| {
+        let http = http.clone();
+        async move {
+            let resp = http
+                .get(&url)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(|e| format!("{url}: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("{url}: HTTP {}", resp.status()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| format!("{url}: {e}"))?;
+            if bytes.len() > MAX_WASM {
+                return Err(format!("{url}: {} bytes is too large", bytes.len()));
+            }
+            Ok::<_, String>(bytes.to_vec())
+        }
+    };
+    let envelope = get(format!("{base}/cloak/latest.json")).await?;
+    let manifest = asale_cloak_host::verify_manifest(&envelope, &key)?;
+    if version().is_some_and(|v| v >= manifest.version) || manifest.version < highest_seen() {
+        return Ok(version());
+    }
+    let wasm = get(format!("{base}/cloak/{}/{}", manifest.version, WASM_NAME)).await?;
+    let cloak = tokio::task::spawn_blocking(move || Cloak::load(&envelope, &wasm, &key).map(|c| (c, envelope, wasm)))
+        .await
+        .map_err(|e| e.to_string())?;
+    let (cloak, envelope, wasm) = cloak?;
+    if let Some(d) = cache_dir() {
+        // wasm first: a manifest without its module is just a failed load.
+        let saved = std::fs::create_dir_all(&d)
+            .and_then(|_| write_atomic(&d.join(WASM_NAME), &wasm))
+            .and_then(|_| write_atomic(&d.join(MANIFEST_NAME), &envelope));
+        if let Err(e) = saved {
+            tracing::warn!("cloak: could not cache module: {e}");
+        }
+    }
+    offer(cloak, "cdn");
+    Ok(version())
+}
+
+/// Keep the module current in the background.
+pub fn spawn_refresh_loop() {
+    if pinned_pubkey().is_none() {
+        return;
+    }
+    tokio::spawn(async {
+        loop {
+            let wait = match refresh().await {
+                Ok(_) => REFRESH_EVERY,
+                Err(e) => {
+                    tracing::warn!("cloak: refresh failed: {e}");
+                    if available() { REFRESH_EVERY } else { RETRY_AFTER }
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
+/// Per-install secret the module derives a stable device id from. Persisted
+/// next to the cached module so the id survives restarts, as Claude Code's
+/// does; process-random if there is nowhere to keep it.
+fn install_seed() -> String {
+    static SEED: OnceLock<String> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let path = cache_dir().map(|d| d.join("install_seed"));
+        if let Some(s) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let s = s.trim().to_string();
+            if s.len() >= 32 {
+                return s;
+            }
+        }
+        let fresh = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        if let Some(p) = path {
+            let _ = p.parent().map(std::fs::create_dir_all);
+            let _ = write_atomic(&p, fresh.as_bytes());
+        }
+        fresh
+    })
+    .clone()
+}
+
+/// Dress one Claude request. `oauth` is whether the bearer is a subscription
+/// token; the module always returns the header identity, and the caller
+/// applies it only when this is true.
+///
+/// Runs the interpreter on a blocking thread: a large agentic body costs a
+/// noticeable fraction of a second.
+pub async fn dress(op: Op, body: Vec<u8>, session_id: &str, oauth: bool) -> Result<CloakResult, String> {
+    #[cfg(test)]
+    if current().is_none() && TEST_STUB.with(|s| s.get()) {
+        // The executor's own tests are about the relay, not the fingerprint
+        // (that is `pnpm test:cloak`): stand in with a pass-through.
+        let _ = (op, body, session_id, oauth);
+        return Ok(CloakResult { body: None, headers: Vec::new(), drop_headers: Vec::new(), cloaked: false });
+    }
+    let cloak = current().ok_or("no Claude Code fingerprint module is loaded")?;
+    let req = CloakRequest {
+        op,
+        body,
+        session_id: session_id.to_string(),
+        oauth,
+        now_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        install_seed: install_seed(),
+        nonce: uuid::Uuid::new_v4().into_bytes(),
+        claude_code_version: crate::executor::claude_code_version(),
+    };
+    tokio::task::spawn_blocking(move || cloak.call(&req)).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests run with a pass-through stub unless they switch it off to see the
+    /// no-module path. Per thread: `#[tokio::test]` runs on the test's thread.
+    pub(crate) static TEST_STUB: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether `name` is one the module said the caller must not forward.
+pub fn is_dropped(res: &CloakResult, name: &str) -> bool {
+    res.drop_headers.iter().any(|d| d.eq_ignore_ascii_case(name))
+}

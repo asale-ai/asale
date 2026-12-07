@@ -39,7 +39,13 @@ fn main() -> anyhow::Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        if update_once { return asale_daemon::auto_update::update_once(bind, system_package).await; }
+        if update_once {
+            let result = asale_daemon::auto_update::update_once(bind, system_package).await;
+            if let Err(error) = &result {
+                tracing::warn!(error = %format_args!("{error:#}"), "automatic update failed");
+            }
+            return result;
+        }
         let started = asale_daemon::start(bind).await?;
         asale_daemon::auto_update::watch(started.state.clone(), started.addr);
         // The token is required on every request, loopback included, so the

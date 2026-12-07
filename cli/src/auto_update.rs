@@ -7,6 +7,19 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "linux", windows))]
 use std::{path::Path, process::Command};
 
+// WScript is a GUI executable, so the scheduler does not allocate a console
+// for the task. Run waits for PowerShell and returns its exit code.
+#[cfg(windows)]
+const WINDOWS_UPDATE_LAUNCHER: &str = r#"
+var shell = new ActiveXObject("WScript.Shell");
+var files = new ActiveXObject("Scripting.FileSystemObject");
+shell.CurrentDirectory = files.GetParentFolderName(WScript.ScriptFullName);
+var system = files.GetParentFolderName(WScript.FullName);
+var command = '"' + system + '\\WindowsPowerShell\\v1.0\\powershell.exe"' +
+    ' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File update.ps1';
+WScript.Quit(shell.Run(command, 0, true));
+"#;
+
 pub fn configure(args: &[&str]) -> Result<u8> {
     let action = args.first().copied().unwrap_or("status");
     let value = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]);
@@ -105,7 +118,7 @@ pub fn configure(args: &[&str]) -> Result<u8> {
         let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
         let desktop = value("--desktop-target").map(PathBuf::from);
         let body = format!(
-            "$env:ASALE_DATA_DIR={}; $env:ASALE_UPDATE_PREFIX={}; {}; & {} --update-once",
+            "$ErrorActionPreference = 'Stop'\n$env:ASALE_DATA_DIR = {}\n$env:ASALE_UPDATE_PREFIX = {}\n{}\n& {} --update-once\nexit $LASTEXITCODE\n",
             q(&data),
             q(prefix),
             desktop
@@ -114,15 +127,22 @@ pub fn configure(args: &[&str]) -> Result<u8> {
                 .unwrap_or_default(),
             q(&protected.join("asaled.exe"))
         );
-        let script = protected.join("update.ps1");
-        std::fs::write(&script, body)?;
+        // Windows PowerShell 5.1 needs a BOM to read UTF-8 paths in a script.
+        std::fs::write(protected.join("update.ps1"), format!("\u{feff}{body}"))?;
+        let launcher = protected.join("update-launcher.js");
+        std::fs::write(&launcher, WINDOWS_UPDATE_LAUNCHER)?;
         // Install the task only after the protected worker and its configuration
         // exist. The current user's interactive token keeps GUI relaunches in
         // that user's session; /RL HIGHEST is authorized at setup time.
+        let wscript = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+            .join("System32")
+            .join("wscript.exe");
         let command = format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-            script.display()
+            "\"{}\" //B //E:JScript \"{}\"",
+            wscript.display(),
+            launcher.display()
         );
+        // /F also replaces the old console-launching task on a reinstall.
         anyhow::ensure!(
             Command::new("schtasks.exe")
                 .args([

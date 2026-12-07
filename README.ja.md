@@ -5,9 +5,7 @@
 # Asale クライアント
 
 [![publish](https://img.shields.io/github/actions/workflow/status/asale-ai/asale/release.yml?label=publish&logo=github&style=flat-square)](https://github.com/asale-ai/asale/actions/workflows/release.yml)
-[![release](https://img.shields.io/github/v/release/asale-ai/asale?include_prereleases&label=release&style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![downloads](https://img.shields.io/github/downloads/asale-ai/asale/total?style=flat-square&color=brightgreen)](https://github.com/asale-ai/asale/releases)
+[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://asale.ai/download)
 [![commit activity](https://img.shields.io/github/commit-activity/m/asale-ai/asale?style=flat-square)](https://github.com/asale-ai/asale/commits/main)
 [![license](https://img.shields.io/github/license/asale-ai/asale?style=flat-square)](LICENSE)
 
@@ -111,8 +109,6 @@ Claude Pro / Max · ChatGPT / Codex · Google Gemini · Kimi · xAI Grok
 
 ## ダウンロードとインストール
 
-[![最新リリース](https://img.shields.io/github/v/release/asale-ai/asale?label=latest&color=2f7d4f)](https://github.com/asale-ai/asale/releases/latest)
-
 無料です。1 行で完了します —— アプリと `asale` コマンドラインの両方が入ります:
 
 ```sh
@@ -146,7 +142,7 @@ GUI の代わりにウェブモードが入ります ——
 </details>
 
 <sup>上の表にバージョン番号がないのは意図的です。各リンクはクリックした時点で最新の
-[GitHub リリース](https://github.com/asale-ai/asale/releases)を解決するため、ここが古くなることは
+[asale.ai](https://asale.ai/download) で公開されたリリースを解決するため、ここが古くなることは
 ありません。そのリリースにないプラットフォームはダウンロード欄に戻ります —— Windows / Linux 版は
 対応する OS 上でビルドする必要があります（Tauri はクロスプラットフォームでのパッケージングに
 対応していません）。[開発ドキュメント · パッケージング](docs/DEVELOPMENT.ja.md#パッケージング)を参照。</sup>
@@ -230,7 +226,9 @@ ssh user@サーバー 'asale url'
   **平文のリモートアドレスを一切拒否**します（loopback 以外は https/wss 必須）。
 - **勝手に収集しません。** 送信する項目はランダム UUID のデバイス ID、バージョン、
   OS 名、ハートビートのみ。ハードウェアフィンガープリントも IP 位置測定も行わず、
-  使用量の統計はマシンの外に出ません。
+  使用量の統計はマシンの外に出ません。例外はご自身で申請した場合だけです。売り手認証を
+  申請すると 8 項目の環境レポートを送信しますが、送信前に項目ごとに表示し、同意に
+  チェックを入れた後にのみ送ります（[一覧](https://asale.ai/ja/docs/privacy)）。
 - **認証情報はマシンの外に出ません。** サブスクリプションの認証情報は OS キーチェーンと
   `~/.asale/auths` に保存され、サーバーは参照しか受け取りません。
 
@@ -238,7 +236,13 @@ ssh user@サーバー 'asale url'
 > 送信するため、その瞬間の本文はそのクライアントから見えます。エンドツーエンド暗号化は
 > 行っておらず、また行うこともできません。**機密情報は送信しないでください。**
 
-クライアントのソースコードはこのリポジトリにあり、上記のすべてを自分で確認できます。
+クライアントのソースコードはこのリポジトリにあり、上記のすべてを自分で確認できます。唯一の例外は
+Claude サブスクリプションのリクエストに適用する Claude Code の偽装で、これは別途署名された
+WebAssembly モジュールとして配布され、オープンソースではありません。インポートを一切持たない
+インタプリタ上で動き（ネットワーク・ファイル・時計なし）、渡されたリクエストしか見えません
+（[core/src/cloak.rs](core/src/cloak.rs)、[cloak-host](cloak-host)）。検証と計量のツール
+[llm-verify](https://crates.io/crates/llm-verify) と [token-meter](https://crates.io/crates/token-meter)
+もオープンソースです。
 
 ---
 

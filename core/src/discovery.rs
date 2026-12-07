@@ -453,12 +453,19 @@ pub const CODEX_CLIENT_VERSION: &str = "0.153.4";
 /// and not an error.
 pub async fn codex_servable_models(token: &str, chatgpt_account_id: &str) -> anyhow::Result<Vec<String>> {
     let version = crate::executor::codex_cli_version();
+    // The catalog carries every model's full prompt and tool schema — about
+    // 850 KB as identity, which through a slow proxy took ~90 s and was cut
+    // off by the timeout mid-body ("200 OK: invalid JSON"), leaving the
+    // account with no sellable models. Gzip brings it to ~180 KB. reqwest is
+    // built without its decompression features, so this one call asks for
+    // gzip explicitly and inflates it itself.
     let mut req = crate::http::upstream()
         .get(format!("https://chatgpt.com/backend-api/codex/models?client_version={version}"))
         .header("authorization", format!("Bearer {token}"))
         .header("originator", "codex_cli_rs")
         .header("user-agent", format!("codex_cli_rs/{version}"))
-        .timeout(Duration::from_secs(20));
+        .header("accept-encoding", "gzip")
+        .timeout(Duration::from_secs(60));
     // Known for an account asale logged in itself; absent on older rows, where
     // the bearer's own claim is the fallback (same as the executor's).
     if !chatgpt_account_id.is_empty() {
@@ -466,24 +473,46 @@ pub async fn codex_servable_models(token: &str, chatgpt_account_id: &str) -> any
     }
     let resp = req.send().await?;
     let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    let gzipped = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+    let raw = resp.bytes().await;
+    let body: Option<serde_json::Value> = raw.ok().and_then(|b| decode_json_body(&b, gzipped));
     if !status.is_success() {
+        let body = body.unwrap_or(serde_json::Value::Null);
         if codex_token_expired(status.as_u16(), &body) {
             return Err(CodexTokenExpired.into());
         }
-        anyhow::bail!("codex models {status}: {body}");
+        anyhow::bail!("codex models {status} (client {version})");
     }
-    Ok(body
-        .get("models")
-        .and_then(|m| m.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("slug").and_then(|s| s.as_str()))
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default())
+    let body = body.ok_or_else(|| anyhow::anyhow!("codex models {status} (client {version}): invalid JSON"))?;
+    parse_codex_models(&body)
+        .map_err(|e| anyhow::anyhow!("codex models {status} (client {version}): {e}"))
+}
+
+/// Parse a response body, inflating it first when the server gzipped it.
+fn decode_json_body(bytes: &[u8], gzipped: bool) -> Option<serde_json::Value> {
+    if gzipped {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).ok()?;
+        serde_json::from_slice(&out).ok()
+    } else {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+fn parse_codex_models(body: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let models = body.get("models").and_then(|m| m.as_array())
+        .ok_or_else(|| anyhow::anyhow!("missing or invalid models array"))?;
+    models.iter().map(|m| {
+        m.get("slug").and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .ok_or_else(|| anyhow::anyhow!("model entry has no valid slug"))
+    }).collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -916,6 +945,31 @@ impl ToolAdapter for ApiKeyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_catalog_body_inflates_gzip_and_rejects_truncation() {
+        use std::io::Write;
+        let json = br#"{"models":[{"slug":"gpt-5.5"}]}"#;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(json).unwrap();
+        let gz = enc.finish().unwrap();
+        let v = decode_json_body(&gz, true).expect("gzip body inflates");
+        assert_eq!(parse_codex_models(&v).unwrap(), vec!["gpt-5.5".to_string()]);
+        assert!(decode_json_body(json, false).is_some(), "identity body still parses");
+        // A body cut off mid-transfer is an error, never an empty catalog.
+        assert!(decode_json_body(&gz[..gz.len() / 2], true).is_none());
+        assert!(decode_json_body(&json[..json.len() - 5], false).is_none());
+    }
+
+    #[test]
+    fn codex_catalog_distinguishes_empty_from_malformed() {
+        use serde_json::json;
+        assert!(parse_codex_models(&json!({"models": []})).unwrap().is_empty());
+        assert_eq!(parse_codex_models(&json!({"models": [{"slug": "gpt-test"}]})).unwrap(), vec!["gpt-test"]);
+        for invalid in [json!(null), json!({}), json!({"models": {}}), json!({"models": [{"id": "gpt-test"}]}), json!({"models": [{"slug": "  "}]})] {
+            assert!(parse_codex_models(&invalid).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn an_api_key_account_is_never_refreshed_and_says_why() {

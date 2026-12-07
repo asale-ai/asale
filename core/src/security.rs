@@ -121,7 +121,7 @@ pub const QUOTA_PUBKEY_ENV: &str = "ASALE_QUOTA_PUBKEY";
 /// is outside the channel being authenticated.
 ///
 /// The compile-time value is supplied by the packaging step and is not in the
-/// open-source tree. (It is a *public* key, so keeping it out of the repo is
+/// source tree. (It is a *public* key, so keeping it out of the repo is
 /// not what provides the security — pinning it is. Anyone can read it out of a
 /// shipped binary, and that is fine: knowing the key does not let you sign with
 /// it.)
@@ -162,6 +162,12 @@ impl QuotaVerifier {
         Ok(QuotaVerifier {
             key: VerifyingKey::from_bytes(&arr)?,
         })
+    }
+
+    pub fn verify_sale_price(&self, task_id: &str, exp: i64, price: &asale_protocol::payload::SalePrice) -> bool {
+        let Ok(bytes) = B64.decode(&price.signature) else { return false };
+        let Ok(signature) = Signature::from_slice(&bytes) else { return false };
+        self.key.verify(price.signed_message(task_id, exp).as_bytes(), &signature).is_ok()
     }
 
     /// Check a grant. `now_secs` is unix time; the signed body is

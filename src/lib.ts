@@ -586,6 +586,75 @@ export interface Lane {
    *  threshold next to the bar it explains. */
   min_ratio: number;
   max_ratio: number;
+  /** The model's split price, whole percent of list, or `null` when the market
+   *  has none. An open-market lane asks at most one point under it whatever
+   *  its floor says; a certified lane starts at it. Read from the daemon's
+   *  cached catalogue, so it can trail an administrator's change by minutes. */
+  split_pct?: number | null;
+}
+
+/** The market's three tiers. Which one a lane is in is the server's call, from
+ *  the device's certification and the provider — never something a client
+ *  declares about itself. */
+export type Segment = "open" | "certified" | "official";
+export const SEGMENTS: Segment[] = ["open", "certified", "official"];
+
+/** A scope as it is stored and sent: an unset, empty or complete selection all
+ *  mean "every tier", so they collapse to the empty list. Unknown names are
+ *  dropped rather than passed on. */
+export function normalizeSegments(v: readonly string[] | null | undefined): Segment[] {
+  const picked = SEGMENTS.filter((s) => (v ?? []).includes(s));
+  return picked.length === 0 || picked.length === SEGMENTS.length ? [] : picked;
+}
+
+/** Which build this client is (`build_identity`). `build_channel` is a label
+ *  fixed when the binary was built — `release` for a packaged release, `dev`
+ *  for anything else. The client reports it about itself; it is not proof. */
+export interface BuildIdentity {
+  version: string;
+  build_channel: string;
+  /** SHA-256 of the running executable, hex. Empty when it could not be read. */
+  executable_sha256: string;
+}
+
+export type CertificationStatus = "pending" | "approved" | "rejected" | "revoked" | "withdrawn";
+export interface Certification {
+  id: number;
+  status: CertificationStatus;
+  /** The reviewer's note. May be empty. */
+  note: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+export type CertificationUnmet = "device_age" | "sold" | "reputation";
+export interface CertificationDevice {
+  device_id: string;
+  client_version: string;
+  age_days: number;
+  /** Requests sold, counted only as far as the threshold. */
+  sold: number;
+  reserve: boolean;
+  eligible: boolean;
+  unmet: CertificationUnmet[];
+  certification: Certification | null;
+  /** Added by the daemon: this is the machine it is running on. */
+  this_device: boolean;
+}
+/** `certification_status`: the server's answer, with this machine marked. */
+export interface CertificationState {
+  thresholds: { min_device_days: number; min_sold: number; min_reputation: number };
+  reputation: number;
+  /** The keys an environment report carries — the whole of what is collected. */
+  collects: string[];
+  devices: CertificationDevice[];
+  this_device_id: string;
+}
+/** `certification_env_report`: what this machine would submit, exactly as it
+ *  would be sent. `attestation` is null today: runtime build verification
+ *  is not live, so no build has a proof to attach. */
+export interface EnvReportResp {
+  report: Record<string, unknown>;
+  attestation: unknown | null;
 }
 
 /** What the gateway says about who served a request. */
@@ -717,10 +786,17 @@ export interface AccountStatus {
  */
 export interface ApiKeyRow extends ServerApiKeyRow {
   in_use: boolean;
+  /** Market tiers this key may buy from, by name. Absent on a server that
+   *  predates tiers, which is the same as all of them. */
+  segments?: string[];
 }
 export interface ApiKeyListResp {
   keys: ApiKeyRow[];
   max_keys: number;
+  /** Every tier name the server knows, in its order. */
+  segments_all?: string[];
+  /** The highest price cap a key may carry, as percent of list. */
+  max_ratio_pct_max?: number;
   /** The account is not actually held to `max_keys` (administrators). */
   unlimited: boolean;
   /** CLIs whose buy switch is on — the ones a default change would re-key.
@@ -916,6 +992,9 @@ export interface ServerRecord {
    *  then) or `interrupted` (it broke after part of the answer was delivered).
    *  Empty for the ordinary endings and for rows predating the column. */
   finish_reason?: string;
+  /** The tier the call was served from. Null for rows settled before tiers
+   *  existed and for calls the platform passed straight through. */
+  segment?: string | null;
   created_ts: number;
 }
 export interface LocalRecord {

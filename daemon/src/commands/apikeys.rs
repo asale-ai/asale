@@ -125,6 +125,10 @@ pub async fn create_api_key_ex(
     // the server drops the window with it.
     budget_usdt: Option<i64>,
     budget_period: Option<String>,
+    // The market segments this key may be served by (`open`, `certified`,
+    // `official`). `None` leaves it at the server's default, which is all of
+    // them; the server is the one that rejects an empty or unknown list.
+    segments: Option<Vec<String>>,
     apply: bool,
 ) -> R<Value> {
     let mut v = authed(
@@ -138,6 +142,7 @@ pub async fn create_api_key_ex(
             "max_ratio_pct": max_ratio_pct,
             "budget_usdt": budget_usdt,
             "budget_period": budget_period,
+            "segments": segments,
         })),
     )
     .await?;
@@ -171,6 +176,9 @@ pub async fn update_api_key(
     // alongside because the server writes the pair in one statement.
     budget_usdt: Option<Option<i64>>,
     budget_period: Option<String>,
+    // The market segments this key may be served by. Absent leaves the scope
+    // alone; otherwise it is the whole new list, not a delta.
+    segments: Option<Vec<String>>,
     apply: bool,
 ) -> R<Value> {
     let mut body = serde_json::Map::new();
@@ -194,6 +202,9 @@ pub async fn update_api_key(
     }
     if let Some(p) = budget_period {
         body.insert("budget_period".into(), json!(p));
+    }
+    if let Some(s) = segments {
+        body.insert("segments".into(), json!(s));
     }
     let mut v = authed(
         state,

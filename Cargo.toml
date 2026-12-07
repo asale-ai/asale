@@ -12,7 +12,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "daemon", "cli", "src-tauri"]
+members = ["protocol", "core", "daemon", "cli", "src-tauri", "cloak-host"]
 
 [workspace.package]
 version = "1.6.1"
@@ -55,3 +55,13 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+# The cloak module runs in wasmi, an interpreter: unoptimised it is ~20x slower
+# and its dispatch loop needs tail calls, so dev builds optimise it anyway.
+[profile.dev.package.wasmi]
+opt-level = 3
+debug-assertions = false
+[profile.dev.package.wasmi_core]
+opt-level = 3
+[profile.dev.package.wasmi_ir]
+opt-level = 3

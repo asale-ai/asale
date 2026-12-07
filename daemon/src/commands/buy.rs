@@ -180,25 +180,54 @@ pub async fn buy_models(store: &asale_client_core::store::LocalStore, tool: &str
     store.buy_tool(tool).await.map(|r| r.models).unwrap_or_default()
 }
 
-/// Setting key for the buyer's price ceiling, in whole percent of the vendor's
-/// list price. Absent = 100 = no ceiling.
+/// A local limit is optional. The gateway also enforces the key's own limit.
 pub const MAX_RATIO_KEY: &str = "buy_max_ratio";
 
-/// The ceiling this machine buys under, as the proxy sends it to the gateway.
-///
-/// Clamped to what the market can actually quote: below 5% no trade has ever
-/// existed, above 100% is list price, which is the market's own ceiling. A
-/// setting that was never written reads as 100 — the behaviour every install
-/// had before this existed.
-pub async fn max_ratio_pct(store: &asale_client_core::store::LocalStore) -> i32 {
+pub async fn max_ratio_pct(store: &asale_client_core::store::LocalStore) -> Option<i32> {
     store
         .get_setting(MAX_RATIO_KEY)
         .await
         .ok()
         .flatten()
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(100)
-        .clamp(5, 100)
+        .map(|pct| pct.clamp(5, 300))
+}
+
+/// Setting key for the market segments this machine buys from: comma-separated
+/// names out of [`SEGMENTS`]. Absent or empty = all of them.
+pub const SEGMENTS_KEY: &str = "buy_segments";
+
+/// Every market segment, cheapest first — the order the header is written in.
+pub const SEGMENTS: [&str; 3] = ["open", "certified", "official"];
+
+/// Read a stored segment scope.
+///
+/// `None` is "everything", which is three different inputs: a setting that was
+/// never written, one that names nothing we recognise, and one that names all
+/// three. They are folded together on purpose — the header this feeds can only
+/// *narrow* what the api key already allows, so a scope that excludes nothing
+/// has nothing to say, and a scope made only of names this build does not know
+/// must not turn into "buy from nowhere".
+///
+/// Unknown names are dropped rather than rejected: the setting is free text in
+/// a local store, and a typo in it should not stop a tool from working.
+pub fn parse_segments(raw: &str) -> Option<Vec<&'static str>> {
+    let named: Vec<&'static str> = SEGMENTS
+        .iter()
+        .copied()
+        .filter(|known| raw.split(',').any(|s| s.trim().eq_ignore_ascii_case(known)))
+        .collect();
+    if named.is_empty() || named.len() == SEGMENTS.len() {
+        return None;
+    }
+    Some(named)
+}
+
+/// The segment scope this machine buys under, as the proxy sends it to the
+/// gateway — `None` when the user has not narrowed it.
+pub async fn buy_segments(store: &asale_client_core::store::LocalStore) -> Option<String> {
+    let raw = store.get_setting(SEGMENTS_KEY).await.ok().flatten()?;
+    parse_segments(&raw).map(|s| s.join(","))
 }
 
 /// Is this tool's buy switch on?
@@ -882,6 +911,28 @@ pub async fn market_globe(state: &AppState) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_scope_keeps_known_names_in_a_fixed_order() {
+        assert_eq!(parse_segments("official,open"), Some(vec!["open", "official"]));
+        assert_eq!(parse_segments(" Certified , certified "), Some(vec!["certified"]));
+        assert_eq!(parse_segments("certified,premium,official"), Some(vec!["certified", "official"]));
+    }
+
+    #[test]
+    fn segment_scope_that_excludes_nothing_is_not_a_scope() {
+        // Never written, written empty, and written as "all three" are the
+        // same request: no header.
+        assert_eq!(parse_segments(""), None);
+        assert_eq!(parse_segments(" , ,"), None);
+        assert_eq!(parse_segments("open,certified,official"), None);
+        assert_eq!(parse_segments("official,OPEN,certified,open"), None);
+        // Only names this build does not know: that must read as "everything",
+        // never as "nothing may serve this".
+        assert_eq!(parse_segments("premium,7"), None);
+        // A bitmask is the server's other spelling, not this setting's.
+        assert_eq!(parse_segments("3"), None);
+    }
 
     #[test]
     fn platform_defaults_use_numeric_versions_and_exclude_other_products() {

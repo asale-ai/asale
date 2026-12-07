@@ -3,6 +3,8 @@
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -11,6 +13,8 @@ use std::{
 };
 
 const MANIFEST: &str = "https://asale.ai/dl/manifest.json";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
@@ -156,15 +160,16 @@ fn pick_cli_asset<'a>(builds: &'a [Asset], id: &str, suffix: &str) -> Option<&'a
 
 pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Result<()> {
     let http = asale_client_core::http::plain();
-    let token =
-        std::fs::read_to_string(PathBuf::from(crate::state::data_dir()).join("daemon.token"))?;
+    let token = std::fs::read_to_string(PathBuf::from(crate::state::data_dir()).join("daemon.token"))
+        .context("could not read daemon.token")?;
     let local = format!("http://127.0.0.1:{}", bind.port());
     let preference: serde_json::Value = http
         .post(format!("{local}/rpc/get_setting"))
         .header("X-Asale-Token", token.trim())
         .json(&serde_json::json!({"key":"auto_update"}))
         .send()
-        .await?
+        .await
+        .context("could not reach the local Asale service")?
         .error_for_status()?
         .json()
         .await?;
@@ -248,9 +253,10 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
         #[cfg(windows)]
         anyhow::ensure!(
             Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
                 .arg(format!(
-                    "Expand-Archive -LiteralPath {} -DestinationPath {}",
+                    "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath {} -DestinationPath {}",
                     ps(&archive),
                     ps(&unpack)
                 ))
@@ -268,9 +274,10 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
             unpack.join(cli_name).is_file() && unpack.join(daemon_name).is_file(),
             "CLI archive is incomplete"
         );
-        let version = Command::new(unpack.join(cli_name))
-            .arg("--version")
-            .output()?;
+        let mut cli = Command::new(unpack.join(cli_name));
+        #[cfg(windows)]
+        cli.creation_flags(CREATE_NO_WINDOW);
+        let version = cli.arg("--version").output()?;
         anyhow::ensure!(
             version.status.success()
                 && String::from_utf8_lossy(&version.stdout).trim()
@@ -779,7 +786,6 @@ try {{
 }
 #[cfg(windows)]
 fn launch_supervisor(script: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)

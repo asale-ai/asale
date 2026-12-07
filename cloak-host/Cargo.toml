@@ -1,0 +1,24 @@
+# asale-cloak-host — loads and runs the signed Claude Code fingerprint module.
+#
+# The fingerprint itself is not in this repository. It is built from a private
+# crate into a `.wasm`, signed with an ed25519 key, and fetched by the client at
+# run time. This crate is the open half: it checks the signature and the
+# digest, then runs the module in wasmi — an interpreter with no access to
+# anything the host does not hand it (the module has no imports at all).
+[package]
+name = "asale-cloak-host"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+wat = "1"

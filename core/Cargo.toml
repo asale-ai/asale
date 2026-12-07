@@ -11,6 +11,8 @@ path = "src/lib.rs"
 [dependencies]
 # The wsrelay wire contract, shared verbatim with asale-server.
 asale-protocol.workspace = true
+# Runs the signed, closed-source Claude Code fingerprint module (see src/cloak.rs).
+asale-cloak-host = { path = "../cloak-host" }
 token-meter.workspace = true
 
 anyhow.workspace = true
@@ -31,6 +33,8 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-r
 thiserror = "1"
 regex = "1"
 httpdate = "1"
+# Codex's models catalog is ~850 KB uncompressed; asked for gzip it is ~180 KB.
+flate2 = "1"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

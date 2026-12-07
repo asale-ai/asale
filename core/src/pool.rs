@@ -637,14 +637,24 @@ impl AccountRuntime {
         self.status(now) == "available" && self.in_use < self.concurrency_max
     }
 
-    /// Whether the operator has this model switched on for selling.
+    /// Claude Pro's included quota excludes the Fable family.
+    fn plan_allows_sale(&self, model: &str) -> bool {
+        let model = model.strip_prefix("anthropic/").unwrap_or(model);
+        let fable = model == "claude-fable" || model.starts_with("claude-fable-");
+        if !fable || !matches!(self.provider.as_str(), "claude" | "claude_work") {
+            return true;
+        }
+        let plan = self.plan.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+        !matches!(plan.as_str(), "pro" | "claude pro" | "claude_pro" | "default_claude_pro")
+    }
+
+    /// Whether the plan permits this model and the operator has it switched on for selling.
     ///
-    /// Separate from `sell_enabled`, which is the whole account's switch: this
-    /// one is the per-model narrowing, and an empty selection means every model
-    /// rather than none (an account nobody has narrowed sells what it always
-    /// did).
+    /// Separate from `sell_enabled`, the whole-account switch. An empty
+    /// selection means every model allowed by the plan.
     pub fn sells_model(&self, model: &str) -> bool {
-        self.sell_models.is_empty() || self.sell_models.iter().any(|m| m == model)
+        self.plan_allows_sale(model)
+            && (self.sell_models.is_empty() || self.sell_models.iter().any(|m| m == model))
     }
 
     /// Replace the previous snapshot's pauses, keeping runtime lane state intact.
@@ -963,14 +973,14 @@ impl AccountPool {
     /// subscription locally is not a sale, so neither the sell switch nor the
     /// lane pauses (which are about selling) apply.
     pub fn pick(&mut self, provider: &str, now: i64) -> Option<PickedAccount> {
-        self.pick_where(provider, None, None, now, false)
+        self.pick_where(provider, None, None, now, false, None)
     }
 
     /// Pick an account for local (non-sale) use of one model. Honours the
     /// lane's cooldown — a lane that just failed is unhealthy for local traffic
     /// too — but not its market pauses.
     pub fn pick_local(&mut self, provider: &str, model: &str, now: i64) -> Option<PickedAccount> {
-        self.pick_where(provider, Some(model), None, now, false)
+        self.pick_where(provider, Some(model), None, now, false, None)
     }
 
     /// Pick an account that is switched on for selling *and* whose lane for
@@ -990,7 +1000,18 @@ impl AccountPool {
         wire: Option<Wire>,
         now: i64,
     ) -> Option<PickedAccount> {
-        self.pick_where(provider, Some(model), wire, now, true)
+        self.pick_where(provider, Some(model), wire, now, true, None)
+    }
+
+    pub fn pick_at_sale_price(
+        &mut self,
+        provider: &str,
+        model: &str,
+        wire: Option<Wire>,
+        now: i64,
+        price: &asale_protocol::payload::SalePrice,
+    ) -> Option<PickedAccount> {
+        self.pick_where(provider, Some(model), wire, now, true, Some(price))
     }
 
     /// Lease at most one sell-enabled account for a recovery probe. A runtime
@@ -1089,6 +1110,7 @@ impl AccountPool {
         wire: Option<Wire>,
         now: i64,
         sell_only: bool,
+        price: Option<&asale_protocol::payload::SalePrice>,
     ) -> Option<PickedAccount> {
         let mut best: Option<usize> = None;
         for (i, a) in self.accounts.iter().enumerate() {
@@ -1104,6 +1126,21 @@ impl AccountPool {
                 continue;
             }
             let ok = match (model, sell_only) {
+                (Some(m), true) if price.is_some() => {
+                    let price = price.unwrap();
+                    let minimum = a.sell_min_ratio * 100;
+                    let minimum = if price.open_cap_basis_points > 0 {
+                        minimum.min(price.open_cap_basis_points)
+                    } else {
+                        minimum
+                    };
+                    (minimum..=a.sell_max_ratio * 100).contains(&price.basis_points)
+                        && a.sells_model(m) && a.available(now)
+                        && a.model_quota_pause(m, now).is_none()
+                        && a.lanes.get(m).is_some_and(|lane| {
+                            lane.pause_at(now).is_none() && !lane.cooldown_until.is_some_and(|c| c > now)
+                        })
+                }
                 (Some(m), true) => a.lane_available(m, now),
                 (Some(m), false) => a.lane_usable(m, now),
                 (None, _) => a.local_status(now) == "available" && a.in_use < a.concurrency_max,
@@ -1630,6 +1667,9 @@ impl AccountPool {
         let mut out = Vec::new();
         for a in &self.accounts {
             for (model, lane) in &a.lanes {
+                if !a.plan_allows_sale(model) {
+                    continue;
+                }
                 let quota_pause = a.model_quota_pause(model, now);
                 let (status, reason) = if a.antigravity_suspended {
                     ("paused", Some(PauseReason::TosViolation))
@@ -1831,6 +1871,21 @@ mod tests {
     }
 
     const LUNA: &str = "gpt-5.6-luna";
+
+    #[test]
+    fn signed_trade_price_selects_an_account_inside_its_selling_band() {
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("cheap", (5, 30)), banded("certified", (40, 80))]);
+        let price = |basis_points, open_cap_basis_points| asale_protocol::payload::SalePrice {
+            basis_points, open_cap_basis_points, signature: String::new(),
+        };
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(8_001, 0)).is_none());
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 0)).is_none());
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(4_000, 0)).is_some());
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("open", (40, 80))]);
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 3_900)).is_some());
+    }
 
     #[test]
     fn recovery_keeps_the_lane_paused_until_success_and_respects_new_pauses() {
@@ -2148,6 +2203,31 @@ mod tests {
         assert!(!opus.sell_enabled, "so the declaration leaves it out");
         // The local route ignores the sell selection entirely.
         assert!(p.pick_local("claude", OPUS, now).is_some());
+    }
+
+    #[test]
+    fn claude_pro_excludes_fable_from_sale_even_if_previously_selected() {
+        let now = 1_000;
+        let fable = "claude-fable-5";
+        let newer_fable = "claude-fable-6";
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        let mut pro = acct("pro", 1_000).with_models([OPUS, fable, newer_fable]);
+        pro.plan = Some("pro".into());
+        pro.sell_enabled = true;
+        pool.set_accounts(vec![pro.clone()]);
+        assert_eq!(pool.lane_views(now).into_iter().map(|lane| lane.model).collect::<Vec<_>>(), vec![OPUS]);
+        assert!(pool.pick_for_sale("claude", newer_fable, None, now).is_none());
+
+        pro.sell_models = vec![fable.into()];
+        pool.set_accounts(vec![pro.clone()]);
+        assert!(pool.pick_for_sale("claude", OPUS, None, now).is_none(), "a stale selection must not enable every model");
+
+        let mut max = acct("max", 1_000).with_models([fable, newer_fable]);
+        max.plan = Some("max20".into());
+        max.sell_enabled = true;
+        pool.set_accounts(vec![pro, max]);
+
+        assert_eq!(pool.pick_for_sale("claude", fable, None, now).unwrap().account_id, "max");
     }
 
     #[test]

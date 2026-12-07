@@ -30,6 +30,8 @@
 //!   [`probe`]         — buying your own lane, to prove it can be bought from
 //!   [`accounts`]      — subscription discovery/import + per-account sell rules
 //!   [`buy`]           — pointing a local AI CLI at the proxy, and back
+//!   [`certification`] — applying for the certified segment: the device's
+//!                       standing, the environment report, filing/withdrawing
 //!   [`records`]       — task records and reconciliation
 //!   [`usage`]         — sold/bought/used rollups and rate-limit windows
 //!   [`share`]         — writing the share card PNG to the user's disk
@@ -44,6 +46,7 @@ pub mod apikeys;
 pub mod app_auth;
 pub mod auth;
 pub mod buy;
+pub mod certification;
 pub mod oauth_flow;
 pub mod probe;
 pub mod records;
@@ -61,6 +64,7 @@ pub use apikeys::*;
 pub use app_auth::*;
 pub use auth::*;
 pub use buy::*;
+pub use certification::*;
 pub use oauth_flow::*;
 pub use probe::*;
 pub use records::*;

@@ -1,8 +1,9 @@
 // Small reusable UI primitives shared across pages.
 import { useState, type ReactNode, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
-import { IconCopy, IconCheck, IconAlert, IconChevronDown } from "./icons";
+import { IconCopy, IconCheck, IconAlert, IconChevronDown, IconShield } from "./icons";
 import { brandGlyph } from "./brand-marks";
+import { SEGMENTS, type Segment } from "./lib";
 
 /* Copy-to-clipboard hook: returns [copied, copy]. */
 export function useCopy(resetMs = 1600): [boolean, (text: string) => void] {
@@ -318,4 +319,77 @@ export function Ok({ children }: { children: ReactNode }) {
       <span>{children}</span>
     </p>
   ) : null;
+}
+
+/* ── Market tiers ───────────────────────────────────────────────────────────
+   The open market is the default and wears nothing: a badge on every ordinary
+   row would make the two that mean something impossible to find. Certified is
+   a neutral pill whose shield alone carries the accent; the official API is
+   the existing accent pill. Neither uses a status colour — a tier is a kind of
+   lane, not a verdict on one. */
+export function SegmentBadge({ segment, tiny = false }: { segment?: string | null; tiny?: boolean }) {
+  const { t } = useTranslation();
+  if (segment !== "certified" && segment !== "official") return null;
+  const size = tiny ? " tiny" : "";
+  return segment === "certified" ? (
+    <span className={`pill plain seg-certified${size}`} title={t("segment.certifiedTip")}>
+      <IconShield />
+      {t("segment.certified")}
+    </span>
+  ) : (
+    <span className={`pill plain accent${size}`} title={t("segment.officialTip")}>
+      {t("segment.official")}
+    </span>
+  );
+}
+
+/* Which tiers a buyer will take, as three chips. `value` is always the explicit
+   selection — all three when nothing narrows it — and the last chip standing
+   cannot be switched off: a scope with no tier in it is not a narrower market,
+   it is no market. */
+export function SegmentScope({
+  value, onChange, disabled = false, labelledBy,
+}: {
+  value: Segment[];
+  onChange: (next: Segment[]) => void;
+  disabled?: boolean;
+  labelledBy?: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="band-presets" role="group" aria-labelledby={labelledBy}>
+      {SEGMENTS.map((s) => {
+        const on = value.includes(s);
+        const last = on && value.length === 1;
+        return (
+          <button
+            key={s}
+            type="button"
+            role="checkbox"
+            aria-checked={on}
+            className={`chip${on ? " on" : ""}`}
+            disabled={disabled}
+            title={last ? t("segment.keepOne") : t(`segment.${s}Tip`)}
+            onClick={() => {
+              if (last) return;
+              onChange(SEGMENTS.filter((x) => (x === s ? !on : value.includes(x))));
+            }}
+          >
+            {on && <IconCheck />}
+            {t(`segment.${s}`)}
+          </button>
+        );
+      })}
+      <button type="button" className="chip" disabled={disabled} onClick={() => onChange(["certified", "official"])}>
+        {t("segment.certifiedAndAbove")}
+      </button>
+    </div>
+  );
+}
+
+/* A scope in words: "all" when nothing narrows it, the tier names otherwise. */
+export function segmentScopeText(t: (k: string) => string, value?: readonly string[] | null): string {
+  const picked = SEGMENTS.filter((s) => (value ?? []).includes(s));
+  if (picked.length === 0 || picked.length === SEGMENTS.length) return t("segment.all");
+  return picked.map((s) => t(`segment.${s}`)).join(" · ");
 }

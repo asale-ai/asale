@@ -985,6 +985,8 @@ async fn resuming_an_antigravity_suspension_preserves_independent_model_pauses()
 /// rebuild until the operator resumes it (spec §4.5).
 #[tokio::test(flavor = "current_thread")]
 async fn a_broken_model_stops_selling_and_waits_for_the_operator() {
+    // Claude subscription lanes are only declared with the fingerprint module.
+    asale_client_core::cloak::assume_available_for_tests();
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let _sb = Sandbox::new("lane");
     let state = signed_in_state().await;
@@ -1159,6 +1161,8 @@ async fn regenerating_the_key_rewrites_every_buying_tool() {
 /// exactly the price its operator refused.
 #[tokio::test(flavor = "current_thread")]
 async fn a_model_priced_outside_the_band_leaves_the_market() {
+    // Claude subscription lanes are only declared with the fingerprint module.
+    asale_client_core::cloak::assume_available_for_tests();
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let _sb = Sandbox::new("band");
     let state = signed_in_state().await;
@@ -1786,6 +1790,8 @@ async fn an_ordinary_sellers_leftover_endpoint_is_cleared_out() {
 /// catalogue.
 #[tokio::test(flavor = "current_thread")]
 async fn the_declaration_carries_the_cheapest_floor_of_the_serving_accounts() {
+    // Claude subscription lanes are only declared with the fingerprint module.
+    asale_client_core::cloak::assume_available_for_tests();
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let _sb = Sandbox::new("ask");
     let state = signed_in_state().await;

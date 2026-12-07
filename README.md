@@ -5,10 +5,9 @@
 # Asale Client
 
 [![publish](https://img.shields.io/github/actions/workflow/status/asale-ai/asale/release.yml?label=publish&logo=github&style=flat-square)](https://github.com/asale-ai/asale/actions/workflows/release.yml)
-[![release](https://img.shields.io/github/v/release/asale-ai/asale?include_prereleases&label=release&style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://github.com/asale-ai/asale/releases)
-[![downloads](https://img.shields.io/github/downloads/asale-ai/asale/total?style=flat-square&color=brightgreen)](https://github.com/asale-ai/asale/releases)
+[![version](https://img.shields.io/badge/version-alpha-orange?style=flat-square)](https://asale.ai/download)
 [![commit activity](https://img.shields.io/github/commit-activity/m/asale-ai/asale?style=flat-square)](https://github.com/asale-ai/asale/commits/main)
+[![license](https://img.shields.io/github/license/asale-ai/asale?style=flat-square)](LICENSE)
 [![repolish](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/asale-ai/asale/main/.repolish/badge.json&style=flat-square)](https://github.com/asale-ai/repolish)
 
 ### Share the tokens you don't use
@@ -114,8 +113,6 @@ other**, so the platform's fee ratio is verifiable. The same data is available i
 
 ## Download & install
 
-[![latest release](https://img.shields.io/github/v/release/asale-ai/asale?label=latest&color=2f7d4f)](https://github.com/asale-ai/asale/releases/latest)
-
 Free. One line does the whole thing — app, plus the `asale` command line:
 
 ```sh
@@ -149,7 +146,7 @@ and hands you the right one. Or go straight at one:
 </details>
 
 <sup>No version numbers above on purpose: each link is resolved against the newest
-[GitHub release](https://github.com/asale-ai/asale/releases) at the moment you click it, so
+release published on [asale.ai](https://asale.ai/download) at the moment you click it, so
 nothing here can go stale. A platform that release did not build lands you back on the
 download section — Windows and Linux bundles have to be produced on the matching OS
 (Tauri cannot cross-compile), see [Development · Packaging](docs/DEVELOPMENT.md#packaging).</sup>
@@ -244,7 +241,9 @@ Same claims as the [website's security page](https://asale.ai/en), mapped to the
   client **refuses any plaintext remote address** (non-loopback must be https/wss).
 - **No silent collection.** The only reported fields are a random UUID device ID, version,
   OS name and a heartbeat — no hardware fingerprinting, no IP geolocation, and usage
-  statistics never leave your machine.
+  statistics never leave your machine. The one addition is opt-in: applying for seller
+  certification sends an eight-item environment report, shown to you item by item first
+  and sent only after you consent ([the list](https://asale.ai/en/docs/privacy)).
 - **Credentials stay local.** Subscription credentials live in the OS keychain and
   `~/.asale/auths`; the server only ever receives a reference.
 
@@ -252,7 +251,13 @@ Same claims as the [website's security page](https://asale.ai/en), mapped to the
 > user's client, and at that moment the body is visible to that client. We do not — and
 > cannot — offer end-to-end encryption. **Do not send confidential material.**
 
-The client source is in this repository; every claim above can be checked against it.
+The client source is in this repository; every claim above can be checked against it. The one
+exception is the Claude Code fingerprint applied to Claude subscription requests: it ships as a
+separate, signed WebAssembly module that is not open source. It runs in an interpreter with no
+imports — no network, no files, no clock of its own — and sees only the request it is handed
+([core/src/cloak.rs](core/src/cloak.rs), [cloak-host](cloak-host)). The tools that test and meter
+the market — [llm-verify](https://crates.io/crates/llm-verify) and
+[token-meter](https://crates.io/crates/token-meter) — are open source too.
 
 ---
 

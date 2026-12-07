@@ -65,6 +65,10 @@ Get-Content $EnvFile | ForEach-Object {
     }
 }
 
+# 编译期写进二进制的构建标识：打包脚本出的就是 release，别的方式编出来的一律
+# 是 dev。它只是客户端的自述（卖家认证的环境报告里会带上），不是任何证明。
+if (-not $env:ASALE_BUILD_CHANNEL) { $env:ASALE_BUILD_CHANNEL = "release" }
+
 if (-not $env:ASALE_QUOTA_PUBKEY) {
     Die @"
 ASALE_QUOTA_PUBKEY 为空。
@@ -204,6 +208,7 @@ Write-Host "    ASALE_SERVER_API=$env:ASALE_SERVER_API"
 Write-Host "    ASALE_GATEWAY_API=$env:ASALE_GATEWAY_API"
 Write-Host "    ASALE_GATEWAY_WS=$env:ASALE_GATEWAY_WS"
 Write-Host ("    ASALE_QUOTA_PUBKEY={0}…" -f $env:ASALE_QUOTA_PUBKEY.Substring(0, [Math]::Min(16, $env:ASALE_QUOTA_PUBKEY.Length)))
+Write-Host "    ASALE_BUILD_CHANNEL=$env:ASALE_BUILD_CHANNEL"
 
 if (-not $CliOnly) {
     $tauriArgs = @("tauri", "build")

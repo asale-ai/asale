@@ -4,7 +4,7 @@ import {
   invoke, inTauri, fmtUsdt,
   type LocalRecord, type RecordsPage, type ServerRecord,
 } from "../lib";
-import { Err, Skeleton, PageHead, IconAction, Empty } from "../ui";
+import { Err, Skeleton, PageHead, IconAction, Empty, SegmentBadge } from "../ui";
 import { IconRefresh, IconRecords, IconArrowLeft, IconArrowRight, IconStore, IconChip } from "../icons";
 import { errText } from "../errors";
 
@@ -144,7 +144,12 @@ export function Records() {
                 {!useLocal && serverRows.map((r) => (
                   <tr key={r.task_id}>
                     <td className="tabular">{fmtTime(r.created_ts)}</td>
-                    <td className="mono">{r.model}</td>
+                    <td>
+                      <span className="rec-model">
+                        <span className="mono">{r.model}</span>
+                        <SegmentBadge segment={r.segment} tiny />
+                      </span>
+                    </td>
                     <td className="mono tabular">{r.in_tokens}<span className="faint"> / </span>{r.out_tokens}</td>
                     <td className="mono tabular">{fmtUsdt(role === "provider" ? r.provider_income : r.amount_usdt)}</td>
                     <td className="mono tabular" title={t(role === "provider" ? "records.incomeRatioHint" : "records.discountHint")}>
