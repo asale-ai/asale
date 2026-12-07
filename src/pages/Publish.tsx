@@ -246,15 +246,6 @@ const clampRatio = (n: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, n));
  *  halve what an upgraded seller asks. */
 const floorOf = (a: { sell_min_ratio?: number | null }) =>
   a.sell_min_ratio && a.sell_min_ratio > 0 ? clampRatio(a.sell_min_ratio) : RATIO_DEFAULT;
-/** The floor a lane actually asks at, given its model's split price.
- *
- *  An open-market lane may not ask at or above the split, so a floor set there
- *  is carried just under it instead of taking the lane off sale. The setting is
- *  kept — it comes back into force by itself when the split moves up — which is
- *  why the page shows both numbers rather than rewriting the one the seller
- *  typed. A certified lane is left as set: its range starts at the split, and
- *  what the market does with a floor below that is the server's to say, not
- *  something to guess at here. */
 /** One percentage, or the range a set of them covers — "40%" / "40–55%". */
 const pctSpan = (sorted: number[]) =>
   sorted.length === 0 ? "" : sorted.length === 1 || sorted[0] === sorted[sorted.length - 1]
@@ -274,9 +265,7 @@ const certifiable = (provider: string) => {
 };
 const effectiveFloor = (floor: number, split: number | null | undefined, certified: boolean) => {
   if (split == null) return floor;
-  // A certified lane lists from the split up, never below it — the mirror of
-  // the open market's cap, and the same arithmetic the server does.
-  if (certified) return Math.min(CERTIFIED_MAX, Math.max(floor, split));
+  if (certified) return Math.min(CERTIFIED_MAX, floor);
   return floor >= split ? Math.max(RATIO_MIN, split - 1) : floor;
 };
 
@@ -351,8 +340,7 @@ function DiscountRank({
 }: {
   lanes: Lane[];
   floor: number;
-  /** These lanes sell in the certified segment, so the split price is where
-   *  their range starts rather than where it ends. */
+  /** These lanes qualify for certified pricing. */
   certified: boolean;
   now: number;
   onResume: (lane: Lane) => void;

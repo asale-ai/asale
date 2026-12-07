@@ -318,8 +318,8 @@
     "bandHintFloor": "Sales pause below {{lo}}% of list price and resume when the price reaches that floor.",
     "split": {
       "legend": "split price",
-      "openNote": "Open-market lanes can only be listed below the split price ({{split}} for these models); certified lanes are listed from the split price up.",
-      "certifiedNote": "This device is certified: these lanes sell in the Certified tier, listed from the split price ({{split}}) up to 99%.",
+      "openNote": "Open-market listings stay below the split ({{split}} for these models). Trade prices move with supply and demand.",
+      "certifiedNote": "This device is certified. Its lanes can list below the split ({{split}}), with a listing cap of 99%.",
       "cappedNote": "On {{n}} of these models the floor is at or above the split price, so the listing is at {{eff}} instead — nothing is taken off sale. Your setting is kept and applies again once the split price is raised.",
       "set": "Set",
       "effective": "Effective",

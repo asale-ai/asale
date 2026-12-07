@@ -69,10 +69,10 @@ struct SellableCatalog {
     /// two are refreshed on different clocks.
     #[serde(default)]
     priced_at: i64,
+    #[serde(default)]
+    per_trade_quotes: bool,
     /// The administrator's split price per model, in whole percent of list
-    /// price — the line between the open market (which may ask at most one
-    /// below it) and the certified segment (which starts at it). A model
-    /// missing from the map has no split.
+    /// price. The open market may list at most one point below it.
     ///
     /// **Display only.** The gateway applies the cap to whatever this device
     /// declares; nothing here changes a declared price. It is cached so the
@@ -1026,6 +1026,7 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
         by_provider,
         ratios: previous.ratios,
         priced_at: previous.priced_at,
+        per_trade_quotes: previous.per_trade_quotes,
         splits,
     };
     store.set_setting(CATALOG_KEY, &serde_json::to_string(&fresh)?).await?;
@@ -1081,7 +1082,8 @@ pub async fn refresh_market_prices(store: &LocalStore, api_base: &str) -> anyhow
     }
 
     let mut ratios: std::collections::BTreeMap<String, i32> = Default::default();
-    for row in rows? {
+    let (rows, per_trade_quotes) = rows?;
+    for row in rows {
         let model = row.get("model").and_then(|v| v.as_str()).unwrap_or_default();
         // `ratio` is the fraction of list price, in [0.10, 1.00]. A row without
         // one says nothing about the price and is skipped rather than defaulted
@@ -1106,6 +1108,7 @@ pub async fn refresh_market_prices(store: &LocalStore, api_base: &str) -> anyhow
         .and_then(|raw| serde_json::from_str::<SellableCatalog>(&raw).ok())
         .unwrap_or_default();
     catalog.ratios = ratios;
+    catalog.per_trade_quotes = per_trade_quotes;
     catalog.priced_at = now_secs();
     store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog)?).await?;
     Ok(())
@@ -1116,7 +1119,7 @@ pub async fn refresh_market_prices(store: &LocalStore, api_base: &str) -> anyhow
 async fn fetch_ratio_rows(
     http: &reqwest::Client,
     url: &str,
-) -> anyhow::Result<Vec<serde_json::Value>> {
+) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
     let resp = http.get(url).send().await?;
     let status = resp.status();
     if !status.is_success() {
@@ -1126,6 +1129,7 @@ async fn fetch_ratio_rows(
     body.get("models")
         .and_then(|m| m.as_array())
         .cloned()
+        .map(|rows| (rows, body["per_trade_quotes"].as_bool().unwrap_or(false)))
         .ok_or_else(|| anyhow::anyhow!("{url} returned no models array: {body}"))
 }
 
@@ -2149,7 +2153,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
     // verdict is built on, so applying the band before it would forget every
     // pending re-entry on each rebuild (which is once a minute, and on every
     // account edit).
-    let ratios = catalog.map(|c| c.ratios).unwrap_or_default();
+    let catalog = catalog.unwrap_or_default();
     if let Ok(mut p) = pool.lock() {
         p.set_accounts(fresh);
         for (provider, account_id, model, reason, err, paused_at) in persisted {
@@ -2187,7 +2191,11 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
                 None => {}
             }
         }
-        p.apply_prices(&ratios, now_secs());
+        if catalog.per_trade_quotes {
+            p.apply_trade_reference_prices(&catalog.ratios);
+        } else {
+            p.apply_prices(&catalog.ratios, now_secs());
+        }
     }
     for (provider, account_id, model) in lifted_credits {
         tracing::info!(provider, account_id, model, "usage credits pause over; lane back on the market");
@@ -3895,6 +3903,27 @@ mod tests {
         assert_eq!(opus["available"].as_bool(), Some(true));
         assert_eq!(opus["ask_ratio"].as_i64(), Some(90), "the reserve is the offer");
         assert!(opus["window_remaining"].as_i64().unwrap_or(0) > 0, "with capacity behind it");
+    }
+
+    #[tokio::test]
+    async fn a_high_reference_does_not_hide_an_offer_on_a_per_trade_gateway() {
+        let store = gated_store(0).await;
+        store.set_tool_ratio_band("claude", "a@b.io", 30, 50).await.unwrap();
+        let model = "claude-opus-5";
+        let catalog = SellableCatalog {
+            fetched_at: now_secs(),
+            by_provider: [("claude".into(), vec![model.into()])].into_iter().collect(),
+            ratios: [(model.into(), 95)].into_iter().collect(),
+            per_trade_quotes: true,
+            ..Default::default()
+        };
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog).unwrap()).await.unwrap();
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        rebuild_pool(&store, &pool).await;
+        let items = build_supply_items(&store, &pool).await;
+        let offer = items.as_array().unwrap().iter().find(|i| i["model"] == model).unwrap();
+        assert_eq!(offer["ask_ratio"], 30);
+        assert_eq!(offer["available"], true);
     }
 
     /// A stale reading is simply no reading: it stops naming scope blocks and

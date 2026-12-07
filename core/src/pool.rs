@@ -930,6 +930,18 @@ impl AccountPool {
         }
     }
 
+    /// Keep offers visible on gateways that send a signed price per dispatch.
+    /// The public reference is for display, and account selection checks the
+    /// actual sale against that account's price limits.
+    pub fn apply_trade_reference_prices(&mut self, ratios: &BTreeMap<String, i32>) {
+        for account in &mut self.accounts {
+            let band = (account.sell_min_ratio, account.sell_max_ratio);
+            for (model, lane) in &mut account.lanes {
+                apply_price_band(lane, ratios.get(model).copied(), None, band);
+            }
+        }
+    }
+
     /// The cheapest floor behind each `(provider, model)` lane — the price the
     /// market is asked to pay for it, and the one price its accounts are judged
     /// against.
