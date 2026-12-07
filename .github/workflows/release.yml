@@ -43,13 +43,14 @@
 #
 #     ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY  Required for Antigravity OAuth.
 #
-#   Secrets (optional)
 #     ASALE_CLOAK_PUBKEY              Ed25519 public key (base64) of the closed-source Claude Code
 #                                     fingerprint module (WASM, fetched from the CDN). Without it
 #                                     the build never loads a module, so Claude *subscription* lanes
-#                                     are not sold; everything else works. Value: `pnpm cloak:pubkey`
-#                                     in the parent repo.
+#                                     are silently not sold — a release like that takes that supply
+#                                     off the market as sellers upgrade, so the build fails instead.
+#                                     Value: `pnpm cloak:pubkey` in the parent repo.
 #
+#   Secrets (optional)
 #     APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY
 #                                          Not set → the .app/.dmg is unsigned and Gatekeeper
 #                                          blocks it on other machines ("is damaged and can't
@@ -273,16 +274,19 @@ jobs:
             exit 1
           fi
 
+          # Fatal, like the two above: a build without it still runs and still says it is
+          # selling, but never loads the fingerprint module, so every seller who upgrades to
+          # it quietly stops offering Claude subscription lanes.
           if [[ -z "$CLOAK_PUBKEY" ]]; then
-            echo "::warning::secret ASALE_CLOAK_PUBKEY is empty: this build cannot load the Claude Code" \
-                 "fingerprint module, so it will not sell Claude subscription lanes"
+            echo "::error::secret ASALE_CLOAK_PUBKEY is empty: this build cannot load the Claude Code" \
+                 "fingerprint module, so it would not sell Claude subscription lanes." \
+                 "Value: 'pnpm cloak:pubkey' in the parent repo"
+            exit 1
           fi
 
           {
             echo "ASALE_QUOTA_PUBKEY=$QUOTA_PUBKEY"
-            if [[ -n "$CLOAK_PUBKEY" ]]; then
-              echo "ASALE_CLOAK_PUBKEY=$CLOAK_PUBKEY"
-            fi
+            echo "ASALE_CLOAK_PUBKEY=$CLOAK_PUBKEY"
             echo "ASALE_SERVER_API=${SERVER_API:-https://api.asale.ai}"
             echo "ASALE_GATEWAY_API=${GATEWAY_API:-https://gw.asale.ai}"
             echo "ASALE_GATEWAY_WS=${GATEWAY_WS:-wss://gw.asale.ai/v1/ws}"

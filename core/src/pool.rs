@@ -1134,7 +1134,14 @@ impl AccountPool {
                     } else {
                         minimum
                     };
-                    (minimum..=a.sell_max_ratio * 100).contains(&price.basis_points)
+                    // Only the floor refuses a trade. The ceiling of the band
+                    // decides when a lane is *offered* (`apply_price_band`); a
+                    // trade the gateway has already matched above it — a
+                    // priority premium, or a buyer who raised their own cap to
+                    // reach supply — pays this account more than it asked for,
+                    // and turning it down only breaks the buyer's request and
+                    // costs the lane its standing.
+                    price.basis_points >= minimum
                         && a.sells_model(m) && a.available(now)
                         && a.model_quota_pause(m, now).is_none()
                         && a.lanes.get(m).is_some_and(|lane| {
@@ -1873,15 +1880,23 @@ mod tests {
     const LUNA: &str = "gpt-5.6-luna";
 
     #[test]
-    fn signed_trade_price_selects_an_account_inside_its_selling_band() {
-        let mut pool = AccountPool::new(Strategy::RoundRobin);
-        pool.set_accounts(vec![banded("cheap", (5, 30)), banded("certified", (40, 80))]);
+    fn signed_trade_price_selects_an_account_at_or_above_its_floor() {
         let price = |basis_points, open_cap_basis_points| asale_protocol::payload::SalePrice {
             basis_points, open_cap_basis_points, signature: String::new(),
         };
-        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(8_001, 0)).is_none());
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("certified", (40, 80))]);
         assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 0)).is_none());
         assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(4_000, 0)).is_some());
+        // Above the band's ceiling is more than the account asked for — a
+        // priority premium or an escalated match. It is served, not refused.
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(8_001, 0)).is_some());
+        assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(13_000, 0)).is_some());
+        // With two accounts, the price still picks the one whose floor it meets.
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![banded("cheap", (5, 30)), banded("certified", (40, 80))]);
+        let picked = pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 0)).unwrap();
+        assert_eq!(picked.account_id, "cheap");
         let mut pool = AccountPool::new(Strategy::RoundRobin);
         pool.set_accounts(vec![banded("open", (40, 80))]);
         assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 3_900)).is_some());

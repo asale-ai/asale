@@ -1376,6 +1376,7 @@
       "badPrefix": "That API key has the wrong format.",
       "unknown": "That API key is not recognised.",
       "disabled": "That API key has been disabled.",
+      "badMaxRatio": "The price ceiling must be between {{min}}% and {{max}}% of list price.",
       "badSegments": "Channel scope must include at least one of open market, certified or official."
     },
     "gateway": {
@@ -1552,7 +1553,12 @@
       "unknownMode": "That is not one of the three firewall modes.",
       "badPatch": "Firewall settings must be sent as an object."
     },
+    "records": {
+      "badSegment": "The segment must be open, certified or official."
+    },
     "certification": {
+      "ownApplication": "An administrator cannot approve their own application. Ask another administrator to review it.",
+      "belowBarNow": "The applicant's reputation is now {{reputation}}, below the {{min}} certification requires. Reject the application, or review it again later.",
       "alreadyFiled": "This device already has a pending or approved certification.",
       "badDecision": "Decision must be approve, reject or revoke.",
       "alreadyDecided": "This application is no longer in a state that decision applies to. Refresh and check again.",
