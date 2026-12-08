@@ -279,7 +279,7 @@ pub async fn dress(op: Op, body: Vec<u8>, session_id: &str, oauth: bool) -> Resu
         // The executor's own tests are about the relay, not the fingerprint
         // (that is `pnpm test:cloak`): stand in with a pass-through.
         let _ = (op, body, session_id, oauth);
-        return Ok(CloakResult { body: None, headers: Vec::new(), drop_headers: Vec::new(), cloaked: false });
+        return Ok(CloakResult { body: None, headers: Vec::new(), drop_headers: Vec::new(), cloaked: false, tool_names: Vec::new() });
     }
     let cloak = current().ok_or("no Claude Code fingerprint module is loaded")?;
     let req = CloakRequest {

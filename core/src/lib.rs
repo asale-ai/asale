@@ -24,6 +24,7 @@ pub mod reconcile;
 pub mod security;
 pub mod seller_status;
 pub mod store;
+pub mod tool_names;
 pub mod upgrade;
 pub mod ws;
 

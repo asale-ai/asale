@@ -155,6 +155,10 @@ async fn main() {
         let body = dressed.body.clone().unwrap_or(raw);
         println!("\n== {f}  ({} bytes on the wire, cloaked={})", body.len(), dressed.cloaked);
         describe(&body);
+        if !dressed.tool_names.is_empty() {
+            let shown: Vec<String> = dressed.tool_names.iter().map(|(a, o)| format!("{o}→{a}")).collect();
+            println!("   renamed tools: {}", shown.join(", "));
+        }
         if mode != "send" {
             for (k, v) in &dressed.headers {
                 let shown = if v.len() > 90 { format!("{}…", &v[..90]) } else { v.clone() };

@@ -214,7 +214,7 @@ impl Cloak {
             Some(b) => Some(B64.decode(b.as_bytes()).map_err(|e| format!("module body: {e}"))?),
             None => None,
         };
-        Ok(CloakResult { body, headers: out.headers, drop_headers: out.drop_headers, cloaked: out.cloaked })
+        Ok(CloakResult { body, headers: out.headers, drop_headers: out.drop_headers, cloaked: out.cloaked, tool_names: out.tool_names })
     }
 }
 
@@ -263,6 +263,9 @@ impl CloakRequest {
             "install_seed": self.install_seed,
             "nonce": self.nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "versions": {"claude_code": self.claude_code_version},
+            // Every caller of this host puts response tool names back from
+            // [`CloakResult::tool_names`].
+            "tool_aliases": true,
         })
     }
 
@@ -283,6 +286,8 @@ struct WireOut {
     #[serde(default)]
     cloaked: bool,
     #[serde(default)]
+    tool_names: Vec<(String, String)>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -297,6 +302,11 @@ pub struct CloakResult {
     pub drop_headers: Vec<String>,
     /// Whether the body fingerprint went on.
     pub cloaked: bool,
+    /// Tools the module renamed in the request, as `(sent name, original
+    /// name)`. The caller must put the original back wherever the response
+    /// names one of them (`tool_use` blocks), or the client sees a tool it
+    /// never declared.
+    pub tool_names: Vec<(String, String)>,
 }
 
 /// The module baked into this binary at build time, if release packaging set

@@ -678,6 +678,9 @@ pub async fn execute(
     // Only the streaming path leaves this loop. A buffered answer is read, sent
     // and returned from *inside* it, so a read that breaks part-way can still
     // fall through to another local account — see the `body:` arm below.
+    // Tools the fingerprint module renamed on the attempt that answered,
+    // put back in the answer below.
+    let mut tool_names: crate::tool_names::ToolNames;
     let (lease, resp, status) = loop {
         let lease_result = if recovery {
             tokens.acquire_recovery(&provider, &model).ok_or(LeaseFailure::NoAccount)
@@ -801,6 +804,7 @@ pub async fn execute(
         // npm last moved.
         let codex_identity = provider == "codex" && custom.is_none();
         let mut body = B64.decode(req.upstream.body_b64.as_bytes()).unwrap_or_default();
+        tool_names = crate::tool_names::ToolNames::default();
         // The token injected below is a Claude Code subscription credential.
         // Anthropic decides "plan vs extra usage" from how much the request reads
         // like the official CLI, so the whole fingerprint is built here, where the
@@ -866,6 +870,7 @@ pub async fn execute(
                 body = patched;
             }
             cloaked = d.cloaked;
+            tool_names = crate::tool_names::ToolNames::new(d.tool_names);
             if claude_identity {
                 for (k, v) in d.headers {
                     builder = builder.header(k, v);
@@ -1486,6 +1491,7 @@ pub async fn execute(
                 }
             }
         } else { body };
+        let body = tool_names.restore_body(body);
         let usage = usage_from_body(&body);
         if recovery && (200..300).contains(&status)
             && asale_protocol::recovery::healthy(recovery_wire(), &body, false)
@@ -1532,6 +1538,7 @@ pub async fn execute(
     let mut scan = UsageScanner::new();
     let mut budget_hit = false;
     let mut recovery_reply = recovery.then(Vec::new);
+    let mut renamer = crate::tool_names::StreamRestorer::new(tool_names);
 
     loop {
         let next = tokio::select! {
@@ -1586,12 +1593,15 @@ pub async fn execute(
         if scan.usage().output_tokens > req.budget_tokens && req.budget_tokens > 0 {
             budget_hit = true;
         }
-        let _ = out.send(Envelope::with_id(
-            &task_id,
-            protocol::T_STREAM_CHUNK,
-            json!({"task_id": task_id, "seq": seq, "data_b64": B64.encode(&bytes)}),
-        ));
-        seq += 1;
+        let outgoing = renamer.push(&bytes);
+        if !outgoing.is_empty() {
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_STREAM_CHUNK,
+                json!({"task_id": task_id, "seq": seq, "data_b64": B64.encode(&outgoing)}),
+            ));
+            seq += 1;
+        }
         if budget_hit {
             // Only an error if there was something left to cut off. A stream
             // that has already signed off delivered a whole answer, and ending
@@ -1608,6 +1618,16 @@ pub async fn execute(
             }
             break;
         }
+    }
+
+    // A line the tool renamer was still holding for its newline.
+    let tail = renamer.finish();
+    if !tail.is_empty() {
+        let _ = out.send(Envelope::with_id(
+            &task_id,
+            protocol::T_STREAM_CHUNK,
+            json!({"task_id": task_id, "seq": seq, "data_b64": B64.encode(&tail)}),
+        ));
     }
 
     // stream_end with the best usage we have — including a final frame that
