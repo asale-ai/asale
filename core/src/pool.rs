@@ -384,6 +384,10 @@ pub enum UpstreamErrorKind {
     /// The model needs usage credits this account does not have. See
     /// [`PauseReason::Credits`].
     CreditsRequired,
+    /// Anthropic billed one request as a third-party app (`400 … draw from your
+    /// extra usage, not your plan limits`). A verdict on that request, with the
+    /// subscription window untouched: the lane backs off, the account does not.
+    ThirdPartyWall,
 }
 
 /// Selection strategy (spec §4).
@@ -660,9 +664,8 @@ impl AccountRuntime {
     /// Replace the previous snapshot's pauses, keeping runtime lane state intact.
     pub fn apply_quota_gate(&mut self, gate: Option<&crate::quota::QuotaGate>, snapshot_end: i64) -> bool {
         let account_pause = gate
-            .and_then(|g| g.account_window.as_ref())
-            .filter(|w| w.reaches(self.sell_window_limit))
-            .map(|w| w.reset_at.unwrap_or(0));
+            .filter(|_| self.sell_window_limit > 0)
+            .and_then(|g| g.account_resume_at(self.sell_window_limit));
         let mut model_pauses = BTreeMap::new();
         if let Some(gate) = gate {
             let limit = gate.model_threshold(self.sell_window_limit);
@@ -1344,7 +1347,18 @@ impl AccountPool {
             // the upstream's bad minute, not a fault the operator can fix. It
             // backs the lane off on a capped cycle and comes back by itself —
             // never the breaker, which needs a human and survives a restart.
-            UpstreamErrorKind::ServerError => {
+            //
+            // The third-party wall rides the same cycle for a different reason.
+            // It is not the account's limit — the plan window it would be read
+            // against has not moved — so it must never raise `a.cooldown_until`:
+            // doing that (as the `RateLimited` arm does, rightly, for a real
+            // subscription 429) took every model of an account off the market
+            // for fifteen minutes over one refused request. Nor is it a pause:
+            // there is nothing for the seller to wait out or switch back on, and
+            // the next request on this very lane is as likely as not to be
+            // served. A lane that keeps drawing it climbs to the ten-minute rung
+            // and the first success puts it back at the bottom.
+            UpstreamErrorKind::ServerError | UpstreamErrorKind::ThirdPartyWall => {
                 let lane = a.lanes.entry(model.to_string()).or_default();
                 lane.last_error = detail.to_string();
                 lane.fail_streak += 1;
@@ -2450,6 +2464,65 @@ mod tests {
         assert!(p.pick_for_sale("claude", HAIKU, None, now).is_some(), "its sibling keeps selling");
         assert!(!p.any_sellable("claude", OPUS, now));
         assert!(p.any_sellable("claude", HAIKU, now));
+    }
+
+    /// 2026-12-08: one `400 … draw from your extra usage` on one model put all
+    /// three of a Pro account's models into a fifteen-minute cooldown with 60%
+    /// of its window unused, because it arrived here as `RateLimited`.
+    #[test]
+    fn third_party_wall_cools_the_lane_and_never_the_account() {
+        let now = crate::antigravity::unix_now();
+        let (opus, sonnet, haiku) = ("claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5");
+        let mut account = AccountRuntime::new("claude", "a", "ref").with_models([opus, sonnet, haiku]);
+        account.sell_enabled = true;
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![account]);
+
+        pool.pick_for_sale("claude", opus, None, now).unwrap();
+        let paused = pool.on_error("claude", "a", opus, UpstreamErrorKind::ThirdPartyWall, "third-party wall", now);
+        assert_eq!(paused, None, "not a pause: nothing for the seller to wait out or switch back on");
+
+        let a = pool.find("claude", "a").unwrap();
+        assert_eq!(a.cooldown_until, None, "the account's plan window was never the problem");
+        assert_eq!(a.lanes[opus].paused, None);
+        assert_eq!(a.lanes[opus].cooldown_until, Some(now + SERVER_ERROR_BACKOFF[0]));
+
+        // The siblings keep selling; the lane that drew it sits out one rung.
+        assert!(pool.any_sellable("claude", sonnet, now));
+        assert!(pool.any_sellable("claude", haiku, now));
+        assert!(!pool.any_sellable("claude", opus, now));
+        assert!(pool.any_sellable("claude", opus, now + SERVER_ERROR_BACKOFF[0]));
+
+        // A lane that keeps drawing it climbs, and stops at the top rung
+        // instead of tripping the breaker.
+        for rung in 1..SERVER_ERROR_BACKOFF.len() + 2 {
+            let paused = pool.on_error("claude", "a", opus, UpstreamErrorKind::ThirdPartyWall, "third-party wall", now);
+            assert_eq!(paused, None);
+            let expected = SERVER_ERROR_BACKOFF[rung.min(SERVER_ERROR_BACKOFF.len() - 1)];
+            assert_eq!(pool.find("claude", "a").unwrap().lanes[opus].cooldown_until, Some(now + expected));
+        }
+        assert!(pool.any_sellable("claude", sonnet, now));
+
+        // One served request and it starts from the bottom again.
+        pool.on_success("claude", "a", opus, 10);
+        let a = pool.find("claude", "a").unwrap();
+        assert_eq!(a.lanes[opus].fail_streak, 0);
+        assert_eq!(a.lanes[opus].cooldown_until, None);
+    }
+
+    /// The contrast the test above depends on: a real subscription 429 is the
+    /// account's, and still takes every model with it.
+    #[test]
+    fn a_real_claude_429_still_cools_the_whole_account() {
+        let now = crate::antigravity::unix_now();
+        let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5");
+        let mut account = AccountRuntime::new("claude", "a", "ref").with_models([opus, sonnet]);
+        account.sell_enabled = true;
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![account]);
+        pool.pick_for_sale("claude", opus, None, now).unwrap();
+        pool.on_error("claude", "a", opus, UpstreamErrorKind::RateLimited { reset_at: None }, "429", now);
+        assert!(!pool.any_sellable("claude", sonnet, now));
     }
 
     #[test]

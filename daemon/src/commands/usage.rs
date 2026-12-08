@@ -673,22 +673,13 @@ pub(crate) fn quota_snapshot_key(provider: &str, account_id: &str) -> String {
     format!("quota_snapshot:{provider}:{account_id}")
 }
 
-/// How old a banked reading may be and still gate what this account sells.
-///
-/// Generous, because the alternative is worse and because the reading does not
-/// go stale the way a cache does: [`quota::serviceable_tokens`] keeps
-/// subtracting what this device has sold since it was taken, so an ageing
-/// snapshot converges on the local estimate instead of drifting away from it.
-/// What ages badly is the *other* direction — usage this device cannot see, the
-/// operator's own Claude Code session — and an hour bounds that.
+/// How old a banked reading may be for display and operator thresholds.
+/// A Claude account window confirmed exhausted with a known reset still gates
+/// sales until that reset, even if the vendor is temporarily unreachable.
 pub(crate) const GATE_SNAPSHOT_MAX_AGE: i64 = 3600;
 
-/// The provider's own verdict on what this account may still sell, and when the
-/// reading was taken.
-///
-/// `None` when there is no reading, when it is older than
-/// [`GATE_SNAPSHOT_MAX_AGE`], or when every window in it has already reset —
-/// sell thresholds are evaluated only with a current reading.
+/// The provider's own verdict on what this account may still sell, and when
+/// the reading was taken.
 ///
 /// Read per account and never shared across a provider's accounts, unlike
 /// [`banked_quota`]: two Claude logins can be two different subscriptions, and
@@ -703,11 +694,18 @@ pub(crate) async fn account_quota_gate(
     let raw = store.get_setting(&quota_snapshot_key(provider, account_id)).await.ok().flatten()?;
     let snap: Value = serde_json::from_str(&raw).ok()?;
     let at = snap.get("at").and_then(Value::as_i64)?;
-    if now - at > GATE_SNAPSHOT_MAX_AGE {
-        return None;
-    }
     let windows = snap.get("windows")?.as_array()?;
-    let gate = asale_client_core::quota::gate_from_windows(windows, now)?;
+    let mut gate = asale_client_core::quota::gate_from_windows(windows, now)?;
+    if now.saturating_sub(at) > GATE_SNAPSHOT_MAX_AGE {
+        if !asale_protocol::ids::is_claude_family(provider) {
+            return None;
+        }
+        gate.account_windows.retain(|w| w.exhausted() && w.reset_at.is_some());
+        gate.model_windows.clear();
+        if gate.account_windows.is_empty() {
+            return None;
+        }
+    }
     Some((gate, at))
 }
 
@@ -1874,7 +1872,7 @@ mod tests {
 
         let gate = gate_of(&w, NOW).expect("the synthetic account-wide window feeds the gate");
         assert!(!gate.exhausted(), "Flash is still sellable");
-        assert_eq!(gate.account_window.as_ref().unwrap().used_percent, 25.0);
+        assert_eq!(gate.account_window().unwrap().used_percent, 25.0);
         // Pro is spent, and only Pro.
         assert!(gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("gemini", "gemini-3-pro")));
         assert!(!gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("gemini", "gemini-3-flash")));
@@ -1889,7 +1887,7 @@ mod tests {
         ]});
         let w = normalize_gemini_buckets(&body);
         assert_eq!(w.iter().filter(|x| x["key"] == "1d").count(), 1);
-        assert_eq!(gate_of(&w, NOW).unwrap().account_window.unwrap().used_percent, 60.0);
+        assert_eq!(gate_of(&w, NOW).unwrap().account_window().unwrap().used_percent, 60.0);
     }
 
     /// A body with no readable fraction must not read as a free window.
@@ -1917,7 +1915,7 @@ mod tests {
         assert_eq!(w[1]["window_seconds"], 18_000);
 
         let gate = gate_of(&w, NOW).unwrap();
-        assert_eq!(gate.account_window.as_ref().unwrap().key, "7d");
+        assert_eq!(gate.account_window().unwrap().key, "7d");
         assert!(gate.model_windows.iter().any(|w| w.exhausted() && w.matches_model("kimi", "kimi-k2.7-turbo")), "a spent model window blocks that model");
     }
 
@@ -1968,7 +1966,7 @@ mod tests {
         // three-and-a-half-day window.
         assert_eq!(w[0]["key"], "7d");
         assert_eq!(w[0]["label"], "7d requests");
-        assert_eq!(gate_of(&w, NOW).unwrap().account_window.unwrap().used_percent, 75.0);
+        assert_eq!(gate_of(&w, NOW).unwrap().account_window().unwrap().used_percent, 75.0);
     }
 
     /// The horizon a header reports shrinks all week; the window it belongs to

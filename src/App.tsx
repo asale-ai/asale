@@ -4,7 +4,7 @@ import { invoke, inTauri, isDaemonDown, waitForDaemon, type Profile } from "./li
 import {
   IconDashboard, IconPublish, IconConsume, IconWallet,
   IconRecords, IconUsage, IconGauge, IconAccount, IconSettings,
-  IconGlobe, IconGithub, IconShare, IconKey, IconShield, IconSparkle,
+  IconGlobe, IconGithub, IconShare, IconKey, IconShield,
   IconPanelLeft,
 } from "./icons";
 import { openExternal } from "./shell";
@@ -27,7 +27,6 @@ const Limits = lazy(() => import("./pages/Limits").then((m) => ({ default: m.Lim
 const Account = lazy(() => import("./pages/Account").then((m) => ({ default: m.Account })));
 const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
 const Security = lazy(() => import("./pages/Security").then((m) => ({ default: m.Security })));
-const Apps = lazy(() => import("./pages/Apps").then((m) => ({ default: m.Apps })));
 // Lazy for the same reason the pages are: the sheet carries fifteen brand
 // marks and a QR encoder, and most sessions never open it.
 const EarningsShareDialog = lazy(() =>
@@ -36,11 +35,10 @@ const EarningsShareDialog = lazy(() =>
 
 const NAV_COLLAPSED = "asale:nav-collapsed";
 
-type Tab = "dashboard" | "apps" | "publish" | "consume" | "apikeys" | "usage" | "limits" | "wallet" | "records" | "security" | "account" | "settings";
+type Tab = "dashboard" | "publish" | "consume" | "apikeys" | "usage" | "limits" | "wallet" | "records" | "security" | "account" | "settings";
 
 const ICONS: Record<Tab, JSX.Element> = {
   dashboard: <IconDashboard />,
-  apps: <IconSparkle />,
   publish: <IconPublish />,
   consume: <IconConsume />,
   apikeys: <IconKey />,
@@ -57,12 +55,7 @@ const ICONS: Record<Tab, JSX.Element> = {
 // `account` is not listed here — it is rendered as the user card at the very
 // bottom of the sidebar (see App below).
 const NAV: Array<{ label?: string; items: Tab[] } | "spacer"> = [
-  // Apps rides with the overview rather than under a group label. It is the
-  // only tab that is a *place to do work* rather than a readout or a switch,
-  // and filing it beside the two trading switches would have suggested it is
-  // one of them. It used to be a single entry labelled "Chat"; there are three
-  // applications now, so the entry names the shelf and the page shows them.
-  { items: ["dashboard", "apps"] },
+  { items: ["dashboard"] },
   { label: "groupTrade", items: ["publish", "consume"] },
   { label: "groupUsage", items: ["usage", "limits"] },
   { label: "groupFinance", items: ["wallet", "records"] },
@@ -218,8 +211,7 @@ export function App() {
               tauri.dev.conf.json is never shown — this is what tells a dev
               instance apart from the installed release beside it. */}
           {import.meta.env.DEV && <span className="logo-badge">dev</span>}
-          {/* Top-right of the panel it folds, same glyph everywhere (studio,
-              swarm, aeo, the website's console). It used to be the last row of
+          {/* Top-right of the panel it folds, same glyph everywhere (Studio and the website console). It used to be the last row of
               the rail with a left arrow on it, which read as "back" and sat as
               far from the edge it moves as a control can get. Folded, the rail
               is one column wide, so it drops under the mark rather than beside
@@ -308,7 +300,6 @@ export function App() {
               {/* The overview map calls out the reader's own country, and the
                   only place that is known is the profile polled above. */}
               {tab === "dashboard" && <Dashboard onNavigate={setTab} region={profile?.region ?? ""} />}
-              {tab === "apps" && <Apps />}
               {tab === "publish" && <Publish />}
               {tab === "consume" && <Consume />}
               {tab === "apikeys" && <ApiKeys />}

@@ -2934,31 +2934,3 @@ table.tbl .td-note { font-size: var(--fs-micro); color: var(--fg-3); font-weight
 }
 .tabs button.active .tab-count { color: var(--fg-2); }
 .fw-more { margin-top: var(--s8); }
-
-/* ── Apps ───────────────────────────────────────────────────────────────────
-   The card list. Three applications, one sentence each — a grid rather than a
-   column, because a sentence is what makes them distinguishable and stacking
-   them full-width made three of them read as a settings list. */
-.app-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: var(--s12); }
-.app-cards .app-card {
-  margin: 0; display: flex; flex-direction: column; align-items: flex-start;
-  gap: var(--s8); text-align: left; cursor: pointer;
-  transition: border-color var(--dur) var(--ease), transform var(--dur) var(--ease);
-}
-.app-card:hover { border-color: var(--line-2); transform: translateY(-2px); }
-.app-card-ico {
-  width: 36px; height: 36px; border-radius: var(--r-sm); display: grid; place-items: center;
-  background: var(--surface-2); color: var(--accent);
-}
-.app-card-name { font-weight: 600; }
-.app-card-sub { color: var(--fg-2); font-size: var(--fs-meta); line-height: 1.6; flex: 1; }
-.app-card-go {
-  display: inline-flex; align-items: center; gap: var(--s4);
-  color: var(--fg); font-size: var(--fs-meta);
-}
-
-/* An open application owns the window: the app's own top bar is hidden while
-   it is, so the frame runs edge to edge, top to bottom. Hidden rather than
-   unmounted — the status readout inside it polls, and remounting would restart
-   the poll. */
-.topbar.hidden { display: none; }

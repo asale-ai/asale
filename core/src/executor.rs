@@ -209,6 +209,10 @@ pub enum TaskOutcome {
     /// up rather than to wait out a window that will never reset on its own.
     /// See [`quota_exhausted`].
     QuotaExhausted { reset_at: Option<i64> },
+    /// Anthropic billed this *request* as a third-party app and the account has
+    /// no extra usage to pay for it. The plan window is untouched, so only the
+    /// lane steps aside — never the account. See [`third_party_wall`].
+    ThirdPartyWall,
     /// The model is served to this account only against usage credits it does
     /// not have. A fact about one `(account, model)` like [`TaskOutcome::Unsupported`],
     /// but one the seller can fix with a billing switch. See [`credits_required`].
@@ -329,6 +333,33 @@ pub fn unsupported_model(status: u16, body: &str) -> bool {
 /// gateway re-reads the same body for sellers still on an older client.
 pub fn quota_exhausted(status: u16, body: &str) -> bool {
     asale_protocol::is_out_of_credit(status, body)
+}
+
+/// Anthropic's "Third-party apps now draw from your extra usage, not your plan
+/// limits" on a lane that sells the *plan*.
+///
+/// It shares a sentence with [`quota_exhausted`] and is a different fact. That
+/// one says the account cannot pay for anything; this one says Anthropic's
+/// classifier did not take one request for Claude Code, moved it onto
+/// extra-usage billing, and found nothing there. The subscription window is
+/// not spent and is not consulted — the request that follows, shaped a little
+/// differently, is served from it as usual.
+///
+/// Read as a quota wall it was cooled like a 429, and a subscription 429 is
+/// account-wide: one such 400 on one model took every model the account sells
+/// off the market for fifteen minutes with 60% of its window unused
+/// (2026-12-08). CLIProxyAPI, which meets the same refusal, treats a 400 as the
+/// request's and cools nothing; the lane-only step taken here is the middle,
+/// because a lane that just answered a buyer with this should not win the very
+/// next match either.
+///
+/// `claude_extra` is excluded on purpose: there the lane *is* the extra-usage
+/// balance, and this sentence means it has run out.
+pub fn third_party_wall(provider: &str, status: u16, body: &str) -> bool {
+    (400..500).contains(&status)
+        && asale_protocol::ids::is_claude_family(provider)
+        && provider != "claude_extra"
+        && body.to_ascii_lowercase().contains("draw from your extra usage")
 }
 
 /// Whether a non-429 4xx is really a rate limit.
@@ -1177,6 +1208,10 @@ pub async fn execute(
                 s if rate_limited(s, &detail) => TaskOutcome::RateLimited { reset_at },
                 401 | 403 => refusal_outcome(status, &detail),
                 s if s >= 500 => TaskOutcome::ServerError,
+                // Ahead of the quota arm, which matches the same sentence: on a
+                // plan lane it is a verdict on this request, not on the account's
+                // balance. See [`third_party_wall`].
+                s if third_party_wall(&provider, s, &detail) => TaskOutcome::ThirdPartyWall,
                 // A 400 that is really "out of credit" — cools the account like the
                 // 429 it should have been. See [`quota_exhausted`].
                 s if quota_exhausted(s, &detail) => TaskOutcome::QuotaExhausted { reset_at },
@@ -1215,9 +1250,14 @@ pub async fn execute(
             // the lane is bad (move it, and hold the lane responsible), the
             // upstream is having a moment (move it).
             let (code, retriable) = match &outcome {
-                TaskOutcome::QuotaExhausted { .. } | TaskOutcome::RateLimited { .. } | TaskOutcome::ModelCapacity { .. } => {
-                    (protocol::codes::UPSTREAM_RATE_LIMIT, true)
-                }
+                // `ThirdPartyWall` keeps the code the gateway already knows for
+                // this body: retriable, the supply entry is pulled for the
+                // moment, and it weighs on reputation as a limit rather than a
+                // fault. What changed is only how wide the *seller's* pool cools.
+                TaskOutcome::QuotaExhausted { .. }
+                | TaskOutcome::ThirdPartyWall
+                | TaskOutcome::RateLimited { .. }
+                | TaskOutcome::ModelCapacity { .. } => (protocol::codes::UPSTREAM_RATE_LIMIT, true),
                 TaskOutcome::AuthFailed => (protocol::codes::TOKEN_EXPIRED, true),
                 TaskOutcome::Unsupported
                 | TaskOutcome::CreditsRequired
@@ -1239,6 +1279,9 @@ pub async fn execute(
             let account_scoped = matches!(
                 &outcome,
                 TaskOutcome::QuotaExhausted { .. }
+                    // Another account may have extra usage switched on, and the
+                    // buyer is better served by one try there than by a refusal.
+                    | TaskOutcome::ThirdPartyWall
                     | TaskOutcome::RateLimited { .. }
                     // Antigravity's model capacity is this account's shard being
                     // full (CLIProxyAPI switches auth on it); another account
@@ -3797,12 +3840,26 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
         assert!(!rate_limited(400, r#"{"error":{"message":"max_tokens: 99999 > 32000"}}"#));
     }
 
+    /// The sentence is one, the fact is two. On a lane that sells the plan it
+    /// is Anthropic's verdict on a single request and must not be read as the
+    /// account's balance; on `claude_extra` the balance is exactly what it is.
     #[test]
-    fn third_party_usage_wall_cools_the_account() {
+    fn third_party_usage_wall_is_the_requests_on_a_plan_lane() {
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going."}}"#;
+        // The shared vocabulary still matches — the gateway reads it too.
         assert!(quota_exhausted(400, body));
+        assert!(third_party_wall("claude", 400, body));
+        assert!(third_party_wall("claude_work", 400, body));
+        // The extra-usage lane has no plan behind it to fall back on.
+        assert!(!third_party_wall("claude_extra", 400, body));
+        // Nobody else speaks this sentence about a plan.
+        assert!(!third_party_wall("openrouter", 400, body));
+        // And an empty balance in any other words is still an empty balance.
+        assert!(!third_party_wall("claude", 400, r#"{"error":{"code":"insufficient_user_quota"}}"#));
+        assert!(!third_party_wall("claude", 402, r#"{"error":{"code":402}}"#));
         // Ordinary 400s stay the consumer's problem.
         assert!(!quota_exhausted(400, r#"{"error":{"message":"max_tokens: 99999 > 32000"}}"#));
+        assert!(!third_party_wall("claude", 400, r#"{"error":{"message":"max_tokens: 99999 > 32000"}}"#));
     }
 
     /// The same wall, in the other vocabularies sellers actually hit. Each of
@@ -3847,9 +3904,31 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
         assert_eq!(e.payload["retriable"], true, "the buyer must reach another seller");
         assert_eq!(
             outcomes.lock().unwrap().as_slice(),
-            [TaskOutcome::QuotaExhausted { reset_at: None }],
-            "and the account is cooled, not credited with a success"
+            [TaskOutcome::ThirdPartyWall],
+            "the lane steps aside — and it is not reported as the account's quota, \
+             which would cool every model the account sells"
         );
+    }
+
+    /// Same body, the lane that sells extra usage itself: there it *is* the
+    /// balance, and the account-wide reading is the right one.
+    #[tokio::test]
+    async fn the_usage_wall_on_the_extra_usage_lane_is_still_an_empty_balance() {
+        let url = spawn_http(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 118\r\nConnection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Third-party apps now draw from your extra usage.\"}}",
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tok = ReportingToken { outcomes: outcomes.clone() };
+        let mut r = req(&url, "claude", 0);
+        r.upstream.provider = "claude_extra".into();
+        execute(&crate::http::plain(), &tok, r, &tx, None, &test_verifier(), never_canceled()).await;
+
+        let frames = drain(&mut rx);
+        let e = frames.iter().find(|f| f.msg_type == protocol::T_ERROR).unwrap();
+        assert_eq!(e.payload["code"], "UPSTREAM_RATE_LIMIT");
+        assert_eq!(outcomes.lock().unwrap().as_slice(), [TaskOutcome::QuotaExhausted { reset_at: None }]);
     }
 
     #[tokio::test]

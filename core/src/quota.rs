@@ -17,13 +17,9 @@
 //!
 //! # What this gate may and may not do
 //!
-//! It may take a lane off the market for a **model-scoped** window the vendor
-//! says is spent (below), and it may name the instant a spent window returns.
-//! It does **not** turn a percentage into a token headroom any more: no local
-//! arithmetic decides that a subscription is finished. That verdict belongs to
-//! the upstream, and it delivers it as a 429 —
-//! `pool::AccountPool::on_error` cools the account until the reset the upstream
-//! itself names.
+//! An exhausted account window gates the whole subscription. An exhausted
+//! model window gates only matching lanes. Usage percentages are never used
+//! to estimate token headroom. Request-time rejections can also pause lanes.
 //!
 //! # Model-scoped windows
 //!
@@ -45,23 +41,45 @@ pub struct QuotaWindow {
 /// What a provider's own rate-limit windows allow this account to sell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaGate {
-    /// The most used window that applies to every model, if supplied.
-    pub account_window: Option<QuotaWindow>,
+    /// All current windows that apply to every model.
+    pub account_windows: Vec<QuotaWindow>,
     pub model_windows: Vec<QuotaWindow>,
 }
 
 impl QuotaGate {
-    pub fn exhausted(&self) -> bool {
-        self.account_window.as_ref().is_some_and(QuotaWindow::exhausted)
+    /// Compatibility summary for clients that display a single window.
+    pub fn account_window(&self) -> Option<&QuotaWindow> {
+        self.account_windows.iter().reduce(|most_used, window| {
+            if window.used_percent > most_used.used_percent {
+                window
+            } else {
+                most_used
+            }
+        })
     }
 
-    pub fn sell_threshold_reached(&self, limit: i64) -> bool {
-        self.account_window.as_ref().is_some_and(|w| w.reaches(limit))
+    pub fn exhausted(&self) -> bool {
+        self.blocking_account_windows(0).next().is_some()
+    }
+
+    pub fn blocking_account_windows(&self, limit: i64) -> impl Iterator<Item = &QuotaWindow> {
+        self.account_windows.iter().filter(move |w| w.exhausted() || w.reaches(limit))
+    }
+
+    /// All blocking windows must roll over. Some(0) indicates a block with an
+    /// unknown reset, and None means there are no blocking windows.
+    pub fn account_resume_at(&self, limit: i64) -> Option<i64> {
+        let mut latest = None;
+        for window in self.blocking_account_windows(limit) {
+            let Some(reset) = window.reset_at else { return Some(0) };
+            latest = Some(latest.unwrap_or(0).max(reset));
+        }
+        latest
     }
 
     /// Display-only summary for providers reporting model windows alone.
     pub fn model_average(&self) -> Option<f64> {
-        (self.account_window.is_none() && !self.model_windows.is_empty()).then(|| {
+        (self.account_windows.is_empty() && !self.model_windows.is_empty()).then(|| {
             self.model_windows.iter().map(|w| w.used_percent).sum::<f64>()
                 / self.model_windows.len() as f64
         })
@@ -69,7 +87,7 @@ impl QuotaGate {
 
     /// The custom threshold applies per model when there is no account window.
     pub fn model_threshold(&self, limit: i64) -> i64 {
-        if self.account_window.is_none() {
+        if self.account_windows.is_empty() {
             limit
         } else {
             0
@@ -191,7 +209,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// Build the gate from a provider's normalised windows. Omit unreadable
 /// windows and readings from windows that have already rolled over.
 pub fn gate_from_windows(windows: &[Value], now: i64) -> Option<QuotaGate> {
-    let mut account_window: Option<QuotaWindow> = None;
+    let mut account_windows = Vec::new();
     let mut model_windows = Vec::new();
     for w in windows {
         let Some(key) = w.get("key").and_then(Value::as_str) else { continue };
@@ -207,15 +225,13 @@ pub fn gate_from_windows(windows: &[Value], now: i64) -> Option<QuotaGate> {
             reset_at,
         };
         if is_account_wide(key) {
-            if account_window.as_ref().is_none_or(|prev| window.used_percent > prev.used_percent) {
-                account_window = Some(window);
-            }
+            account_windows.push(window);
         } else if scope_of(key).is_some() {
             model_windows.push(window);
         }
     }
-    (account_window.is_some() || !model_windows.is_empty())
-        .then_some(QuotaGate { account_window, model_windows })
+    (!account_windows.is_empty() || !model_windows.is_empty())
+        .then_some(QuotaGate { account_windows, model_windows })
 }
 
 #[cfg(test)]
@@ -240,16 +256,16 @@ mod tests {
         let g = gate_from_windows(&claude_windows(3.0, 48.0), NOW).unwrap();
         assert!(!g.exhausted());
         // The weekly window is the binding one at 48% spent, not the 5h at 3%.
-        assert_eq!(g.account_window.as_ref().unwrap().used_percent, 48.0);
-        assert_eq!(g.account_window.as_ref().unwrap().key, "7d");
-        assert_eq!(g.account_window.as_ref().unwrap().reset_at, parse_rfc3339("2026-08-20T09:59:59Z"));
+        assert_eq!(g.account_window().unwrap().used_percent, 48.0);
+        assert_eq!(g.account_window().unwrap().key, "7d");
+        assert_eq!(g.account_window().unwrap().reset_at, parse_rfc3339("2026-08-20T09:59:59Z"));
     }
 
     #[test]
     fn the_tightest_account_wide_window_decides() {
         let g = gate_from_windows(&claude_windows(20.0, 95.0), NOW).unwrap();
-        assert_eq!(g.account_window.as_ref().unwrap().used_percent, 95.0);
-        assert_eq!(g.account_window.as_ref().unwrap().key, "7d");
+        assert_eq!(g.account_window().unwrap().used_percent, 95.0);
+        assert_eq!(g.account_window().unwrap().key, "7d");
     }
 
     #[test]
@@ -257,7 +273,37 @@ mod tests {
         let g = gate_from_windows(&claude_windows(100.0, 48.0), NOW).unwrap();
         assert!(g.exhausted());
         // 2026-08-17T09:19:59Z, parsed out of the RFC 3339 the vendor sent.
-        assert_eq!(g.account_window.as_ref().unwrap().reset_at, Some(1_786_958_399));
+        assert_eq!(g.account_window().unwrap().reset_at, Some(1_786_958_399));
+    }
+
+    #[test]
+    fn account_windows_wait_for_every_blocking_reset() {
+        let weekly_reset = parse_rfc3339("2026-08-20T09:59:59Z").unwrap();
+        let short_reset = parse_rfc3339("2026-08-17T09:19:59Z").unwrap();
+        let cases = [
+            (100.0, 40.0, 0, short_reset),
+            (40.0, 100.0, 0, weekly_reset),
+            (100.0, 100.0, 0, weekly_reset),
+            (95.0, 85.0, 80, weekly_reset),
+        ];
+        for (short, weekly, threshold, expected) in cases {
+            let windows = claude_windows(short, weekly);
+            let gate = gate_from_windows(&windows, NOW).unwrap();
+            assert_eq!(gate.account_windows.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(), ["5h", "7d"]);
+            assert_eq!(gate.account_resume_at(threshold), Some(expected));
+        }
+        let windows = claude_windows(100.0, 100.0);
+        let after_short_reset = gate_from_windows(&windows, short_reset).unwrap();
+        assert_eq!(after_short_reset.account_resume_at(0), Some(weekly_reset));
+        assert!(gate_from_windows(&windows, weekly_reset).is_none());
+    }
+
+    #[test]
+    fn an_unknown_blocking_reset_does_not_advertise_a_resume_time() {
+        let mut windows = claude_windows(100.0, 100.0);
+        windows[1]["reset_at"] = Value::Null;
+        let gate = gate_from_windows(&windows, NOW).unwrap();
+        assert_eq!(gate.account_resume_at(0), Some(0));
     }
 
     /// Opus has its own weekly window. Spending it must take Opus off the
@@ -292,7 +338,7 @@ mod tests {
         mixed.push(json!({"key":"7d","used_percent":20.0,"reset_at":NOW + 86_400,"window_seconds":604_800}));
         let g = gate_from_windows(&mixed, NOW).unwrap();
         assert!(!g.exhausted(), "only the live window counts");
-        assert_eq!(g.account_window.as_ref().unwrap().key, "7d");
+        assert_eq!(g.account_window().unwrap().key, "7d");
     }
 
     #[test]
@@ -311,7 +357,7 @@ mod tests {
         ];
         let gate = gate_from_windows(&windows, NOW).unwrap();
         assert_eq!(gate.model_average(), Some(90.0));
-        assert!(!gate.sell_threshold_reached(80));
+        assert!(gate.blocking_account_windows(80).next().is_none());
         assert!(!gate.exhausted());
         assert_eq!(gate.model_threshold(80), 80);
         assert!(gate.model_windows[1].reaches(80));
@@ -326,9 +372,9 @@ mod tests {
             json!({"key":"7d","label":"7d","used_percent":5.0,"reset_at":NOW + 400_000,"window_seconds":604_800}),
         ];
         let g = gate_from_windows(&w, NOW).unwrap();
-        assert_eq!(g.account_window.as_ref().unwrap().used_percent, 43.0);
-        assert_eq!(g.account_window.as_ref().unwrap().key, "5h");
-        assert_eq!(g.account_window.as_ref().unwrap().reset_at, Some(NOW + 3600));
+        assert_eq!(g.account_window().unwrap().used_percent, 43.0);
+        assert_eq!(g.account_window().unwrap().key, "5h");
+        assert_eq!(g.account_window().unwrap().reset_at, Some(NOW + 3600));
     }
 
     #[test]

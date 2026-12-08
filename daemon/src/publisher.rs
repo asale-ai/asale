@@ -1845,6 +1845,16 @@ impl TokenProvider for PoolTokens {
                     };
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::RateLimited { reset_at }, d, now), d.to_string())
                 }
+                // Not the account's quota and not reported to the pool as one:
+                // `RateLimited` cools the whole account, and this refusal says
+                // nothing about the plan window the other models sell from.
+                // The seller is told which bill it landed on, because "rate
+                // limited" beside a window at 40% is a message nobody can act on.
+                TaskOutcome::ThirdPartyWall => {
+                    let d = "Anthropic billed this request as a third-party app (extra usage, not the plan) — \
+                             plan window unaffected; this model retries shortly, other models keep selling";
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::ThirdPartyWall, d, now), d.to_string())
+                }
                 TaskOutcome::AntigravityTosViolation => {
                     let d = asale_client_core::antigravity::TOS_DIAGNOSTIC;
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::AntigravityTosViolation, d, now), d.to_string())
@@ -2081,12 +2091,10 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
             .filter(|s| !s.is_empty());
         a.plan = plan;
         a.quota_remaining = quota;
-        // Whichever of the two stopped it says when it ends: the vendor names
-        // the instant its window resets, the operator's cap rolls over with the
-        // metering day.
+        // Keep waiting until the last exhausted account window resets.
         a.quota_reset_at = match (quota == 0, vendor_spent) {
             (false, _) => None,
-            (true, true) => gate.as_ref().and_then(|(g, _)| g.account_window.as_ref()).and_then(|w| w.reset_at),
+            (true, true) => gate.as_ref().and_then(|(g, _)| g.account_resume_at(0)).filter(|t| *t > 0),
             (true, false) => Some(crate::commands::day_start_ts() + 86_400),
         };
         a.expires_at = expires_at;
@@ -3940,17 +3948,48 @@ mod tests {
         assert!(opus["window_remaining"].as_i64().unwrap_or(0) > 0, "with capacity behind it");
     }
 
-    /// A stale reading is simply no reading: it stops naming scope blocks and
-    /// stops speaking for the account. What it must *not* do is fall back to a
-    /// local estimate — there is none to fall back to any more.
+    #[tokio::test]
+    async fn stale_claude_snapshot_keeps_confirmed_exhaustion_until_the_last_reset() {
+        let store = gated_store(239_000).await;
+        let now = now_secs();
+        let weekly_reset = now + 90_000;
+        let at = now - crate::commands::usage::GATE_SNAPSHOT_MAX_AGE - 60;
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        bank(&store, at, json!([
+            {"key":"5h", "used_percent":100.0, "reset_at":now + 300},
+            {"key":"7d", "used_percent":100.0, "reset_at":weekly_reset},
+        ])).await;
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "exhausted");
+        assert_eq!(pool.lock().unwrap().next_auto_resume(now), Some(weekly_reset));
+        assert!(pool.lock().unwrap().lane_views(now).iter().all(|v| v.resume_at == weekly_reset));
+
+        // The short window has rolled over, but the weekly one still blocks.
+        bank(&store, at, json!([
+            {"key":"5h", "used_percent":100.0, "reset_at":now - 60},
+            {"key":"7d", "used_percent":100.0, "reset_at":weekly_reset},
+        ])).await;
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "exhausted");
+
+        bank(&store, at, json!([
+            {"key":"5h", "used_percent":100.0, "reset_at":now - 60},
+            {"key":"7d", "used_percent":100.0, "reset_at":now - 1},
+        ])).await;
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "available");
+    }
+
+    /// A stale percentage below the provider limit must not stop sales.
     #[tokio::test]
     async fn a_stale_reading_leaves_the_account_selling_rather_than_guessing() {
         let store = gated_store(239_000).await;
         let now = now_secs();
+        store.set_tool_sell_window_limit("claude", "a@b.io", 80).await.unwrap();
         bank(
             &store,
             now - crate::commands::usage::GATE_SNAPSHOT_MAX_AGE - 60,
-            serde_json::json!([{"key":"5h","used_percent":100.0,"reset_at":now + 9_000,"window_seconds":18_000}]),
+            serde_json::json!([{"key":"5h","used_percent":90.0,"reset_at":now + 9_000,"window_seconds":18_000}]),
         )
         .await;
         let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));

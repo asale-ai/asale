@@ -365,9 +365,7 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             let mut resets = Vec::new();
             for tool in tools.iter().filter(|t| t.sell_enabled) {
                 if let Some((g, _)) = account_quota_gate(&state.store, &tool.provider, &tool.account_id, now).await {
-                    if g.exhausted() || g.sell_threshold_reached(tool.sell_window_limit) {
-                        resets.extend(g.account_window.as_ref().and_then(|w| w.reset_at));
-                    }
+                    resets.extend(g.blocking_account_windows(tool.sell_window_limit).filter_map(|w| w.reset_at));
                     let limit = g.model_threshold(tool.sell_window_limit);
                     resets.extend(g.model_windows.iter()
                         .filter(|w| w.exhausted() || w.reaches(limit))

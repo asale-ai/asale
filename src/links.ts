@@ -24,26 +24,6 @@ export const GATEWAY_URL = (import.meta.env.VITE_ASALE_GATEWAY as string | undef
   || DEFAULT_GATEWAY;
 
 /**
- * Where the Studio bundle is served from.
- *
- * Opened in the browser like every other link here. It used to be framed in a
- * webview tab with this shell relaying it an authorization code; standalone it
- * runs the whole OAuth flow itself. See `pages/Apps.tsx`.
- *
- * Overridable so a developer can point the card at `pnpm dev` in `asale-studio`.
- */
-export const STUDIO_URL = (import.meta.env.VITE_ASALE_STUDIO as string | undefined)?.replace(/\/+$/, "")
-  || "https://studio.asale.ai";
-
-/** Swarm's bundle, opened the same way. */
-export const SWARM_URL = (import.meta.env.VITE_ASALE_SWARM as string | undefined)?.replace(/\/+$/, "")
-  || "https://swarm.asale.ai";
-
-/** AEO — a server with its own session, opened the same way. */
-export const AEO_URL = (import.meta.env.VITE_ASALE_AEO as string | undefined)?.replace(/\/+$/, "")
-  || "https://aeo.asale.ai";
-
-/**
  * A page on the site, in the reader's language.
  *
  * The web app prefixes every route with a locale and ships the same four ids

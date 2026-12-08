@@ -758,6 +758,8 @@ export interface AccountStatus {
   window_key: string | null;
   /** Provider-reported reset of this window, in Unix seconds. */
   window_reset_at: number | null;
+  /** The provider's separate account-wide windows, each with its own reset. */
+  account_windows?: Array<{ key: string; label: string; used_percent: number; reset_at: number | null }>;
   /** Display-only average when the provider only reports model windows. */
   model_window_average_used_percent?: number;
   model_windows?: Array<{ key: string; label: string; used_percent: number; reset_at: number | null }>;

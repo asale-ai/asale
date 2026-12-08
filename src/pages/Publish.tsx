@@ -2332,29 +2332,42 @@ export function Publish() {
               const windowLimit = a.sell_window_limit ?? 0;
               const windowLimitValue = Number(windowLimitEdit?.value || NaN);
               const validWindowLimit = Number.isInteger(windowLimitValue) && windowLimitValue >= 0 && windowLimitValue <= 100;
-              // The provider's own utilisation, when it publishes one. There is
-              // no second bar any more: a local count against a guessed plan cap
-              // read 100% on a Claude subscription that was 3% spent, and a page
-              // saying "spent" over lanes that are selling is worse than no page
-              // at all. Without an upstream reading the bar falls back to the one
-              // local number that is real — what this account sold today against
-              // the operator's own daily cap — and to nothing at all when they
-              // have not set one.
-              const accountWindow = !a.key_based && a.window_used_percent != null;
-              const modelAverage = !a.key_based && !accountWindow ? a.model_window_average_used_percent : undefined;
+              // Older daemons expose a single account window.
+              const legacyWindow = a.window_used_percent == null ? [] : [{
+                key: a.window_key ?? "",
+                label: a.window_key ?? "",
+                used_percent: a.window_used_percent,
+                reset_at: a.window_reset_at,
+              }];
+              const accountWindows = a.key_based ? [] : (a.account_windows ?? legacyWindow);
+              const modelAverage = !a.key_based && accountWindows.length === 0 ? a.model_window_average_used_percent : undefined;
+              const hasUpstreamUsage = accountWindows.length > 0 || modelAverage != null;
               const modelWindows = modelAverage != null ? a.model_windows ?? [] : [];
               const quotaOpen = !!openQuota[k];
-              const upstream = accountWindow || modelAverage != null;
-              const windowLimitReached = a.sell_enabled && accountWindow && windowLimit > 0
-                && (a.window_used_percent ?? 0) >= windowLimit;
-              const resetTime = accountWindow && a.window_reset_at != null && a.window_reset_at > now
-                ? formatExactReset(a.window_reset_at, i18n.language)
+              const blockingWindows = a.sell_enabled && windowLimit > 0
+                ? accountWindows.filter((window) => window.used_percent + 1e-9 >= windowLimit)
+                : [];
+              const resetLabelFor = (resetAt: number | null) => resetAt != null && resetAt > now
+                ? t("publish.windowReset", { time: formatExactReset(resetAt, i18n.language) })
                 : null;
-              const resetLabel = resetTime && t("publish.windowReset", { time: resetTime });
+              const usageAge = formatAge(a.window_as_of, t);
               const used = a.used_today;
               const denom = limit;
-              const pct = modelAverage ?? (accountWindow ? a.window_used_percent ?? 0 : denom > 0 ? (used / denom) * 100 : 0);
-              const windowLabel = modelAverage != null ? t("publish.modelWindowAverage") : a.window_key ?? "";
+              const usageRows = accountWindows.length > 0 ? accountWindows.map((window) => ({
+                key: window.key,
+                label: t("publish.windowUpstream", { window: window.label }),
+                conciseLabel: window.label,
+                percent: window.used_percent,
+                resetLabel: resetLabelFor(window.reset_at),
+                fromProvider: true,
+              })) : [{
+                key: "summary",
+                label: t(modelAverage != null ? "publish.modelWindowAverage" : "publish.limitUsedToday"),
+                conciseLabel: t(modelAverage != null ? "publish.modelWindowAverage" : "publish.limitUsedToday"),
+                percent: modelAverage ?? (denom > 0 ? (used / denom) * 100 : 0),
+                resetLabel: null,
+                fromProvider: modelAverage != null,
+              }];
               const capPct = a.daily_cap > 0 && limit > 0 && !a.key_based
                 ? Math.round((limit / a.daily_cap) * 100)
                 : 0;
@@ -2592,11 +2605,11 @@ export function Publish() {
                     </div>
                   )}
 
-                  {windowLimitReached && (
-                    <div className="callout warn compact">
-                      <IconInfo /><span>{t("publish.windowLimitReached", { window: a.window_key, limit: windowLimit })}</span>
+                  {blockingWindows.map((window) => (
+                    <div key={window.key} className="callout warn compact">
+                      <IconInfo /><span>{t("publish.windowLimitReached", { window: window.label, limit: windowLimit })}</span>
                     </div>
-                  )}
+                  ))}
 
                   {/* Folded, the tile still has to answer the questions a seller
                       asks across accounts rather than inside one: how loaded it
@@ -2606,16 +2619,13 @@ export function Publish() {
                       dead credential is not a detail. */}
                   {!open && (
                     <div className="acct-sum">
-                      <span className="mono tabular">
-                        {upstream || denom > 0
-                          ? `${Math.round(Math.min(100, pct))}%`
-                          : fmtTokens(used)}
-                        <span className="faint">
-                          {" "}
-                          {upstream ? windowLabel : t("publish.limitUsedToday")}
+                      {usageRows.map((row) => (
+                        <span key={row.key} className="mono tabular">
+                          {row.fromProvider || denom > 0 ? `${Math.round(Math.min(100, row.percent))}%` : fmtTokens(used)}
+                          {" "}<span className="faint">{row.conciseLabel}</span>
+                          {row.resetLabel && <span className="faint"> · {row.resetLabel}</span>}
                         </span>
-                      </span>
-                      {resetLabel && <span>{resetLabel}</span>}
+                      ))}
                       <span className="mono tabular">{`\u2265 ${floor}%`} <span className="faint">{t("publish.unitOfList")}</span></span>
                       <span className="mono tabular">{slots} <span className="faint">{t("publish.unitRequests")}</span></span>
                       <span>
@@ -2626,44 +2636,34 @@ export function Publish() {
                     </div>
                   )}
 
-                  {/* Throughput first — it is the number this whole page exists
-                      to move. Against the 5h window for a subscription, against
-                      the operator's daily cap for a key. */}
-                  {open && !legacyGemini && (
-                  <div className="acct-usage">
-                    <div className="au-head">
-                      <span>
-                        {modelAverage != null ? windowLabel : accountWindow
-                          ? t("publish.windowUpstream", { window: a.window_key ?? "" })
-                          : t("publish.limitUsedToday")}
-                        {/* Whose number this is, and how old. A reading from the
-                            vendor is worth saying out loud — it is the one that
-                            decides whether these lanes sell. */}
-                        {upstream && formatAge(a.window_as_of, t) && (
-                          <span className="faint"> · {formatAge(a.window_as_of, t)}</span>
-                        )}
-                        {resetLabel && <span> · {resetLabel}</span>}
-                      </span>
-                      <span className="mono tabular">
-                        {upstream ? (
-                          <>{Math.round(Math.min(100, pct))}%</>
-                        ) : (
-                          <>
-                            {fmtTokens(used)}
-                            {denom > 0 && <span className="faint"> / {fmtTokens(denom)}</span>}
-                            {denom > 0 && <span className="au-pct"> · {Math.round(Math.min(100, pct))}%</span>}
-                          </>
-                        )}
-                      </span>
+                  {open && !legacyGemini && usageRows.map((row) => (
+                    <div key={row.key} className="acct-usage">
+                      <div className="au-head">
+                        <span>
+                          {row.label}
+                          {row.fromProvider && usageAge && <span className="faint"> · {usageAge}</span>}
+                          {row.resetLabel && <span> · {row.resetLabel}</span>}
+                        </span>
+                        <span className="mono tabular">
+                          {row.fromProvider ? (
+                            <>{Math.round(Math.min(100, row.percent))}%</>
+                          ) : (
+                            <>
+                              {fmtTokens(used)}
+                              {denom > 0 && <span className="faint"> / {fmtTokens(denom)}</span>}
+                              {denom > 0 && <span className="au-pct"> · {Math.round(Math.min(100, row.percent))}%</span>}
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <div className="bar">
+                        <span
+                          className={row.percent >= 90 ? "danger" : row.percent >= 70 ? "warn" : ""}
+                          style={{ width: `${Math.min(100, row.percent)}%`, minWidth: row.percent > 0 ? 3 : 0 }}
+                        />
+                      </div>
                     </div>
-                    <div className="bar">
-                      <span
-                        className={pct >= 90 ? "danger" : pct >= 70 ? "warn" : ""}
-                        style={{ width: `${Math.min(100, pct)}%`, minWidth: pct > 0 ? 3 : 0 }}
-                      />
-                    </div>
-                  </div>
-                  )}
+                  ))}
 
                   {!legacyGemini && modelWindows.length > 0 && (
                     <div className="acct-model-quota">
@@ -2759,7 +2759,7 @@ export function Publish() {
                         hint={<>
                           {t(modelAverage != null ? "publish.modelWindowLimitHint" : "publish.windowLimitHint")}
                           {windowLimitEdit?.account === k && <div>{t("publish.windowLimitInputHint")}</div>}
-                          {windowLimit > 0 && !upstream && <div>{t("publish.windowLimitNoReading")}</div>}
+                          {windowLimit > 0 && !hasUpstreamUsage && <div>{t("publish.windowLimitNoReading")}</div>}
                         </>}
                       >
                         {windowLimitEdit?.account === k ? (

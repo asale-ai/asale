@@ -415,8 +415,8 @@ pub(crate) fn is_key_credential(provider: &str, account_id: &str, origin: Option
 ///   - `used_today`                        — tokens *this account* served today.
 ///   - `window_cap` / `daily_cap`          — its plan's rough capacity, a scale
 ///     for the operator's own "% of plan" cap. Nothing is withheld against it.
-///   - `window_used_percent` / `window_key` / `window_as_of` — the provider's own
-///     account-wide utilisation, or `null` where it publishes none.
+///   - The provider's account-wide readings and their sample time. The
+///     single-window fields remain available for older clients.
 ///   - `model_window_average_used_percent` / `model_windows` — the model average
 ///     and individual readings when the provider only publishes model windows.
 ///   - `key_based`                         — a metered key, so the window
@@ -448,7 +448,7 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
         // that contradicts the lane it describes is worse than a page with one
         // less number on it.
         let gate = super::usage::account_quota_gate(&state.store, &s.provider, &s.account_id, now_secs()).await;
-        let account_window = gate.as_ref().and_then(|(g, _)| g.account_window.as_ref());
+        let account_window = gate.as_ref().and_then(|(g, _)| g.account_window());
         let model_average = gate.as_ref().and_then(|(g, _)| g.model_average());
         let mut row = serde_json::to_value(&s).map_err(err)?;
         if let Some(obj) = row.as_object_mut() {
@@ -461,6 +461,8 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
             // Daily equivalent of the 5h rolling cap (24h / 5h = 4.8×).
             obj.insert("daily_cap".into(), json!(window_cap * 24 / 5));
             obj.insert("window_used_percent".into(), json!(account_window.map(|w| w.used_percent)));
+            let account_windows = gate.as_ref().map_or(&[][..], |(g, _)| g.account_windows.as_slice());
+            obj.insert("account_windows".into(), json!(account_windows));
             if let (Some(average), Some((gate, _))) = (model_average, &gate) {
                 obj.insert("model_window_average_used_percent".into(), json!(average));
                 obj.insert("model_windows".into(), json!(gate.model_windows));
