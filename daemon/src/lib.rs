@@ -290,6 +290,30 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
         });
     }
 
+    // Answer re-challenges an administrator issues while reviewing this
+    // device's certification. Polled, because the API has no reliable way to
+    // push to a device connected to another node; the gateway's nudge only
+    // shortens the wait. Only while selling: that is when a certification is
+    // under review, and a buy-only install has nothing to answer for.
+    {
+        let state = app_state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {},
+                    _ = state.certification_wakeup.notified() => {},
+                }
+                if !commands::publish_wanted(&state).await {
+                    continue;
+                }
+                if let Err(e) = commands::answer_pending_challenges(&state).await {
+                    tracing::debug!("certification challenge poll skipped: {e}");
+                }
+            }
+        });
+    }
+
     // Token-refresh loop runs for the daemon lifetime so subscription tokens
     // stay fresh even before the first publish (spec §3.4).
     {

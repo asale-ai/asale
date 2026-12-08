@@ -75,6 +75,10 @@ pub trait LaneControl: Send + Sync {
     /// `lane` is the gateway's own name for it (`{device}|{provider}`), empty
     /// when the gateway predates the field.
     fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str);
+    /// The server has an executable challenge open for this device (an
+    /// administrator re-challenged its certification). A hint to go and look
+    /// now rather than on the next poll — the frame carries nothing to act on.
+    fn on_certification_challenge(&self) {}
 }
 
 /// Everything the publisher session needs beyond the config.
@@ -885,6 +889,14 @@ fn handle_control(
             // scrolled off.
             if unverified_worth_saying(&ctrl.model) {
                 tracing::warn!(model = %ctrl.model, "lane is not verified, so it is not being sold: {}", ctrl.reason);
+            }
+            ControlResult::Continue
+        }
+        // Only a nudge: the daemon fetches the challenge itself, over its own
+        // authenticated API call, so a forged frame costs one extra poll.
+        "certification.challenge" => {
+            if let Some(l) = lanes {
+                l.on_certification_challenge();
             }
             ControlResult::Continue
         }

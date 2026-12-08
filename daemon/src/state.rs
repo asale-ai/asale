@@ -51,6 +51,8 @@ pub struct AppState {
     /// Serialize metadata syncs so an older name cannot overwrite a newer save.
     pub(crate) client_identity_sync: tokio::sync::Mutex<()>,
     pub(crate) client_identity_wakeup: tokio::sync::Notify,
+    /// Look for open certification challenges now (the gateway's nudge).
+    pub(crate) certification_wakeup: Arc<tokio::sync::Notify>,
     /// Last address reported by the server, keyed to the local device id.
     pub(crate) client_identity_ip: RwLock<Option<(String, String)>>,
     /// Background token-refresh loop handle (runs while publishing).
@@ -189,6 +191,7 @@ impl AppState {
             publish_wakeup: tokio::sync::Notify::new(),
             client_identity_sync: tokio::sync::Mutex::new(()),
             client_identity_wakeup: tokio::sync::Notify::new(),
+            certification_wakeup: Arc::new(tokio::sync::Notify::new()),
             client_identity_ip: RwLock::new(None),
             refresh_task: Arc::new(RwLock::new(None)),
             identity: std::sync::RwLock::new(identity),

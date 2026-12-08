@@ -69,7 +69,9 @@ const NO_PROXY_MAX: usize = 32;
 ///
 /// **This is where runtime build verification goes when it exists.** Today
 /// there is none: the client can describe its environment but cannot *prove*
-/// it, and a modified client can report whatever it likes. So the report is
+/// it, and a modified client can report whatever it likes. The nearest thing
+/// is the executable challenge answered in [`certification_apply`], which
+/// shows the machine holds the official program's bytes — not that they run. So the report is
 /// the client's own account of the machine, and the application is decided by
 /// a person plus the platform's ongoing spot checks of what the lane actually
 /// serves — not by anything in here.
@@ -422,7 +424,94 @@ pub async fn certification_apply(state: &AppState, env_report: Value, consent: b
     // An attestation would ride along here once the contract has a field for
     // it. Today the body is exactly these three.
     let body = json!({ "device_id": state.device_id(), "env_report": report, "consent": true });
-    authed(state, reqwest::Method::POST, "/api/v1/certifications", Some(body)).await
+    let mut v = authed(state, reqwest::Method::POST, "/api/v1/certifications", Some(body)).await?;
+    // The server may follow up with an executable challenge (see
+    // [`answer_challenge`]). It is answered here and now, without asking: it
+    // reads only this program's own bytes, which the user already agreed to
+    // have hashed. A failed answer leaves the application filed.
+    if let Some(ch) = v.get("challenge").filter(|c| c.is_object()).cloned() {
+        v["challenge_outcome"] = match answer_challenge(state, &ch).await {
+            Ok(r) => r.get("outcome").cloned().unwrap_or(Value::Null),
+            Err(e) => {
+                tracing::warn!(error = %e, "certification challenge not answered");
+                Value::Null
+            }
+        };
+    }
+    Ok(v)
+}
+
+/// The most slices a challenge may ask for, and the largest slice; anything
+/// beyond is not a challenge this daemon answers.
+const CHALLENGE_MAX_PICKS: usize = 16;
+const CHALLENGE_MAX_CHUNK: u64 = 1024 * 1024;
+
+/// Read the `chunk_size`-byte slices at `indices` of the file at `path`. The
+/// last slice of a file may be shorter; an index past the end is an error.
+fn read_chunks(path: &std::path::Path, chunk_size: u64, indices: &[u64]) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut out = Vec::with_capacity(indices.len());
+    for &i in indices {
+        let start = i.checked_mul(chunk_size).filter(|s| *s < len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "chunk index past the end of the file")
+        })?;
+        let n = chunk_size.min(len - start) as usize;
+        let mut buf = vec![0u8; n];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        out.push((i, buf));
+    }
+    Ok(out)
+}
+
+/// Answer an executable challenge: the requested slices of the program that is
+/// running, sent back for the server to compare with the official release's
+/// per-slice hashes. Proves this machine had the official bytes — not, on its
+/// own, that those bytes are what runs.
+async fn answer_challenge(state: &AppState, ch: &Value) -> R<Value> {
+    let id = ch["id"].as_i64().ok_or_else(|| err("challenge without id"))?;
+    let nonce = ch["nonce"].as_str().unwrap_or_default().to_string();
+    let chunk_size = ch["chunk_size"].as_u64().filter(|n| *n > 0 && *n <= CHALLENGE_MAX_CHUNK);
+    let chunk_size = chunk_size.ok_or_else(|| err("challenge chunk size out of range"))?;
+    let indices: Vec<u64> = ch["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if indices.is_empty() || indices.len() > CHALLENGE_MAX_PICKS {
+        return Err(err("challenge indices out of range"));
+    }
+    let chunks = tokio::task::spawn_blocking(move || {
+        let path = std::env::current_exe()?;
+        read_chunks(&path, chunk_size, &indices)
+    })
+    .await
+    .map_err(|e| err(e.to_string()))?
+    .map_err(|e| err(e.to_string()))?;
+    use base64::Engine as _;
+    let chunks: Vec<Value> = chunks
+        .into_iter()
+        .map(|(index, data)| json!({ "index": index, "data": base64::engine::general_purpose::STANDARD.encode(data) }))
+        .collect();
+    let path = format!("/api/v1/certification-challenges/{id}");
+    authed(state, reqwest::Method::POST, &path, Some(json!({ "nonce": nonce, "chunks": chunks }))).await
+}
+
+/// Answer every open challenge the server holds for this device — how a
+/// re-challenge an administrator issues during review reaches it. Returns how
+/// many answers were accepted; one that fails is logged and the rest go on.
+pub async fn answer_pending_challenges(state: &AppState) -> R<usize> {
+    let path = format!("/api/v1/certification-challenges/pending?device_id={}", urlencoding_simple(&state.device_id()));
+    let v = authed(state, reqwest::Method::GET, &path, None).await?;
+    let mut answered = 0;
+    for ch in v["challenges"].as_array().into_iter().flatten() {
+        match answer_challenge(state, ch).await {
+            Ok(r) => {
+                tracing::info!(challenge = ch["id"].as_i64(), outcome = r["outcome"].as_str(), "certification re-challenge answered");
+                answered += 1;
+            }
+            Err(e) => tracing::warn!(challenge = ch["id"].as_i64(), "certification re-challenge not answered: {e}"),
+        }
+    }
+    Ok(answered)
 }
 
 /// Withdraw a pending application, or give up a granted certification.
@@ -436,6 +525,18 @@ pub async fn certification_withdraw(state: &AppState, device_id: Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_requested_chunks_including_a_short_last_one() {
+        let dir = std::env::temp_dir().join(format!("asale-chunks-{}", std::process::id()));
+        let data: Vec<u8> = (0..250u32).map(|i| i as u8).collect();
+        std::fs::write(&dir, &data).unwrap();
+        let got = read_chunks(&dir, 100, &[2, 0]).unwrap();
+        assert_eq!(got[0], (2, data[200..].to_vec()));
+        assert_eq!(got[1], (0, data[..100].to_vec()));
+        assert!(read_chunks(&dir, 100, &[3]).is_err());
+        let _ = std::fs::remove_file(&dir);
+    }
 
     #[test]
     fn a_proxy_url_is_reduced_to_host_and_port() {

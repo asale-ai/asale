@@ -1887,9 +1887,17 @@ impl TokenProvider for PoolTokens {
 pub struct GatewayLaneControl {
     pub pool: Arc<StdMutex<AccountPool>>,
     pub lanes: Option<LaneSender>,
+    /// Woken when the server says a certification challenge is waiting.
+    pub certification_wakeup: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl asale_client_core::LaneControl for GatewayLaneControl {
+    fn on_certification_challenge(&self) {
+        if let Some(n) = &self.certification_wakeup {
+            n.notify_one();
+        }
+    }
+
     fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str) {
         if model.is_empty() {
             return;
@@ -2504,7 +2512,11 @@ pub async fn start(state: &AppState) -> anyhow::Result<PublisherHandle> {
             pool: state.pool.clone(),
             lanes: lane_tx.clone(),
         })),
-        Some(Arc::new(GatewayLaneControl { pool: state.pool.clone(), lanes: Some(lane_tx) })),
+        Some(Arc::new(GatewayLaneControl {
+            pool: state.pool.clone(),
+            lanes: Some(lane_tx),
+            certification_wakeup: Some(state.certification_wakeup.clone()),
+        })),
     )?;
 
     Ok(spawn_publisher(cfg_src, deps))
@@ -2946,7 +2958,7 @@ mod tests {
         pool.set_accounts(vec![codex, custom]);
         let pool = Arc::new(StdMutex::new(pool));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctl = GatewayLaneControl { pool: pool.clone(), lanes: Some(tx) };
+        let ctl = GatewayLaneControl { pool: pool.clone(), lanes: Some(tx), certification_wakeup: None };
 
         asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "dev-1|codex");
         let mut paused = Vec::new();

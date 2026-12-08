@@ -10,7 +10,15 @@
 // executables inside, and writes their hashes next to the artifacts:
 //
 //   node scripts/exe-hashes.mjs <artifacts-dir> <label>
-//     -> <artifacts-dir>/executables-<label>.json   [{asset, path, sha256}]
+//     -> <artifacts-dir>/executables-<label>.json
+//        [{asset, path, sha256, size, chunk_size, chunks}]
+//
+// `chunks` is the SHA-256 of every `chunk_size`-byte slice of the program, in
+// order (the last one may be shorter). It is what the server checks a
+// certification challenge against: it asks a client for a few randomly chosen
+// slices of its running executable and compares their hashes with this list —
+// so answering takes the official program's bytes, not just its published
+// whole-file hash.
 //
 // The release job attaches every executables-*.json to the GitHub release as an
 // ordinary asset; once the release is published, asale-server reads them to mark
@@ -32,7 +40,6 @@ import {
   openSync,
   readSync,
   readdirSync,
-  createReadStream,
   lstatSync,
   rmSync,
   writeFileSync,
@@ -72,14 +79,38 @@ function isExecutable(file) {
   }
 }
 
-function sha256File(file) {
-  return new Promise((ok, fail) => {
-    const h = createHash("sha256");
-    createReadStream(file)
-      .on("data", (c) => h.update(c))
-      .on("end", () => ok(h.digest("hex")))
-      .on("error", fail);
-  });
+/** Slice size for `chunks`. Fixed: the server and the client both assume it
+ *  only through the value written next to the list, but changing it makes old
+ *  and new manifests differ for no reason. */
+const CHUNK_BYTES = 64 * 1024;
+
+/** `{sha256, size, chunk_size, chunks}` of one file, in a single pass. */
+function hashFile(file) {
+  const whole = createHash("sha256");
+  const chunks = [];
+  const buf = Buffer.alloc(CHUNK_BYTES);
+  let size = 0;
+  const fd = openSync(file, "r");
+  try {
+    for (;;) {
+      // Fill a whole slice before hashing it: a short read is not the end.
+      let got = 0;
+      while (got < CHUNK_BYTES) {
+        const n = readSync(fd, buf, got, CHUNK_BYTES - got, size + got);
+        if (n === 0) break;
+        got += n;
+      }
+      if (got === 0) break;
+      const slice = buf.subarray(0, got);
+      whole.update(slice);
+      chunks.push(createHash("sha256").update(slice).digest("hex"));
+      size += got;
+      if (got < CHUNK_BYTES) break;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { sha256: whole.digest("hex"), size, chunk_size: CHUNK_BYTES, chunks };
 }
 
 /** Every regular file under `root`, symlinks not followed (an .app or an
@@ -98,7 +129,7 @@ async function scan(root, asset, out) {
     if (LIBRARY_EXT.test(file)) continue;
     if (lstatSync(file).size < MIN_BYTES) continue;
     if (!isExecutable(file)) continue;
-    out.push({ asset, path: relative(root, file).split(sep).join("/"), sha256: await sha256File(file) });
+    out.push({ asset, path: relative(root, file).split(sep).join("/"), ...hashFile(file) });
   }
 }
 
@@ -174,7 +205,7 @@ async function main() {
 
     // A bare program shipped as-is (the Windows portable build).
     if (/\.exe$/i.test(name) && !/-setup\.exe$/i.test(name)) {
-      if (isExecutable(file)) out.push({ asset: name, path: name, sha256: await sha256File(file) });
+      if (isExecutable(file)) out.push({ asset: name, path: name, ...hashFile(file) });
       continue;
     }
 
@@ -200,7 +231,7 @@ async function main() {
   }
 
   const target = join(dir, `executables-${label}.json`);
-  writeFileSync(target, JSON.stringify(out, null, 2) + "\n");
+  writeFileSync(target, JSON.stringify(out) + "\n");
   console.log(`exe-hashes: ${out.length} executables -> ${basename(target)}`);
   for (const e of out) console.log(`  ${e.sha256.slice(0, 12)}…  ${e.asset} :: ${e.path}`);
 }
