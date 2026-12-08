@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "asale-cloak-host"
-version = "1.6.4"
+version = "1.6.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
