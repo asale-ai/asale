@@ -746,6 +746,12 @@ pub async fn execute(
             Some(crate::http::for_antigravity(
                 lease.sell_proxy.as_ref().unwrap_or(&crate::http::ProxyPref::Auto),
             ))
+        } else if custom.is_none() && asale_protocol::spec_of(&provider).is_some_and(|spec| {
+            matches!(spec.credential, asale_protocol::Credential::OAuth | asale_protocol::Credential::DeviceFlow)
+        }) {
+            Some(crate::http::for_subscription(
+                lease.sell_proxy.as_ref().unwrap_or(&crate::http::ProxyPref::Auto),
+            ))
         } else {
             lease.sell_proxy.as_ref().map(crate::http::for_sale)
         };
@@ -3209,6 +3215,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
 
     #[tokio::test]
     async fn a_sale_resolves_the_proxy_again_when_switching_accounts() {
+        let _proxy = crate::http::enable_proxy_for_test();
         struct ProxiedAccounts {
             accounts: TwoAccounts,
             first: String,

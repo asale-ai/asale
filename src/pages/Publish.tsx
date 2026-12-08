@@ -958,7 +958,13 @@ function VerifyGateDialog({
 
 const DEFAULT_SELL_PROXY: SellProxy = { mode: "auto", url: "" };
 
-function SellProxyFields({ value, onChange, disabled }: {
+function isSubscription(provider: string) {
+  const credential = ALL_PROVIDERS.find((p) => p.id === provider)?.credential;
+  return credential === "oauth" || credential === "device_flow";
+}
+
+function SellProxyFields({ subscription, value, onChange, disabled }: {
+  subscription: boolean;
   value: SellProxy;
   onChange: (value: SellProxy) => void;
   disabled: boolean;
@@ -966,7 +972,7 @@ function SellProxyFields({ value, onChange, disabled }: {
   const { t } = useTranslation();
   return (
     <fieldset className="sell-proxy-fields" disabled={disabled}>
-      <legend>{t("publish.proxy.title")}</legend>
+      <legend>{t(subscription ? "publish.proxy.subscriptionTitle" : "publish.proxy.title")}</legend>
       <div className="field">
         <label htmlFor="sell-proxy-mode">{t("settings.proxyMode")}</label>
         <select
@@ -975,11 +981,11 @@ function SellProxyFields({ value, onChange, disabled }: {
           value={value.mode}
           onChange={(e) => onChange({ ...value, mode: e.target.value as SellProxy["mode"] })}
         >
-          <option value="auto">{t("settings.proxyModeAuto")}</option>
+          <option value="auto">{t(subscription ? "publish.proxy.inheritClient" : "settings.proxyModeAuto")}</option>
           <option value="off">{t("settings.proxyModeOff")}</option>
           <option value="manual">{t("settings.proxyModeManual")}</option>
         </select>
-        <div className="hint">{t("publish.proxy.scope")}</div>
+        <div className="hint">{t(subscription ? "publish.proxy.subscriptionScope" : "publish.proxy.scope")}</div>
       </div>
       {value.mode === "manual" && (
         <div className="field">
@@ -1001,7 +1007,8 @@ function SellProxyFields({ value, onChange, disabled }: {
   );
 }
 
-function SellProxyEditor({ initial, save, saveLabel, onDirty, children }: {
+function SellProxyEditor({ subscription, initial, save, saveLabel, onDirty, children }: {
+  subscription: boolean;
   initial: SellProxy;
   save: (value: SellProxy) => Promise<void>;
   saveLabel: string;
@@ -1038,7 +1045,7 @@ function SellProxyEditor({ initial, save, saveLabel, onDirty, children }: {
 
   return (
     <form className="sell-proxy-editor" onSubmit={submit}>
-      <SellProxyFields value={draft} disabled={busy} onChange={(value) => {
+      <SellProxyFields subscription={subscription} value={draft} disabled={busy} onChange={(value) => {
         setDraft(value);
         setError("");
         setSuccess(false);
@@ -1056,22 +1063,62 @@ function SellProxyEditor({ initial, save, saveLabel, onDirty, children }: {
   );
 }
 
-function SignInDialog({ flow, initialProxy, onClose }: {
+function DeviceLoginDialog({ provider, initialProxy, onStart, onClose }: {
+  provider: string;
+  initialProxy: SellProxy;
+  onStart: (proxy: SellProxy) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const [proxy, setProxy] = useState(initialProxy);
+  return (
+    <div className="modal-backdrop">
+      <div className="modal signin-modal" role="dialog" aria-modal="true" aria-labelledby="sell-device-login-title">
+        <div className="modal-head">
+          <span className="pick-ico"><Mark id={provider} /></span>
+          <h3 id="sell-device-login-title">{t("publish.signIn.title")}</h3>
+          <button type="button" className="modal-x" onClick={onClose} aria-label={t("publish.signIn.close")}><IconX /></button>
+        </div>
+        <div className="signin-body">
+          <form className="sell-proxy-editor" onSubmit={(event) => {
+            event.preventDefault();
+            onStart({ mode: proxy.mode, url: proxy.mode === "manual" ? proxy.url.trim() : "" });
+          }}>
+            <SellProxyFields subscription value={proxy} onChange={setProxy} disabled={false} />
+            <div className="btn-row">
+              <button className="btn sm" type="submit" disabled={proxy.mode === "manual" && !proxy.url.trim()}>
+                {t("publish.proxy.requestDeviceCode")}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SignInDialog({ flow, initialProxy, proxyEnabled, onClose }: {
   flow: OAuthFlowStart;
   initialProxy: SellProxy;
+  proxyEnabled: boolean;
   onClose: () => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [closing, setClosing] = useState(false);
   const address = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState("");
-  const [proxyDirty, setProxyDirty] = useState(false);
+  const [proxyEdited, setProxyDirty] = useState(false);
+  const proxyDirty = proxyEnabled && proxyEdited;
   const [copied, setCopied] = useState(false);
   const [urlError, setUrlError] = useState("");
   const [pasteError, setPasteError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const device = flow.user_code !== undefined;
+
+  useEffect(() => {
+    if (!proxyEnabled) setProxyDirty(false);
+  }, [proxyEnabled]);
 
   async function close() {
     setClosing(true);
@@ -1150,14 +1197,17 @@ function SignInDialog({ flow, initialProxy, onClose }: {
             </div>
             <Err>{urlError}</Err>
           </div>
-          <SellProxyEditor
-            initial={initialProxy}
-            onDirty={setProxyDirty}
-            saveLabel={t("publish.proxy.apply")}
-            save={async (value) => { await invoke("set_oauth_sell_proxy", { flowId: flow.flow_id, ...value }); }}
-          >
-            {proxyDirty && <span className="hint">{t("publish.proxy.applyHint")}</span>}
-          </SellProxyEditor>
+          {!device && proxyEnabled && (
+            <SellProxyEditor
+              subscription
+              initial={initialProxy}
+              onDirty={setProxyDirty}
+              saveLabel={t("publish.proxy.apply")}
+              save={async (value) => { await invoke("set_oauth_sell_proxy", { flowId: flow.flow_id, ...value }); }}
+            >
+              {proxyDirty && <span className="hint">{t("publish.proxy.applyHint")}</span>}
+            </SellProxyEditor>
+          )}
           {device ? (
             <>
               <div className="callout info"><IconInfo /><span>{t("publish.deviceHint")}</span></div>
@@ -1217,6 +1267,7 @@ function AccountProxyDialog({ account, onSave, onClose }: {
         <div className="signin-body">
           <p className="muted">{account.account_id}</p>
           <SellProxyEditor
+            subscription={isSubscription(account.provider)}
             initial={account.sell_proxy ?? DEFAULT_SELL_PROXY}
             saveLabel={t("publish.proxy.save")}
             save={async (value) => {
@@ -1379,8 +1430,10 @@ export function Publish() {
   const [marketModels, setMarketModels] = useState<Record<string, { vendor: string; label: string }>>({});
 
   const [signIn, setSignIn] = useState<{ flow: OAuthFlowStart; proxy: SellProxy } | null>(null);
+  const [deviceLogin, setDeviceLogin] = useState<{ provider: string; proxy: SellProxy } | null>(null);
   const closingSignIn = useRef<Promise<{ canceled: boolean }> | null>(null);
   const [proxyAccount, setProxyAccount] = useState<AccountStatus | null>(null);
+  const [proxyEnabled, setProxyEnabled] = useState(false);
 
   /** What this account may connect, as the daemon last answered. Not a
    *  compiled-in list: which credential families a login is entitled to is the
@@ -1456,6 +1509,13 @@ export function Publish() {
 
   const loadAccounts = useCallback(() => {
     if (!inTauri) return;
+    invoke<boolean>("proxy_enabled").then((enabled) => {
+      setProxyEnabled(enabled);
+      if (!enabled) {
+        setDeviceLogin(null);
+        setProxyAccount(null);
+      }
+    }).catch(() => {});
     invoke<AccountStatus[]>("list_accounts")
       .then((list) => {
         setAccounts(list);
@@ -1625,7 +1685,7 @@ export function Publish() {
   useEffect(() => {
     if (!verification?.enabled || autoPrompted.current) return;
     // Something else already has the screen; try again on the next poll.
-    if (gate || testing || busy || signIn || proxyAccount) return;
+    if (gate || testing || busy || signIn || deviceLogin || proxyAccount) return;
     // Including a half-finished edit. These polls tick every four seconds, and
     // a modal landing on top of a number somebody is typing loses the number.
     if (limitEditing || windowLimitEdit || bandEditing || slotsEditing) return;
@@ -1642,7 +1702,7 @@ export function Publish() {
     });
     if (waiting) openGate(keyOf(waiting));
   }, [
-    accounts, lanes, verification, gate, testing, busy, signIn, proxyAccount,
+    accounts, lanes, verification, gate, testing, busy, signIn, deviceLogin, proxyAccount,
     limitEditing, windowLimitEdit, bandEditing, slotsEditing, openGate,
   ]);
 
@@ -1847,13 +1907,18 @@ export function Publish() {
     setLimitEditing(k);
   }
 
-  async function connect(provider: string, device = false, proxy = DEFAULT_SELL_PROXY) {
+  async function connect(provider: string, device = false, proxy?: SellProxy) {
     setErr(""); setMsg(""); setBusy(true);
+    const selectedProxy = proxyEnabled ? proxy : undefined;
+    const initialProxy = selectedProxy ?? DEFAULT_SELL_PROXY;
+    const args = selectedProxy
+      ? { provider, proxyMode: selectedProxy.mode, proxyUrl: selectedProxy.url }
+      : { provider };
     try {
       const r = await runOAuthFlow<{ account_id: string }>(
         device ? "oauth_device_login" : "oauth_login",
-        provider === "antigravity" ? { provider, proxyMode: proxy.mode, proxyUrl: proxy.url } : { provider },
-        (flow) => setSignIn({ flow, proxy }),
+        args,
+        (flow) => setSignIn({ flow, proxy: initialProxy }),
       );
       setMsg(t("publish.connected", { provider, account: r.account_id }));
       loadAccounts();
@@ -1865,6 +1930,11 @@ export function Publish() {
       setBusy(false);
       setSignIn(null);
     }
+  }
+
+  function startDeviceLogin(provider: string, proxy = DEFAULT_SELL_PROXY) {
+    if (proxyEnabled) setDeviceLogin({ provider, proxy });
+    else void connect(provider, true);
   }
 
   async function closeSignIn(flowId: string) {
@@ -1893,8 +1963,12 @@ export function Publish() {
    *  not survive a restart. */
   function reconnect(a: AccountStatus) {
     const cred = ALL_PROVIDERS.find((p) => p.id === a.provider)?.credential;
-    if (cred === "oauth" || cred === "device_flow") {
-      return void connect(a.provider, cred === "device_flow", a.sell_proxy ?? DEFAULT_SELL_PROXY);
+    if (cred === "device_flow") {
+      startDeviceLogin(a.provider, a.sell_proxy);
+      return;
+    }
+    if (cred === "oauth") {
+      return void connect(a.provider, false, a.sell_proxy ?? DEFAULT_SELL_PROXY);
     }
     // Key families: the form lives in the connect card above this one, so the
     // button has to bring it into view as well as open it. A family that
@@ -2058,7 +2132,7 @@ export function Publish() {
           <button
             key={p.id}
             className={`pick ${signIn?.flow.provider === p.id ? "active" : ""}`}
-            onClick={() => connect(p.id, true)}
+            onClick={() => startDeviceLogin(p.id)}
             disabled={busy || !inTauri}
           >
             <span className="pick-ico"><Mark id={p.id} /></span>
@@ -2432,16 +2506,18 @@ export function Publish() {
                         >
                           <IconRefresh />
                         </button>
-                        <button
-                          type="button"
-                          className="icon-btn sm"
-                          onClick={() => setProxyAccount(a)}
-                          disabled={!inTauri || busy}
-                          title={t("publish.proxy.edit")}
-                          aria-label={t("publish.proxy.edit")}
-                        >
-                          <IconGlobe />
-                        </button>
+                        {proxyEnabled && (
+                          <button
+                            type="button"
+                            className="icon-btn sm"
+                            onClick={() => setProxyAccount(a)}
+                            disabled={!inTauri || busy}
+                            title={t("publish.proxy.edit")}
+                            aria-label={t("publish.proxy.edit")}
+                          >
+                            <IconGlobe />
+                          </button>
+                        )}
                       </>}
                       <button className="icon-btn ghost-danger" onClick={() => removeAccount(a)} title={t("publish.remove")}>
                         <IconTrash />
@@ -3010,18 +3086,30 @@ export function Publish() {
         />
       )}
 
+      {proxyEnabled && deviceLogin && (
+        <DeviceLoginDialog
+          provider={deviceLogin.provider}
+          initialProxy={deviceLogin.proxy}
+          onStart={(proxy) => {
+            setDeviceLogin(null);
+            void connect(deviceLogin.provider, true, proxy);
+          }}
+          onClose={() => setDeviceLogin(null)}
+        />
+      )}
       {signIn && (
         <SignInDialog
           key={signIn.flow.flow_id}
           flow={signIn.flow}
           initialProxy={signIn.proxy}
+          proxyEnabled={proxyEnabled}
           onClose={() => closeSignIn(signIn.flow.flow_id)}
         />
       )}
       {certOpen && (
         <CertificationDialog onClose={() => setCertOpen(false)} onChanged={loadCert} />
       )}
-      {proxyAccount && (
+      {proxyEnabled && proxyAccount && (
         <AccountProxyDialog
           account={proxyAccount}
           onClose={() => setProxyAccount(null)}

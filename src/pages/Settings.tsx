@@ -32,6 +32,7 @@ interface ClientIdentity {
 type ProxyMode = "auto" | "off" | "manual";
 
 interface ProxySettings {
+  enabled: boolean;
   mode: ProxyMode;
   url: string;
   /** What the daemon dials right now, however it was decided. */
@@ -73,7 +74,7 @@ export function Settings() {
   const [proxy, setProxy] = useState<ProxySettings | null>(null);
   const [proxyMode, setProxyMode] = useState<ProxyMode>("auto");
   const [proxyUrl, setProxyUrl] = useState("");
-  const [proxyBusy, setProxyBusy] = useState<"" | "save" | "test">("");
+  const [proxyBusy, setProxyBusy] = useState<"" | "save" | "test" | "toggle">("");
   const [proxySaved, setProxySaved] = useState(false);
   const [proxyTest, setProxyTest] = useState<ProxyTest | null>(null);
   const [proxyErr, setProxyErr] = useState("");
@@ -156,6 +157,16 @@ export function Settings() {
     setProxyMode(p.mode);
     setProxyUrl(p.url);
     setProxyErr("");
+  };
+
+  const toggleProxy = async (enabled: boolean) => {
+    setProxyBusy("toggle");
+    setProxyErr("");
+    setProxySaved(false);
+    setProxyTest(null);
+    try {
+      applyProxy(await invoke<ProxySettings>("set_proxy_enabled", { enabled }));
+    } catch (e) { setProxyErr(errText(e)); } finally { setProxyBusy(""); }
   };
 
   const saveProxy = async () => {
@@ -316,8 +327,25 @@ export function Settings() {
       {/* Upstream proxy. Provider endpoints are unreachable from some regions,
           and the daemon inherits no shell environment when the desktop shell
           launches it — this is where a user points us at their local proxy. */}
-      <Card icon={<IconGlobe />} title={t("settings.proxyTitle")} desc={t("settings.proxyDesc")}>
-        {proxy && (
+      <Card
+        icon={<IconGlobe />}
+        title={t("settings.proxyTitle")}
+        desc={t(proxy?.enabled ? "settings.proxyDesc" : "settings.proxyDisabledDesc")}
+        right={(
+          <label className="switch" title={t("settings.proxyEnableLabel")}>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t("settings.proxyEnableLabel")}
+              checked={proxy?.enabled === true}
+              disabled={!proxy || proxyBusy !== ""}
+              onChange={(e) => void toggleProxy(e.target.checked)}
+            />
+            <span className="track" />
+          </label>
+        )}
+      >
+        {proxy?.enabled && (
           <>
             {proxy.env_override && (
               <div className="callout card-lead">

@@ -1664,6 +1664,86 @@ async fn retired_gemini_can_be_migrated_but_cannot_publish_or_reconnect() {
     assert_eq!(import_error.key.as_deref(), Some("errors.oauth.geminiRetired"));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn subscription_logins_use_their_configured_proxy() {
+    use asale_client_core::http::{self, ProxyPref};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn confirm_proxy(
+        account_proxy: &TcpListener, client_proxy: &TcpListener, host: &str,
+    ) {
+        let mut socket: TcpStream = tokio::select! {
+            accepted = timeout(Duration::from_secs(5), account_proxy.accept()) => accepted.unwrap().unwrap().0,
+            _ = client_proxy.accept() => panic!("{host} used the client proxy"),
+        };
+        let mut line = String::new();
+        timeout(Duration::from_secs(2), BufReader::new(&mut socket).read_line(&mut line))
+            .await.unwrap().unwrap();
+        assert_eq!(line, format!("CONNECT {host}:443 HTTP/1.1\r\n"));
+        // Reject locally before attempting TLS or sending a credential.
+        socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await.unwrap();
+    }
+
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let _sb = Sandbox::new("subscription-oauth-route");
+    let state = signed_in_state().await;
+    let client_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let account_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    struct RestoreProxy(ProxyPref, bool);
+    impl Drop for RestoreProxy {
+        fn drop(&mut self) {
+            http::set_preference(self.0.clone());
+            http::set_proxy_enabled(self.1);
+        }
+    }
+    let _restore = RestoreProxy(http::preference(), http::proxy_enabled());
+    assert!(!http::proxy_enabled());
+    commands::set_proxy_enabled(&state, true).await.unwrap();
+    let client_url = format!("http://{}", client_proxy.local_addr().unwrap());
+    commands::set_proxy_settings(&state, "manual".into(), client_url.clone()).await.unwrap();
+    let account_url = format!("http://{}", account_proxy.local_addr().unwrap());
+    let disabled = commands::set_proxy_enabled(&state, false).await.unwrap();
+    assert_eq!(disabled["enabled"], false);
+    assert!(disabled["effective"].is_null());
+    assert_eq!(disabled["url"], client_url);
+    assert_eq!(
+        commands::set_account_sell_proxy(&state, "claude".into(), "unused".into(), "manual".into(), account_url.clone())
+            .await.unwrap_err().key.as_deref(),
+        Some("errors.settings.proxyDisabled"),
+    );
+    let enabled = commands::set_proxy_enabled(&state, true).await.unwrap();
+    assert_eq!(enabled["enabled"], true);
+    assert_eq!(enabled["url"], client_url);
+
+    for (provider, host) in [("claude", "api.anthropic.com"), ("codex", "auth.openai.com")] {
+        let started = commands::oauth_login(&state, provider.into(), false, None).await.unwrap();
+        let flow_id = started["flow_id"].as_str().unwrap().to_string();
+        commands::set_oauth_sell_proxy(&state, flow_id.clone(), "manual".into(), account_url.clone()).await.unwrap();
+        commands::oauth_submit_code(&state, flow_id, "test-authorization-code".into()).await.unwrap();
+        confirm_proxy(&account_proxy, &client_proxy, host).await;
+    }
+
+    // Check the Antigravity transport without opening its fixed callback port.
+    let antigravity = http::for_antigravity(&ProxyPref::Manual(account_url.clone()));
+    let (result, ()) = tokio::join!(
+        antigravity.get("https://oauth2.googleapis.com/").send(),
+        confirm_proxy(&account_proxy, &client_proxy, "oauth2.googleapis.com"),
+    );
+    assert!(result.is_err());
+
+    for (provider, host) in [("kimi", "auth.kimi.com"), ("xai", "auth.x.ai")] {
+        let login = commands::oauth_device_login(
+            &state, provider.into(), false, Some(ProxyPref::Manual(account_url.clone())),
+        );
+        let (result, ()) = tokio::join!(login, confirm_proxy(&account_proxy, &client_proxy, host));
+        assert!(result.is_err(), "the test proxy rejected the connection");
+    }
+}
+
 /// A family a stock build does not draw has to be granted before it can be
 /// connected.
 ///

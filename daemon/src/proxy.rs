@@ -486,9 +486,10 @@ async fn forward_direct(
         return (StatusCode::BAD_GATEWAY, "provider has no direct upstream").into_response();
     };
 
+    let http = asale_client_core::http::for_subscription(&picked.sell_proxy);
     let gemini_subscription = provider == "gemini";
     let prepared = if gemini_subscription {
-        let result = asale_client_core::gemini::resolve_project(&asale_client_core::http::upstream(), &token).await
+        let result = asale_client_core::gemini::resolve_project(&http, &token).await
             .and_then(|project| asale_client_core::gemini::request(&bytes, &model, &project, &uuid::Uuid::new_v4().to_string()));
         match result {
             Ok(body) => Some((asale_client_core::gemini::url(path.contains(":streamGenerateContent")), body)),
@@ -539,8 +540,7 @@ async fn forward_direct(
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
     // Direct mode leaves asale entirely and hits the provider, so it needs the
     // proxy-aware client — `st.http` is for the (unproxied) asale gateway.
-    let mut req = asale_client_core::http::upstream()
-        .request(reqwest_method, url)
+    let mut req = http.request(reqwest_method, url)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json");
     for (k, v) in extra_headers {

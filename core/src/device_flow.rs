@@ -152,16 +152,16 @@ fn now_secs() -> i64 {
 }
 
 /// Ask the provider for a device code.
-pub async fn begin(provider: Provider) -> anyhow::Result<DeviceCode> {
+pub async fn begin(http: &reqwest::Client, provider: Provider) -> anyhow::Result<DeviceCode> {
     match provider {
-        Provider::Kimi => begin_kimi().await,
-        Provider::Xai => begin_xai().await,
+        Provider::Kimi => begin_kimi(http).await,
+        Provider::Xai => begin_xai(http).await,
         other => anyhow::bail!("{other} does not use the device flow"),
     }
 }
 
-async fn begin_kimi() -> anyhow::Result<DeviceCode> {
-    let resp = crate::http::upstream()
+async fn begin_kimi(http: &reqwest::Client) -> anyhow::Result<DeviceCode> {
+    let resp = http
         .post(KIMI_DEVICE_URL)
         .header("accept", "application/json")
         // Moonshot identifies the calling client through this header family;
@@ -173,9 +173,9 @@ async fn begin_kimi() -> anyhow::Result<DeviceCode> {
     finish_device_code(Provider::Kimi, resp, KIMI_TOKEN_URL.to_string()).await
 }
 
-async fn begin_xai() -> anyhow::Result<DeviceCode> {
-    let (device_url, token_url) = discover_xai().await?;
-    let resp = crate::http::upstream()
+async fn begin_xai(http: &reqwest::Client) -> anyhow::Result<DeviceCode> {
+    let (device_url, token_url) = discover_xai(http).await?;
+    let resp = http
         .post(&device_url)
         .header("accept", "application/json")
         .form(&[("client_id", XAI_CLIENT_ID), ("scope", XAI_SCOPE)])
@@ -188,7 +188,7 @@ async fn begin_xai() -> anyhow::Result<DeviceCode> {
 ///
 /// Falling back to guessed paths when discovery fails would send the device
 /// code somewhere unverified, so a discovery failure is fatal here.
-async fn discover_xai() -> anyhow::Result<(String, String)> {
+async fn discover_xai(http: &reqwest::Client) -> anyhow::Result<(String, String)> {
     #[derive(Deserialize)]
     struct Discovery {
         #[serde(default)]
@@ -196,7 +196,7 @@ async fn discover_xai() -> anyhow::Result<(String, String)> {
         #[serde(default)]
         token_endpoint: String,
     }
-    let resp = crate::http::upstream()
+    let resp = http
         .get(XAI_DISCOVERY_URL)
         .header("accept", "application/json")
         .send()
@@ -224,9 +224,7 @@ async fn finish_device_code(
     if status == reqwest::StatusCode::FORBIDDEN {
         anyhow::bail!(
             "{provider} refused the device authorization request (HTTP 403: {body}). \
-             That is the provider blocking the connection, not a bad login — \
-             set {} to a reachable proxy and try again.",
-            crate::http::PROXY_ENV
+             Check the subscription's proxy setting and try again."
         );
     }
     if !status.is_success() {
@@ -256,7 +254,7 @@ async fn finish_device_code(
 }
 
 /// Poll until the user approves, the code expires, or they decline.
-pub async fn poll(provider: Provider, code: &DeviceCode) -> anyhow::Result<DeviceTokens> {
+pub async fn poll(http: &reqwest::Client, provider: Provider, code: &DeviceCode) -> anyhow::Result<DeviceTokens> {
     let client_id = match provider {
         Provider::Kimi => KIMI_CLIENT_ID,
         Provider::Xai => XAI_CLIENT_ID,
@@ -280,7 +278,14 @@ pub async fn poll(provider: Provider, code: &DeviceCode) -> anyhow::Result<Devic
         if started.elapsed() >= deadline {
             return Err(DeviceFlowFailure::TimedOut { provider: provider.to_string() }.into());
         }
-        match exchange(provider, &code.token_url, client_id, &code.device_code).await? {
+        let direct;
+        let http = if crate::http::proxy_enabled() {
+            http
+        } else {
+            direct = crate::http::for_subscription(&crate::http::ProxyPref::Direct);
+            &direct
+        };
+        match exchange(http, provider, &code.token_url, client_id, &code.device_code).await? {
             Poll::Ready(t) => return Ok(t),
             Poll::Pending => {}
             // RFC 8628: back off by another second each time we are told to.
@@ -295,13 +300,13 @@ enum Poll {
     SlowDown,
 }
 
-async fn exchange(provider: Provider, token_url: &str, client_id: &str, device_code: &str) -> anyhow::Result<Poll> {
+async fn exchange(http: &reqwest::Client, provider: Provider, token_url: &str, client_id: &str, device_code: &str) -> anyhow::Result<Poll> {
     let params = [
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ("device_code", device_code),
         ("client_id", client_id),
     ];
-    let resp = crate::http::upstream()
+    let resp = http
         .post(token_url)
         .header("accept", "application/json")
         .form(&params)

@@ -167,20 +167,12 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     let app_state = Arc::new(AppState::new().await?);
     let token = load_or_create_token()?;
 
-    // Apply the saved proxy preference before anything reaches for a provider.
-    if let Err(e) = commands::load_proxy_pref(&app_state).await {
-        tracing::warn!("could not load the saved proxy setting: {e}");
-    }
-
     // Say up front how provider traffic leaves this machine. A GUI launch
     // inherits no shell exports, so "none" here is the first sign that token
     // refresh and direct routing are about to be region-blocked.
     match asale_client_core::http::upstream_proxy() {
         Some(p) => tracing::info!("upstream proxy: {p}"),
-        None => tracing::info!(
-            "upstream proxy: none (direct) — set {} if provider endpoints are blocked here",
-            asale_client_core::http::PROXY_ENV
-        ),
+        None => tracing::info!("upstream proxy: none (direct)"),
     }
 
     // Consumer local proxy (spec §6) on the configured port. The proxy forwards

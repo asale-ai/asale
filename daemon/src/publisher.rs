@@ -384,7 +384,8 @@ async fn refresh_codex_entitlement(store: &LocalStore, tool: &asale_client_core:
         .filter(|s| !s.is_empty())
         .or_else(|| asale_client_core::executor::chatgpt_account_id(&token))
         .unwrap_or_default();
-    match asale_client_core::discovery::codex_servable_models(&token, &upstream_id).await {
+    let http = asale_client_core::http::for_subscription(&tool.sell_proxy);
+    match asale_client_core::discovery::codex_servable_models(&http, &token, &upstream_id).await {
         Ok(models) => {
             let key = codex_entitlement_key(&tool.account_id);
             let known: Option<CodexEntitlement> =
@@ -2559,11 +2560,7 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
             Some(r) if !r.is_empty() => r,
             _ => continue,
         };
-        let refreshed = if tool.provider == "antigravity" {
-            antigravity_adapter().refresh_for_sale(&refresh_token, &tool.sell_proxy).await
-        } else {
-            adapter.refresh(&refresh_token).await
-        };
+        let refreshed = adapter.refresh_account(&refresh_token, &tool.sell_proxy).await;
         match refreshed {
             Ok(t) => {
                 persist_refresh(store, &tool.provider, &tool.account_id, &t).await?;

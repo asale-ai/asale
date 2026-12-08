@@ -59,10 +59,12 @@ pub(crate) fn open_local_browser(url: &str) {
 
 /// Stage a selling preference before the provider account is known.
 pub async fn set_oauth_sell_proxy(state: &AppState, flow_id: String, mode: String, url: String) -> R<Value> {
+    let _settings = state.upstream_proxy_settings.lock().await;
+    super::settings::require_proxy_enabled()?;
     let pref = super::settings::parse_proxy_pref(&mode, &url)?;
     let mut flows = state.oauth_flows.write().await;
     match flows.get_mut(&flow_id) {
-        Some(FlowStatus::PendingSell { proxy, .. }) => {
+        Some(FlowStatus::PendingSell { proxy, proxy_locked: false, .. }) => {
             *proxy = Some(pref);
             Ok(json!({ "ok": true }))
         }
@@ -93,7 +95,7 @@ async fn take_sell_proxy(state: &AppState, flow_id: &str) -> R<Option<ProxyPref>
             let FlowStatus::PendingSell { proxy, .. } = std::mem::replace(entry, FlowStatus::Saving) else {
                 unreachable!();
             };
-            Ok(proxy)
+            Ok(proxy.filter(|_| asale_client_core::http::proxy_enabled()))
         }
         _ => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
     }
@@ -134,10 +136,11 @@ pub async fn oauth_login(
             cmd_err!("errors.oauth.unknownProvider", "unknown provider", provider = provider.as_str())
         }
     })?;
+    let proxy = proxy.filter(|_| asale_client_core::http::proxy_enabled());
     let (url, fut) = oauth::begin(&p).await.map_err(err)?;
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
     let (cancel, mut canceled) = watch::channel(false);
-    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy, cancel }).await;
+    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy, cancel, proxy_locked: false }).await;
     // Taken before the future is moved into the task below; this is what
     // `oauth_submit_code` needs when the callback cannot be reached.
     state.oauth_submitters.write().await.insert(flow_id.clone(), fut.submitter());
@@ -208,16 +211,25 @@ async fn finish_provider_oauth(
     provider: &str,
     code: oauth::AuthCode,
 ) -> R<Value> {
-    let (http, antigravity_proxy) = if provider == "antigravity" {
-        // Freeze the route for this sign-in before making its first Google request.
-        let proxy = take_sell_proxy(state, flow_id).await?.unwrap_or(ProxyPref::Auto);
-        (asale_client_core::http::for_antigravity(&proxy), Some(proxy))
+    let antigravity = provider == "antigravity";
+    let claude = asale_protocol::ids::is_claude_family(provider);
+    // Freeze the route at callback time so the exchange, profile lookup and
+    // saved preference all use the same choice.
+    let proxy = take_sell_proxy(state, flow_id).await?;
+    let pref = proxy.as_ref().unwrap_or(&ProxyPref::Auto);
+    let http = if antigravity {
+        asale_client_core::http::for_antigravity(pref)
     } else {
-        (asale_client_core::http::upstream(), None)
+        asale_client_core::http::for_subscription(pref)
     };
-    let mut tokens = oauth::exchange(&http, p, &code).await
-        .map_err(|e| antigravity_proxy.as_ref().map_or_else(|| err(&e), |p| antigravity_error("token exchange", p, e.as_ref())))?;
-    if let Some(proxy) = &antigravity_proxy {
+    let mut tokens = oauth::exchange(&http, p, &code).await.map_err(|e| {
+        if antigravity {
+            antigravity_error("token exchange", pref, e.as_ref())
+        } else {
+            err(&e)
+        }
+    })?;
+    if antigravity {
         let access = tokens["access_token"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| missing_access_token_error(provider, &tokens))?;
         if tokens["refresh_token"].as_str().is_none_or(|s| s.trim().is_empty()) {
@@ -231,7 +243,7 @@ async fn finish_provider_oauth(
             access,
         )
         .await
-        .map_err(|e| antigravity_error("Google account verification", proxy, e.as_ref()))?;
+        .map_err(|e| antigravity_error("Google account verification", pref, e.as_ref()))?;
         tokens["email"] = json!(email);
     }
     let access = tokens["access_token"].as_str().unwrap_or_default();
@@ -271,7 +283,8 @@ async fn finish_provider_oauth(
     // rather than waiting for the quota poll's next sweep.
     let plan = match account_plan(&tokens) {
         Some(p) => Some(p),
-        None => claude_plan_from_profile_call(provider, access).await,
+        None if claude => claude_plan_from_profile_call(&http, provider, access).await,
+        None => None,
     };
     if plan.is_none() {
         tracing::warn!(
@@ -287,15 +300,11 @@ async fn finish_provider_oauth(
 
     // OAuth alone does not establish Code Assist eligibility. Do this before
     // saving any credentials so a rejected client cannot appear as connected.
-    let antigravity = if let Some(proxy) = &antigravity_proxy {
+    let antigravity_account = if antigravity {
         Some(asale_client_core::antigravity::discover_login(&http, access).await
-            .map_err(|e| antigravity_error("project and model discovery", proxy, e.as_ref()))?)
+            .map_err(|e| antigravity_error("project and model discovery", pref, e.as_ref()))?)
     } else { None };
 
-    let proxy = match antigravity_proxy {
-        Some(proxy) => Some(proxy),
-        None => take_sell_proxy(state, flow_id).await?,
-    };
     // Persist tokens in the secret store; the store only holds references (§3.4).
     keychain::set(&keychain::token_ref(provider, &account_id), access).map_err(err)?;
     if let Some(refresh) = tokens["refresh_token"].as_str() {
@@ -314,7 +323,7 @@ async fn finish_provider_oauth(
         )
         .await
         .map_err(err)?;
-    if let Some(account) = antigravity {
+    if let Some(account) = antigravity_account {
         publisher::save_antigravity_listing(&state.store, &account_id, &account).await.map_err(err)?;
         // Only a successful eligibility check, not a token refresh, repairs a
         // client-wide rejection.
@@ -354,7 +363,11 @@ async fn finish_provider_oauth(
         let state = Arc::clone(state);
         let account_id = account_id.clone();
         tokio::spawn(async move {
-            match super::usage::probe_codex_account(&state, "codex", &account_id).await {
+            let Ok(tools) = state.store.list_tools().await else { return };
+            let Some(account) = tools.into_iter().find(|t| t.provider == "codex" && t.account_id == account_id) else {
+                return;
+            };
+            match super::usage::probe_codex_account(&state, &account).await {
                 Ok(_) => {
                     publisher::rebuild_pool(&state.store, &state.pool).await;
                     if let Some(handle) = state.publisher.read().await.as_ref() {
@@ -438,11 +451,8 @@ fn account_plan(tokens: &Value) -> Option<String> {
 /// is a refinement, and the quota poll will try again on its own clock. It is
 /// logged at debug because the usual cause is a region-blocked upstream, which
 /// this device already complains about everywhere else it matters.
-async fn claude_plan_from_profile_call(provider: &str, access: &str) -> Option<String> {
-    if !asale_protocol::ids::is_claude_family(provider) {
-        return None;
-    }
-    match asale_client_core::discovery::fetch_claude_profile(access).await {
+async fn claude_plan_from_profile_call(http: &reqwest::Client, provider: &str, access: &str) -> Option<String> {
+    match asale_client_core::discovery::fetch_claude_profile(http, access).await {
         Ok(body) => asale_client_core::discovery::claude_plan_from_profile(&body),
         Err(e) => {
             tracing::debug!(provider, "oauth/profile plan lookup failed: {e}");
@@ -601,7 +611,9 @@ mod tests {
 /// The extra fields are what the user needs on screen: `user_code` is the short
 /// string they confirm, `auth_url` is where they confirm it (pre-filled with
 /// the code when the provider offers that form).
-pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_local: bool) -> R<Value> {
+pub async fn oauth_device_login(
+    state: &Arc<AppState>, provider: String, open_local: bool, proxy: Option<ProxyPref>,
+) -> R<Value> {
     let p = Provider::from_str_opt(&provider)
         .filter(|p| asale_protocol::ids::is_device_flow_provider(*p))
         .ok_or_else(|| {
@@ -611,10 +623,14 @@ pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_lo
             )
         })?;
 
-    let code = device_flow::begin(p).await.map_err(err_keyed)?;
+    // Keep the selected route for this authorization attempt while the master
+    // switch allows it.
+    let proxy = proxy.filter(|_| asale_client_core::http::proxy_enabled());
+    let http = asale_client_core::http::for_subscription(proxy.as_ref().unwrap_or(&ProxyPref::Auto));
+    let code = device_flow::begin(&http, p).await.map_err(err_keyed)?;
     let flow_id = uuid::Uuid::new_v4().simple().to_string();
     let (cancel, mut canceled) = watch::channel(false);
-    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy: None, cancel }).await;
+    flow_set(state, &flow_id, FlowStatus::PendingSell { proxy, cancel, proxy_locked: true }).await;
 
     // Read out what the user has to see before the polling task takes the code.
     let auth_url = code.verification_uri.clone();
@@ -630,7 +646,7 @@ pub async fn oauth_device_login(state: &Arc<AppState>, provider: String, open_lo
     let prov = provider.clone();
     tokio::spawn(async move {
         let tokens = tokio::select! {
-            result = device_flow::poll(p, &code) => result.map_err(err_keyed),
+            result = device_flow::poll(&http, p, &code) => result.map_err(err_keyed),
             _ = canceled.changed() => Err(cmd_err!("errors.oauth.unknownFlow", "unknown flow")),
         };
         drop(canceled);

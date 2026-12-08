@@ -280,6 +280,7 @@ async fn fix_sell_all_off(state: &crate::state::AppState) -> crate::commands::R<
 /// against the one or two candidates that could possibly work. Probing all six
 /// the slow way would take a minute of a user staring at a spinner.
 async fn fix_region_blocked(state: &crate::state::AppState) -> crate::commands::R<Value> {
+    crate::commands::settings::require_proxy_enabled()?;
     let mut candidates: Vec<(&'static str, String)> = Vec::new();
     // Whatever the environment or the OS already says, first: if that works, the
     // fault was only that the saved preference had it switched off, and `auto`

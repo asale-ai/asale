@@ -58,7 +58,8 @@ use crate::commands::usage::{self, account_quota_gate, record_quota_windows};
 use crate::keychain;
 use crate::publisher;
 use crate::state::AppState;
-use asale_client_core::PauseReason;
+use asale_client_core::store::ToolRow;
+use asale_client_core::{PauseReason, http};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -142,7 +143,8 @@ fn next_delay(now: i64, resets: &[i64]) -> Duration {
 /// Returns true when the stored plan changed, which is a re-gate: the cap it
 /// picks is what converts the provider's utilisation into the headroom this
 /// device declares.
-async fn refresh_plan(state: &AppState, provider: &str, account_id: &str, now: i64) -> bool {
+async fn refresh_plan(state: &AppState, account: &ToolRow, now: i64) -> bool {
+    let (provider, account_id) = (account.provider.as_str(), account.account_id.as_str());
     let key = format!("plan:{provider}:{account_id}");
     let known = state.store.get_setting(&key).await.ok().flatten().filter(|s| !s.is_empty());
     if known.is_some() {
@@ -161,7 +163,8 @@ async fn refresh_plan(state: &AppState, provider: &str, account_id: &str, now: i
     let Some(token) = keychain::get(&keychain::token_ref(provider, account_id)).ok().flatten() else {
         return false;
     };
-    let plan = match asale_client_core::discovery::fetch_claude_profile(&token).await {
+    let http = http::for_subscription(&account.sell_proxy);
+    let plan = match asale_client_core::discovery::fetch_claude_profile(&http, &token).await {
         Ok(body) => asale_client_core::discovery::claude_plan_from_profile(&body),
         Err(e) => {
             tracing::debug!(provider, account = %account_id, "oauth/profile lookup failed: {e}");
@@ -191,7 +194,8 @@ async fn refresh_plan(state: &AppState, provider: &str, account_id: &str, now: i
 /// `organization.has_extra_usage_enabled` on the free profile endpoint, not
 /// `oauth/usage`'s `extra_usage` block: the profile field is the one observed
 /// in real responses, and the usage endpoint shares Claude Code's budget.
-async fn refresh_credits(state: &AppState, provider: &str, account_id: &str, now: i64) -> bool {
+async fn refresh_credits(state: &AppState, account: &ToolRow, now: i64) -> bool {
+    let (provider, account_id) = (account.provider.as_str(), account.account_id.as_str());
     let paused = state
         .store
         .list_lane_pauses()
@@ -205,7 +209,8 @@ async fn refresh_credits(state: &AppState, provider: &str, account_id: &str, now
     let Some(token) = keychain::get(&keychain::token_ref(provider, account_id)).ok().flatten() else {
         return false;
     };
-    let body = match asale_client_core::discovery::fetch_claude_profile(&token).await {
+    let http = http::for_subscription(&account.sell_proxy);
+    let body = match asale_client_core::discovery::fetch_claude_profile(&http, &token).await {
         Ok(body) => body,
         Err(e) => {
             tracing::debug!(provider, account = %account_id, "oauth/profile (credits) lookup failed: {e}");
@@ -244,15 +249,15 @@ async fn refresh_credits(state: &AppState, provider: &str, account_id: &str, now
 /// own budget and 429s for minutes at a time when it is leaned on.
 async fn refresh_account(
     state: &AppState,
-    provider: &str,
-    account_id: &str,
+    account: &ToolRow,
     share_with_page: bool,
 ) -> Result<(), String> {
+    let (provider, account_id) = (account.provider.as_str(), account.account_id.as_str());
     let token = keychain::get(&keychain::token_ref(provider, account_id))
         .ok()
         .flatten()
         .ok_or_else(|| "no OAuth token in the local secret store".to_string())?;
-    let windows = usage::fetch_provider_windows(state, provider, account_id, &token)
+    let windows = usage::fetch_provider_windows(state, account, &token)
         .await
         .map_err(|e| e.to_string())?;
     let windows = serde_json::Value::Array(windows);
@@ -285,8 +290,8 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             // endpoint asked twice a day.
             let mut replan = false;
             for tool in tools.iter().filter(|t| asale_protocol::ids::is_claude_family(&t.provider)) {
-                replan |= refresh_plan(&state, &tool.provider, &tool.account_id, now).await;
-                replan |= refresh_credits(&state, &tool.provider, &tool.account_id, now).await;
+                replan |= refresh_plan(&state, tool, now).await;
+                replan |= refresh_credits(&state, tool, now).await;
             }
 
             let mut asked = 0usize;
@@ -294,7 +299,7 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             for tool in tools.iter().filter(|t| t.sell_enabled && t.provider != "gemini" && pollable(&t.provider)) {
                 asked += 1;
                 let first_of_family = !shared.contains(&tool.provider);
-                match refresh_account(&state, &tool.provider, &tool.account_id, first_of_family).await {
+                match refresh_account(&state, tool, first_of_family).await {
                     Ok(()) => {
                         shared.insert(tool.provider.clone());
                     }
@@ -327,7 +332,7 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                 }
                 last_probe.insert(key, now);
                 asked += 1;
-                if let Err(e) = usage::probe_codex_account(&state, &tool.provider, &tool.account_id).await {
+                if let Err(e) = usage::probe_codex_account(&state, tool).await {
                     tracing::debug!(
                         provider = %tool.provider, account = %tool.account_id,
                         "quota probe: {e}"

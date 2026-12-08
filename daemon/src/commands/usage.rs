@@ -440,7 +440,7 @@ pub(crate) async fn endpoint_windows_cached(
             last_err = Some(format!("{}: no OAuth token in the local secret store", account.account_id));
             continue;
         };
-        match fetch_provider_windows(state, provider, &account.account_id, &token).await {
+        match fetch_provider_windows(state, account, &token).await {
             Ok(w) => {
                 let v = Value::Array(w);
                 // Bank it: the next 429 — and on a busy account there will be
@@ -475,21 +475,28 @@ pub(crate) async fn endpoint_windows_cached(
 /// Ask one account's provider for its own rate-limit windows, whichever
 /// endpoint that provider keeps them behind.
 ///
-/// The account id is passed because Gemini's read needs somewhere per-account
-/// to remember the Code Assist project it resolved, and because the plan a
-/// provider volunteers on the way past is worth banking under the account it
-/// describes.
+/// The account supplies its proxy preference and the id used to
+/// store per-account provider metadata.
 pub(crate) async fn fetch_provider_windows(
     state: &AppState,
-    provider: &str,
-    account_id: &str,
+    account: &ToolRow,
     token: &str,
 ) -> R<Vec<Value>> {
+    let provider = account.provider.as_str();
     match provider {
-        p if asale_protocol::ids::is_claude_family(p) => fetch_claude_windows(token).await,
-        "gemini" => fetch_gemini_windows(state, account_id, token).await,
-        "antigravity" => fetch_antigravity_windows(&state.store, account_id, token).await,
-        "kimi" => fetch_kimi_windows(token).await,
+        p if asale_protocol::ids::is_claude_family(p) => {
+            let http = asale_client_core::http::for_subscription(&account.sell_proxy);
+            fetch_claude_windows(&http, token).await
+        }
+        "gemini" => {
+            let http = asale_client_core::http::for_subscription(&account.sell_proxy);
+            fetch_gemini_windows(&http, state, &account.account_id, token).await
+        }
+        "antigravity" => fetch_antigravity_windows(&state.store, &account.account_id, token).await,
+        "kimi" => {
+            let http = asale_client_core::http::for_subscription(&account.sell_proxy);
+            fetch_kimi_windows(&http, token).await
+        }
         _ => Err(cmd_err!("errors.usage.noWindows", format!("{provider} publishes no usage endpoint"))),
     }
 }
@@ -536,8 +543,8 @@ fn normalize_antigravity_buckets(body: &Value) -> Vec<Value> {
 /// Fetch + normalize Claude's OAuth usage windows into our LimitWindow shape.
 /// The `Err` string is user-facing: it is what the Limits page shows to explain
 /// an estimate, so it names the status and the upstream's own message.
-pub(crate) async fn fetch_claude_windows(access_token: &str) -> R<Vec<Value>> {
-    let resp = asale_client_core::http::upstream()
+async fn fetch_claude_windows(http: &reqwest::Client, access_token: &str) -> R<Vec<Value>> {
+    let resp = http
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -827,7 +834,7 @@ async fn codex_windows(state: &AppState, provider: &str, tools: &[ToolRow], forc
 async fn probe_codex_windows(state: &AppState, provider: &str, tools: &[ToolRow]) -> Result<Value, String> {
     let mut last_err: Option<String> = None;
     for tool in tools.iter().filter(|t| t.provider == provider) {
-        match probe_codex_account(state, provider, &tool.account_id).await {
+        match probe_codex_account(state, tool).await {
             Ok(windows) => return Ok(windows),
             Err(e) => last_err = Some(format!("{}: {e}", tool.account_id)),
         }
@@ -842,7 +849,8 @@ async fn probe_codex_windows(state: &AppState, provider: &str, tools: &[ToolRow]
 /// stops at the first account that answers, while the sell-side gate needs each
 /// selling account's own reading — two ChatGPT logins can be two different
 /// subscriptions, and one's headroom says nothing about the other's.
-pub(crate) async fn probe_codex_account(state: &AppState, provider: &str, account_id: &str) -> Result<Value, String> {
+pub(crate) async fn probe_codex_account(state: &AppState, account: &ToolRow) -> Result<Value, String> {
+    let (provider, account_id) = (account.provider.as_str(), account.account_id.as_str());
     let token = keychain::get(&keychain::token_ref(provider, account_id))
         .ok()
         .flatten()
@@ -854,9 +862,10 @@ pub(crate) async fn probe_codex_account(state: &AppState, provider: &str, accoun
     let plan = state.store.get_setting(&format!("plan:{provider}:{account_id}")).await.ok().flatten();
     let model_key = codex_probe_model_key(account_id, plan.as_deref());
     let expired_key = codex_login_expired_key(account_id);
+    let http = asale_client_core::http::for_subscription(&account.sell_proxy);
     let attempt = async {
-        let model = codex_probe_model(state, &token, &chatgpt_id, &model_key).await?;
-        fetch_codex_headers(&token, &chatgpt_id, &model).await
+        let model = codex_probe_model(&http, state, &token, &chatgpt_id, &model_key).await?;
+        fetch_codex_headers(&http, &token, &chatgpt_id, &model).await
     }.await;
     let headers = match attempt {
         Ok(h) => h,
@@ -952,11 +961,11 @@ async fn codex_plan_change_rechecks_without_erasing_quota() {
 /// A model slug this account is entitled to. The set is per-account and per
 /// release, so it is asked for rather than assumed — `codex/models` is free and
 /// the answer is cached until a request is refused for naming it.
-async fn codex_probe_model(state: &AppState, token: &str, account_id: &str, key: &str) -> Result<String, CodexProbeError> {
+async fn codex_probe_model(http: &reqwest::Client, state: &AppState, token: &str, account_id: &str, key: &str) -> Result<String, CodexProbeError> {
     if let Some(m) = state.store.get_setting(key).await.ok().flatten().filter(|s| !s.is_empty()) {
         return Ok(m);
     }
-    let models = discovery::codex_servable_models(token, account_id).await.map_err(|e| {
+    let models = discovery::codex_servable_models(http, token, account_id).await.map_err(|e| {
         if e.is::<discovery::CodexTokenExpired>() { CodexProbeError::TokenExpired }
         else { CodexProbeError::Other(e.to_string()) }
     })?;
@@ -967,6 +976,7 @@ async fn codex_probe_model(state: &AppState, token: &str, account_id: &str, key:
 
 /// One accepted Codex call, kept only for its headers.
 async fn fetch_codex_headers(
+    http: &reqwest::Client,
     token: &str,
     account_id: &str,
     model: &str,
@@ -979,7 +989,7 @@ async fn fetch_codex_headers(
         "instructions": "Reply with a single period.",
         "reasoning": { "effort": "low" },
     });
-    let mut req = asale_client_core::http::upstream()
+    let mut req = http
         .post("https://chatgpt.com/backend-api/codex/responses")
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
@@ -1163,8 +1173,8 @@ fn gemini_project_key(account_id: &str) -> String {
 }
 
 /// One Code Assist call. The methods are `:`-suffixed RPC names, not paths.
-async fn code_assist_post(token: &str, method: &str, body: Value) -> R<Value> {
-    let resp = asale_client_core::http::upstream()
+async fn code_assist_post(http: &reqwest::Client, token: &str, method: &str, body: Value) -> R<Value> {
+    let resp = http
         .post(format!("{CODE_ASSIST}:{method}"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
@@ -1208,12 +1218,13 @@ async fn code_assist_post(token: &str, method: &str, body: Value) -> R<Value> {
 /// either — the same gap that sized every Claude login as the lowest paid tier
 /// — and `loadCodeAssist` is the one call that names it, so reading it here
 /// costs nothing and re-sizes the account's declared capacity.
-async fn gemini_project(state: &AppState, account_id: &str, token: &str) -> R<String> {
+async fn gemini_project(http: &reqwest::Client, state: &AppState, account_id: &str, token: &str) -> R<String> {
     let key = gemini_project_key(account_id);
     if let Some(p) = state.store.get_setting(&key).await.ok().flatten().filter(|s| !s.is_empty()) {
         return Ok(p);
     }
     let body = code_assist_post(
+        http,
         token,
         "loadCodeAssist",
         json!({ "metadata": { "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" } }),
@@ -1248,9 +1259,9 @@ async fn gemini_project(state: &AppState, account_id: &str, token: &str) -> R<St
 /// re-issued) surfaces as a failure on the second call rather than the first,
 /// so the cached value is dropped on any failure there and the next poll
 /// re-resolves it. Cheaper than validating it every time, and self-healing.
-pub(crate) async fn fetch_gemini_windows(state: &AppState, account_id: &str, token: &str) -> R<Vec<Value>> {
-    let project = gemini_project(state, account_id, token).await?;
-    let body = match code_assist_post(token, "retrieveUserQuota", json!({ "project": project })).await {
+async fn fetch_gemini_windows(http: &reqwest::Client, state: &AppState, account_id: &str, token: &str) -> R<Vec<Value>> {
+    let project = gemini_project(http, state, account_id, token).await?;
+    let body = match code_assist_post(http, token, "retrieveUserQuota", json!({ "project": project })).await {
         Ok(b) => b,
         Err(e) => {
             let _ = state.store.set_setting(&gemini_project_key(account_id), "").await;
@@ -1336,15 +1347,15 @@ pub fn normalize_gemini_buckets(body: &Value) -> Vec<Value> {
 // account should keep selling, whatever the unit behind it.
 
 /// Fetch + normalize Kimi Code's usage windows.
-pub(crate) async fn fetch_kimi_windows(token: &str) -> R<Vec<Value>> {
+async fn fetch_kimi_windows(http: &reqwest::Client, token: &str) -> R<Vec<Value>> {
     // `/usages` is the current spelling; older deployments answer `/usage` and
     // 404 the plural. Only a 404 falls through to the singular — a 401 means
     // the credential is wrong at both spellings, and asking twice would double
     // the traffic of every poll on an account that is simply logged out.
-    let body = match kimi_usage_body(token, "https://api.kimi.com/coding/v1/usages").await {
+    let body = match kimi_usage_body(http, token, "https://api.kimi.com/coding/v1/usages").await {
         Ok(body) => body,
         Err(e) if e.message.contains("HTTP 404") => {
-            kimi_usage_body(token, "https://api.kimi.com/coding/v1/usage").await?
+            kimi_usage_body(http, token, "https://api.kimi.com/coding/v1/usage").await?
         }
         Err(e) => return Err(e),
     };
@@ -1356,8 +1367,8 @@ pub(crate) async fn fetch_kimi_windows(token: &str) -> R<Vec<Value>> {
     }
 }
 
-async fn kimi_usage_body(token: &str, url: &str) -> R<Value> {
-    let resp = asale_client_core::http::upstream()
+async fn kimi_usage_body(http: &reqwest::Client, token: &str, url: &str) -> R<Value> {
+    let resp = http
         .get(url)
         .header("authorization", format!("Bearer {token}"))
         .header("accept", "application/json")

@@ -590,8 +590,6 @@ async fn run_session(
         }
     });
 
-    // Serving a lease means calling the provider upstream: proxy-aware client.
-    let http = crate::http::upstream();
     // Cancel handles for the calls this session is currently serving, so a
     // `task.cancel` can reach the one task it names. Dropped with the session,
     // which cancels whatever is still running — correct, because a task whose
@@ -684,7 +682,7 @@ async fn run_session(
                                             // gateway places it with somebody else.
                                             let _ = out_tx.send(refuse_while_draining(&reqp.task_id));
                                         } else {
-                                            spawn_execute(&http, deps, reqp, &out_tx, quota.clone(), &in_flight);
+                                            spawn_execute(deps, reqp, &out_tx, quota.clone(), &in_flight);
                                         }
                                     }
                                 }
@@ -752,14 +750,13 @@ async fn run_session(
 type InFlight = Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>;
 
 fn spawn_execute(
-    http: &reqwest::Client,
     deps: &PublisherDeps,
     req: HttpRequestPayload,
     out: &mpsc::UnboundedSender<Envelope>,
     quota: Arc<QuotaVerifier>,
     in_flight: &InFlight,
 ) {
-    let http = http.clone();
+    let http = crate::http::upstream();
     let tokens = deps.tokens.clone();
     let records = deps.records.clone();
     let out = out.clone();

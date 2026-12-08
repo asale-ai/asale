@@ -141,9 +141,11 @@ pub const PROXY_KEY: &str = "upstream_proxy";
 
 /// Load the saved preference and apply it to the shared HTTP clients. Called at
 /// daemon startup, before anything talks to a provider.
-pub async fn load_proxy_pref(state: &AppState) -> anyhow::Result<()> {
-    let saved = state.store.get_setting(PROXY_KEY).await?;
+pub async fn load_proxy_pref(store: &asale_client_core::store::LocalStore) -> anyhow::Result<()> {
+    let saved = store.get_setting(PROXY_KEY).await?;
+    let enabled = store.get_setting(asale_client_core::store::UPSTREAM_PROXY_ENABLED_KEY).await?;
     http::set_preference(http::ProxyPref::from_setting(saved.as_deref()));
+    http::set_proxy_enabled(enabled.as_deref() == Some("1"));
     Ok(())
 }
 
@@ -151,6 +153,7 @@ pub async fn load_proxy_pref(state: &AppState) -> anyhow::Result<()> {
 pub fn proxy_settings() -> Value {
     let pref = http::preference();
     json!({
+        "enabled": http::proxy_enabled(),
         "mode": pref.mode(),                       // auto | off | manual
         "url": match &pref {
             http::ProxyPref::Manual(u) => u.clone(),
@@ -160,7 +163,7 @@ pub fn proxy_settings() -> Value {
         "effective": http::upstream_proxy(),
         // Set in the environment, this outranks the saved preference; the UI
         // surfaces it so the setting never looks silently ignored.
-        "env_override": http::env_override(),
+        "env_override": http::proxy_enabled().then(http::env_override).flatten(),
         "env_var": http::PROXY_ENV,
     })
 }
@@ -186,8 +189,28 @@ pub(crate) fn parse_proxy_pref(mode: &str, url: &str) -> R<http::ProxyPref> {
     })
 }
 
-/// Persist and apply the preference for non-market provider traffic.
+pub async fn set_proxy_enabled(state: &AppState, enabled: bool) -> R<Value> {
+    let _settings = state.upstream_proxy_settings.lock().await;
+    state.store.set_setting(
+        asale_client_core::store::UPSTREAM_PROXY_ENABLED_KEY,
+        if enabled { "1" } else { "0" },
+    ).await.map_err(err)?;
+    http::set_proxy_enabled(enabled);
+    Ok(proxy_settings())
+}
+
+pub(crate) fn require_proxy_enabled() -> R<()> {
+    if http::proxy_enabled() {
+        Ok(())
+    } else {
+        Err(cmd_err!("errors.settings.proxyDisabled", "Enable upstream proxy in Settings to use this option."))
+    }
+}
+
+/// Persist and apply the default route for upstream provider traffic.
 pub async fn set_proxy_settings(state: &AppState, mode: String, url: String) -> R<Value> {
+    let _settings = state.upstream_proxy_settings.lock().await;
+    require_proxy_enabled()?;
     let pref = parse_proxy_pref(&mode, &url)?;
     state.store.set_setting(PROXY_KEY, &pref.to_setting()).await.map_err(err)?;
     let pref_mode = pref.mode();
@@ -204,6 +227,7 @@ pub async fn set_proxy_settings(state: &AppState, mode: String, url: String) -> 
 /// the connection itself was refused (region block). Nothing real is sent, so
 /// this can never rotate or invalidate a stored credential.
 pub async fn test_proxy(mode: String, url: String) -> R<Value> {
+    require_proxy_enabled()?;
     let candidate = match mode.as_str() {
         // What auto *would* pick, not what the saved preference resolves to:
         // the point is to check the mode on screen before it is committed.

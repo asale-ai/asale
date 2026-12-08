@@ -43,7 +43,8 @@ async fn main() {
     println!("account {} · plan {plan} · chatgpt-account-id {account_id}", tool.account_id);
 
     // 1. What this account may actually ask for.
-    let entitled = asale_client_core::discovery::codex_servable_models(&token, &account_id)
+    let http = asale_client_core::http::for_subscription(&tool.sell_proxy);
+    let entitled = asale_client_core::discovery::codex_servable_models(&http, &token, &account_id)
         .await
         .expect("codex models");
     println!("\nentitled slugs: {entitled:?}");

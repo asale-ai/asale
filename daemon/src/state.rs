@@ -17,6 +17,8 @@ pub enum FlowStatus {
     Pending,
     PendingSell {
         proxy: Option<asale_client_core::http::ProxyPref>,
+        // A device-code flow has already used its proxy when the login URL arrives.
+        proxy_locked: bool,
         cancel: tokio::sync::watch::Sender<bool>,
     },
     Saving,
@@ -50,6 +52,7 @@ pub struct AppState {
     pub(crate) publish_wakeup: tokio::sync::Notify,
     /// Serialize metadata syncs so an older name cannot overwrite a newer save.
     pub(crate) client_identity_sync: tokio::sync::Mutex<()>,
+    pub(crate) upstream_proxy_settings: tokio::sync::Mutex<()>,
     pub(crate) client_identity_wakeup: tokio::sync::Notify,
     /// Look for open certification challenges now (the gateway's nudge).
     pub(crate) certification_wakeup: Arc<tokio::sync::Notify>,
@@ -155,6 +158,7 @@ impl AppState {
         }
         let db_path = format!("{}/asale.db", dir);
         let store = Arc::new(LocalStore::open(&db_path).await?);
+        crate::commands::load_proxy_pref(&store).await?;
 
         // Stable device id (persisted in settings).
         let device_id = match store.get_setting("device_id").await? {
@@ -190,6 +194,7 @@ impl AppState {
             publisher_lifecycle: tokio::sync::Mutex::new(()),
             publish_wakeup: tokio::sync::Notify::new(),
             client_identity_sync: tokio::sync::Mutex::new(()),
+            upstream_proxy_settings: tokio::sync::Mutex::new(()),
             client_identity_wakeup: tokio::sync::Notify::new(),
             certification_wakeup: Arc::new(tokio::sync::Notify::new()),
             client_identity_ip: RwLock::new(None),

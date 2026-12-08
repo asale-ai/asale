@@ -25,13 +25,13 @@
 //! `127.0.0.1` through `http_proxy`, which is never what anyone means.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 /// Explicit upstream proxy override, e.g. `http://127.0.0.1:7890`. The values
 /// `off` / `none` / `direct` force a direct connection. Set in the environment,
-/// it outranks the saved preference — a deployment escape hatch for when the UI
-/// is unreachable.
+/// it outranks the saved preference while upstream proxy is enabled.
 pub const PROXY_ENV: &str = "ASALE_UPSTREAM_PROXY";
 
 /// Env vars consulted for a proxy, in precedence order.
@@ -98,15 +98,34 @@ fn is_off(s: &str) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "off" | "none" | "direct")
 }
 
+static PROXY_ENABLED: AtomicBool = AtomicBool::new(false);
 static PREF: RwLock<ProxyPref> = RwLock::new(ProxyPref::Auto);
 /// Cached OS lookup: `None` = not probed yet, `Some(v)` = probed, `v` = result.
 static SYSTEM: RwLock<Option<Option<String>>> = RwLock::new(None);
 /// Cached clients, each tagged with the proxy it was built for so a preference
 /// change rebuilds instead of serving a stale route.
 static UPSTREAM: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
-type SaleClients = HashMap<(Option<String>, bool), reqwest::Client>;
+type SaleClients = HashMap<(Option<String>, bool, bool), reqwest::Client>;
 static SALE: LazyLock<RwLock<SaleClients>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 static PLAIN: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
+
+#[cfg(test)]
+pub(crate) fn enable_proxy_for_test() -> impl Drop {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Restore {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        was_enabled: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_proxy_enabled(self.was_enabled);
+        }
+    }
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let was_enabled = proxy_enabled();
+    set_proxy_enabled(true);
+    Restore { _lock: lock, was_enabled }
+}
 
 /// Apply a preference (the daemon calls this at startup and on every save).
 /// Also drops the cached OS lookup, so switching back to auto re-probes.
@@ -115,7 +134,16 @@ pub fn set_preference(pref: ProxyPref) {
     *SYSTEM.write().unwrap() = None;
 }
 
-/// The preference currently in effect.
+/// Control proxy routing for all provider and seller requests.
+pub fn set_proxy_enabled(enabled: bool) {
+    PROXY_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn proxy_enabled() -> bool {
+    PROXY_ENABLED.load(Ordering::Acquire)
+}
+
+/// The saved preference.
 pub fn preference() -> ProxyPref {
     PREF.read().unwrap().clone()
 }
@@ -130,6 +158,9 @@ pub fn env_override() -> Option<String> {
 
 /// The proxy provider calls go through, or `None` for direct.
 pub fn upstream_proxy() -> Option<String> {
+    if !proxy_enabled() {
+        return None;
+    }
     if let Some(v) = env_override() {
         return (!is_off(&v)).then_some(v);
     }
@@ -184,30 +215,56 @@ pub fn upstream() -> reqwest::Client {
     cached(&UPSTREAM, upstream_proxy(), false)
 }
 
+/// Use a subscription's explicit route, or inherit the client setting.
+pub fn for_subscription(pref: &ProxyPref) -> reqwest::Client {
+    let inherits = *pref == ProxyPref::Auto;
+    routed_client(subscription_proxy(pref), true, inherits)
+}
+
+fn subscription_proxy(pref: &ProxyPref) -> Option<String> {
+    if !proxy_enabled() {
+        return None;
+    }
+    match pref {
+        ProxyPref::Auto => upstream_proxy(),
+        ProxyPref::Direct => None,
+        ProxyPref::Manual(url) => Some(manual_account_proxy(url)),
+    }
+}
+
+fn manual_account_proxy(url: &str) -> String {
+    // Let the proxy resolve the provider's hostname for an account SOCKS route.
+    match url.strip_prefix("socks5://") {
+        Some(address) => format!("socks5h://{address}"),
+        None => url.to_owned(),
+    }
+}
+
 /// Choose the upstream client for a market lease. Explicit account settings
 /// apply independently, while Auto uses the environment and OS proxy.
 pub fn for_sale(pref: &ProxyPref) -> reqwest::Client {
     sale_client(pref, true)
 }
 
-/// Antigravity uses the account's sell route and treats redirects as responses.
+/// Antigravity uses the subscription route and treats redirects as responses.
 pub fn for_antigravity(pref: &ProxyPref) -> reqwest::Client {
-    sale_client(pref, false)
+    routed_client(subscription_proxy(pref), false, *pref == ProxyPref::Auto)
 }
 
 fn sale_client(pref: &ProxyPref, follow_redirects: bool) -> reqwest::Client {
+    if !proxy_enabled() {
+        return routed_client(None, follow_redirects, false);
+    }
     let proxy = match pref {
         ProxyPref::Auto => ambient_proxy(),
         ProxyPref::Direct => None,
-        // Match CLIProxyAPI for manual sell routes. With reqwest's socks5://,
-        // local DNS resolves the target and only the first address is sent.
-        // Passing the hostname lets the proxy choose an address it can reach.
-        ProxyPref::Manual(url) => Some(match url.strip_prefix("socks5://") {
-            Some(address) => format!("socks5h://{address}"),
-            None => url.clone(),
-        }),
+        ProxyPref::Manual(url) => Some(manual_account_proxy(url)),
     };
-    let key = (proxy, follow_redirects);
+    routed_client(proxy, follow_redirects, true)
+}
+
+fn routed_client(proxy: Option<String>, follow_redirects: bool, honor_no_proxy_env: bool) -> reqwest::Client {
+    let key = (proxy, follow_redirects, honor_no_proxy_env);
     if let Some(client) = SALE.read().unwrap().get(&key) {
         return client.clone();
     }
@@ -218,7 +275,9 @@ fn sale_client(pref: &ProxyPref, follow_redirects: bool) -> reqwest::Client {
     }
     clients
         .entry(key)
-        .or_insert_with_key(|(url, follow)| build_inner(url.as_deref(), false, *follow))
+        .or_insert_with_key(|(url, follow, honor_no_proxy_env)| {
+            build_inner(url.as_deref(), false, *follow, *honor_no_proxy_env)
+        })
         .clone()
 }
 
@@ -237,7 +296,7 @@ fn cached(
             return client.clone();
         }
     }
-    let client = build_inner(want.as_deref(), identify_to_asale, true);
+    let client = build_inner(want.as_deref(), identify_to_asale, true, true);
     *slot.write().unwrap() = Some((want, client.clone()));
     client
 }
@@ -246,14 +305,16 @@ fn cached(
 /// before it is saved).
 pub fn build(proxy: Option<&str>) -> reqwest::Client {
     // A probe, not a call to asale — nothing should be told our version by it.
-    build_inner(proxy, false, true)
+    build_inner(proxy, false, true, true)
 }
 
 /// `identify_to_asale` adds the version header the platform's minimum-version
 /// gate reads. Only for asale's own hosts: a provider has no use for our build
 /// number, and every header we add to a provider request is one more thing that
 /// can differ from what their SDK sends and trip an anti-abuse heuristic.
-fn build_inner(proxy: Option<&str>, identify_to_asale: bool, follow_redirects: bool) -> reqwest::Client {
+fn build_inner(
+    proxy: Option<&str>, identify_to_asale: bool, follow_redirects: bool, honor_no_proxy_env: bool,
+) -> reqwest::Client {
     // `.no_proxy()` first: left to itself reqwest re-reads `https_proxy` & co.
     // and would quietly proxy a connection we resolved as direct, making
     // "off" a lie. Resolution above is the authority, not reqwest.
@@ -271,7 +332,7 @@ fn build_inner(proxy: Option<&str>, identify_to_asale: bool, follow_redirects: b
     }
     if let Some(url) = proxy {
         match reqwest::Proxy::all(url) {
-            Ok(p) => b = b.proxy(p.no_proxy(no_proxy())),
+            Ok(p) => b = b.proxy(p.no_proxy(no_proxy(honor_no_proxy_env))),
             // A bad proxy string must not take the daemon down: fall back to
             // direct and say so, since that is the state that then fails.
             Err(_) => tracing::warn!("ignoring an invalid proxy address"),
@@ -279,12 +340,11 @@ fn build_inner(proxy: Option<&str>, identify_to_asale: bool, follow_redirects: b
     }
     b.build().unwrap_or_else(|e| {
         tracing::warn!("http client build failed ({e}); falling back to defaults");
-        if follow_redirects {
-            reqwest::Client::new()
-        } else {
-            reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-                .build().expect("default Antigravity HTTP client")
+        let mut fallback = reqwest::Client::builder().no_proxy();
+        if !follow_redirects {
+            fallback = fallback.redirect(reqwest::redirect::Policy::none());
         }
+        fallback.build().expect("default direct HTTP client")
     })
 }
 
@@ -302,13 +362,14 @@ pub fn validate(url: &str) -> Result<(), String> {
     reqwest::Proxy::all(url).map(|_| ()).map_err(|_| "proxy address is invalid".into())
 }
 
-/// Loopback plus whatever the environment excludes.
-fn no_proxy() -> Option<reqwest::NoProxy> {
+/// Loopback is always excluded. An explicit subscription route overrides ambient exclusions.
+fn no_proxy(honor_env: bool) -> Option<reqwest::NoProxy> {
     let mut list = LOCAL_NO_PROXY.to_string();
-    if let Some(env) = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")).ok().filter(|v| !v.is_empty())
-    {
-        list.push(',');
-        list.push_str(&env);
+    if honor_env {
+        if let Ok(env) = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")) {
+            list.push(',');
+            list.push_str(&env);
+        }
     }
     reqwest::NoProxy::from_string(&list)
 }
@@ -436,6 +497,7 @@ mod tests {
     /// Env and the preference are process-global, so the cases share one test.
     #[test]
     fn resolution_order() {
+        let _proxy = enable_proxy_for_test();
         clear_env();
         set_preference(ProxyPref::Auto);
         // With nothing set the OS decides (possibly "none"); asserting a fixed
@@ -451,8 +513,14 @@ mod tests {
         // A saved preference beats the ambient environment...
         set_preference(ProxyPref::Manual("http://127.0.0.1:2222".into()));
         assert_eq!(upstream_proxy().as_deref(), Some("http://127.0.0.1:2222"));
+        assert_eq!(subscription_proxy(&ProxyPref::Auto), upstream_proxy());
+        assert_eq!(subscription_proxy(&ProxyPref::Direct), None);
+        let account = ProxyPref::Manual("socks5://127.0.0.1:4444".into());
+        assert_eq!(subscription_proxy(&account).as_deref(), Some("socks5h://127.0.0.1:4444"));
         set_preference(ProxyPref::Direct);
         assert_eq!(upstream_proxy(), None, "an explicit 'direct' is not overridden by env proxies");
+        assert_eq!(subscription_proxy(&ProxyPref::Auto), None);
+        assert_eq!(subscription_proxy(&account).as_deref(), Some("socks5h://127.0.0.1:4444"));
 
         // ...but asale's own traffic keeps following the environment,
         assert_eq!(plain_proxy().as_deref(), Some("http://127.0.0.1:1080"), "the UI setting is provider-only");
@@ -463,9 +531,20 @@ mod tests {
         // ...and the env escape hatch beats the saved preference either way.
         std::env::set_var(PROXY_ENV, "http://127.0.0.1:3333");
         assert_eq!(upstream_proxy().as_deref(), Some("http://127.0.0.1:3333"));
+        assert_eq!(subscription_proxy(&ProxyPref::Auto), upstream_proxy());
+        assert_eq!(subscription_proxy(&ProxyPref::Direct), None);
+        assert_eq!(subscription_proxy(&account).as_deref(), Some("socks5h://127.0.0.1:4444"));
         std::env::set_var(PROXY_ENV, "off");
         set_preference(ProxyPref::Manual("http://127.0.0.1:2222".into()));
         assert_eq!(upstream_proxy(), None, "env opt-out wins over a saved proxy");
+
+        std::env::set_var(PROXY_ENV, "http://127.0.0.1:3333");
+        set_proxy_enabled(false);
+        assert_eq!(upstream_proxy(), None, "the switch overrides the upstream environment proxy");
+        assert_eq!(subscription_proxy(&account), None, "manual account proxies are disabled too");
+        set_proxy_enabled(true);
+        assert_eq!(upstream_proxy().as_deref(), Some("http://127.0.0.1:3333"));
+        assert_eq!(subscription_proxy(&account).as_deref(), Some("socks5h://127.0.0.1:4444"));
 
         clear_env();
         set_preference(ProxyPref::Auto);
@@ -518,6 +597,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
+        let _proxy = enable_proxy_for_test();
         const DESTINATION: &str = "sale-provider.invalid";
         for scheme in ["socks5", "socks5h"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

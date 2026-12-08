@@ -467,7 +467,7 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
             }
             let window_limit = tool.map_or(0, |t| t.sell_window_limit);
             obj.insert("sell_window_limit".into(), json!(window_limit));
-            if let Some(tool) = tool {
+            if let Some(tool) = tool.filter(|_| asale_client_core::http::proxy_enabled()) {
                 obj.insert("sell_proxy".into(), sell_proxy_json(&tool.sell_proxy));
             }
             obj.insert("window_as_of".into(), json!(gate.as_ref().map(|(_, at)| *at)));
@@ -509,10 +509,15 @@ fn sell_proxy_json(pref: &asale_client_core::http::ProxyPref) -> Value {
 pub async fn set_account_sell_proxy(
     state: &AppState, provider: String, account_id: String, mode: String, url: String,
 ) -> R<Value> {
-    let pref = super::settings::parse_proxy_pref(&mode, &url)?;
-    if !state.store.set_tool_sell_proxy(&provider, &account_id, &pref).await.map_err(err)? {
-        return Err(cmd_err!("errors.common.notFound", "subscription account not found"));
-    }
+    let pref = {
+        let _settings = state.upstream_proxy_settings.lock().await;
+        super::settings::require_proxy_enabled()?;
+        let pref = super::settings::parse_proxy_pref(&mode, &url)?;
+        if !state.store.set_tool_sell_proxy(&provider, &account_id, &pref).await.map_err(err)? {
+            return Err(cmd_err!("errors.common.notFound", "subscription account not found"));
+        }
+        pref
+    };
     publisher::rebuild_pool(&state.store, &state.pool).await;
     Ok(sell_proxy_json(&pref))
 }

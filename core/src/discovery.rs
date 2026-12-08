@@ -141,7 +141,24 @@ pub trait ToolAdapter: Send + Sync {
     fn provider(&self) -> Provider;
 
     /// Refresh an access token using the stored refresh token (spec §3.4).
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken>;
+    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+        self.refresh_with_http(&crate::http::upstream(), refresh_token).await
+    }
+
+    async fn refresh_account(
+        &self, refresh_token: &str, proxy: &crate::http::ProxyPref,
+    ) -> anyhow::Result<RefreshedToken> {
+        let http = if self.provider() == Provider::Antigravity {
+            crate::http::for_antigravity(proxy)
+        } else {
+            crate::http::for_subscription(proxy)
+        };
+        self.refresh_with_http(&http, refresh_token).await
+    }
+
+    async fn refresh_with_http(
+        &self, http: &reqwest::Client, refresh_token: &str,
+    ) -> anyhow::Result<RefreshedToken>;
 
     /// How long before expiry to proactively refresh (spec §3.1 `refresh_lead`).
     fn refresh_lead(&self) -> Duration {
@@ -289,8 +306,10 @@ pub fn claude_plan_from_profile(body: &serde_json::Value) -> Option<String> {
 /// stated at all. Region blocks answer it the same way they answer everything
 /// else (403 "Request not allowed"), so the caller treats a failure as "no
 /// answer yet" and keeps whatever plan it already had.
-pub async fn fetch_claude_profile(access_token: &str) -> anyhow::Result<serde_json::Value> {
-    let resp = crate::http::upstream()
+pub async fn fetch_claude_profile(
+    http: &reqwest::Client, access_token: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let resp = http
         .get("https://api.anthropic.com/api/oauth/profile")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -337,9 +356,9 @@ impl ToolAdapter for ClaudeAdapter {
         self.provider
     }
 
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+    async fn refresh_with_http(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
         // Anthropic OAuth token endpoint accepts a JSON body (§3.2).
-        let resp = crate::http::upstream()
+        let resp = http
             .post("https://api.anthropic.com/v1/oauth/token")
             .json(&serde_json::json!({
                 "grant_type": "refresh_token",
@@ -390,14 +409,14 @@ impl ToolAdapter for CodexAdapter {
         Provider::Codex
     }
 
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+    async fn refresh_with_http(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
         let params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", self.client_id.as_str()),
             ("scope", "openid profile email"),
         ];
-        let resp = crate::http::upstream().post("https://auth.openai.com/oauth/token").form(&params).send().await?;
+        let resp = http.post("https://auth.openai.com/oauth/token").form(&params).send().await?;
         let mut t = parse_token_response("codex", resp).await?;
         // OpenAI may omit the refresh token on refresh: keep the existing one.
         if t.refresh_token.is_none() {
@@ -451,7 +470,7 @@ pub const CODEX_CLIENT_VERSION: &str = "0.153.4";
 /// the ChatGPT app's own picker offers, not what the account may ask for.
 /// An empty list is a real answer — "this account may not use this surface" —
 /// and not an error.
-pub async fn codex_servable_models(token: &str, chatgpt_account_id: &str) -> anyhow::Result<Vec<String>> {
+pub async fn codex_servable_models(http: &reqwest::Client, token: &str, chatgpt_account_id: &str) -> anyhow::Result<Vec<String>> {
     let version = crate::executor::codex_cli_version();
     // The catalog carries every model's full prompt and tool schema — about
     // 850 KB as identity, which through a slow proxy took ~90 s and was cut
@@ -459,7 +478,7 @@ pub async fn codex_servable_models(token: &str, chatgpt_account_id: &str) -> any
     // account with no sellable models. Gzip brings it to ~180 KB. reqwest is
     // built without its decompression features, so this one call asks for
     // gzip explicitly and inflates it itself.
-    let mut req = crate::http::upstream()
+    let mut req = http
         .get(format!("https://chatgpt.com/backend-api/codex/models?client_version={version}"))
         .header("authorization", format!("Bearer {token}"))
         .header("originator", "codex_cli_rs")
@@ -736,8 +755,8 @@ impl ToolAdapter for GeminiAdapter {
         Provider::Gemini
     }
 
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
-        self.refresh_with_client(&crate::http::upstream(), "gemini", refresh_token).await
+    async fn refresh_with_http(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+        self.refresh_with_client(http, "gemini", refresh_token).await
     }
 
     fn upstream(&self) -> UpstreamSpec {
@@ -752,10 +771,6 @@ impl ToolAdapter for GeminiAdapter {
 pub struct AntigravityAdapter(pub GeminiAdapter);
 
 impl AntigravityAdapter {
-    pub async fn refresh_for_sale(&self, refresh_token: &str, proxy: &crate::http::ProxyPref) -> anyhow::Result<RefreshedToken> {
-        self.refresh_with(&crate::http::for_antigravity(proxy), refresh_token).await
-    }
-
     /// Antigravity 专用刷新（UA、状态码、in-band 错误、expires_in 校验与上限、
     /// refresh token 作废识别），见 [`crate::antigravity::refresh_token`]。
     pub async fn refresh_with(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
@@ -767,8 +782,8 @@ impl AntigravityAdapter {
 impl ToolAdapter for AntigravityAdapter {
     fn provider(&self) -> Provider { Provider::Antigravity }
 
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
-        self.refresh_with(&crate::http::upstream(), refresh_token).await
+    async fn refresh_with_http(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+        self.refresh_with(http, refresh_token).await
     }
 
     fn upstream(&self) -> UpstreamSpec {
@@ -839,13 +854,13 @@ impl ToolAdapter for DeviceFlowAdapter {
         self.provider
     }
 
-    async fn refresh(&self, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+    async fn refresh_with_http(&self, http: &reqwest::Client, refresh_token: &str) -> anyhow::Result<RefreshedToken> {
         let params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", self.client_id),
         ];
-        let resp = crate::http::upstream()
+        let resp = http
             .post(&self.token_url)
             .header("accept", "application/json")
             .form(&params)
@@ -926,7 +941,7 @@ impl ToolAdapter for ApiKeyAdapter {
         self.spec.provider
     }
 
-    async fn refresh(&self, _refresh_token: &str) -> anyhow::Result<RefreshedToken> {
+    async fn refresh_with_http(&self, _http: &reqwest::Client, _refresh_token: &str) -> anyhow::Result<RefreshedToken> {
         anyhow::bail!(
             "{} accounts authenticate with an API key, which never expires and cannot be refreshed — \
              if upstream is rejecting it the key was revoked or rotated, and the fix is to paste the new one",

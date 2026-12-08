@@ -467,6 +467,7 @@ macro_rules! rpc_args {
 rpc_args! {
     ClientNameArgs { name: String }
     ProxyArgs      { mode: String, #[serde(default)] url: Option<String> }
+    ProxyEnabledArgs { enabled: bool }
     // Which self-check finding to repair, by its stable `Finding::id`.
     SelfCheckFixArgs { id: String }
     CredentialArgs { email: String, password: String }
@@ -691,6 +692,7 @@ async fn rpc(
         "seller_status" => commands::seller_status(),
         "self_check" => serde_json::json!({"findings": crate::selfcheck::run(st).await}),
         "proxy_settings" => commands::proxy_settings(),
+        "proxy_enabled" => Value::Bool(asale_client_core::http::proxy_enabled()),
         "client_identity_settings" => commands::client_identity_settings(st).await?,
         "wallet_overview" => commands::wallet_overview(st).await?,
         "wallet_history" => commands::wallet_history(st).await?,
@@ -737,6 +739,10 @@ async fn rpc(
         "set_proxy_settings" => {
             let p: ProxyArgs = args(&a)?;
             commands::set_proxy_settings(st, p.mode, p.url.unwrap_or_default()).await?
+        },
+        "set_proxy_enabled" => {
+            let p: ProxyEnabledArgs = args(&a)?;
+            commands::set_proxy_enabled(st, p.enabled).await?
         },
         "test_proxy" => {
             let p: ProxyArgs = args(&a)?;
@@ -887,7 +893,10 @@ async fn rpc(
         // so this one also works from a browser on another machine.
         "oauth_device_login" => {
             let p: OauthLoginArgs = args(&a)?;
-            commands::oauth_device_login(st, p.provider, p.open_local.unwrap_or(false)).await?
+            let proxy = p.proxy_mode.as_deref()
+                .map(|mode| commands::settings::parse_proxy_pref(mode, &p.proxy_url))
+                .transpose()?;
+            commands::oauth_device_login(st, p.provider, p.open_local.unwrap_or(false), proxy).await?
         },
         // The metered platform APIs have no OAuth at all — the key is pasted.
         "connect_api_key" => {

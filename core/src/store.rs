@@ -241,6 +241,8 @@ CREATE TABLE IF NOT EXISTS buy_tools (
 );
 "#;
 
+pub const UPSTREAM_PROXY_ENABLED_KEY: &str = "upstream_proxy_enabled";
+
 /// Columns added after the first release. `CREATE TABLE IF NOT EXISTS` leaves an
 /// existing table untouched, so bring older databases forward with `ALTER TABLE`;
 /// a "duplicate column name" error just means this one already landed.
@@ -253,9 +255,16 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE tools ADD COLUMN sell_daily_limit INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_window_limit INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tools ADD COLUMN sell_proxy TEXT",
-    // Snapshot the previous global setting for accounts created before sell_proxy.
-    "UPDATE tools SET sell_proxy = COALESCE((SELECT v FROM settings WHERE k = 'upstream_proxy'), 'auto')
+    // Subscription accounts with no saved preference inherit the global route.
+    "UPDATE tools SET sell_proxy = CASE WHEN provider IN ('claude', 'claude_work', 'claude_extra', 'codex', 'gemini', 'antigravity', 'kimi', 'xai') THEN 'auto'
+       ELSE COALESCE((SELECT v FROM settings WHERE k = 'upstream_proxy'), 'auto') END
      WHERE sell_proxy IS NULL",
+    // Preserve explicit choices on upgrade. INSERT OR IGNORE keeps later toggles.
+    "INSERT OR IGNORE INTO settings (k, v)
+     SELECT 'upstream_proxy_enabled', CASE WHEN
+       EXISTS (SELECT 1 FROM settings WHERE k = 'upstream_proxy' AND TRIM(v) <> '')
+       OR EXISTS (SELECT 1 FROM tools WHERE LOWER(TRIM(sell_proxy)) NOT IN ('', 'auto'))
+     THEN '1' ELSE '0' END",
     // The price band the account sells inside, as percent of list price.
     // The floor defaults to `DEFAULT_SELL_MIN_RATIO`, not to the bottom of the
     // legal range: an account nobody has set a price on sells at 10% of list or
@@ -1300,6 +1309,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn proxy_switch_migrates_saved_preferences_once() {
+        let store = LocalStore::open_memory().await.unwrap();
+        let key = UPSTREAM_PROXY_ENABLED_KEY;
+        assert_eq!(store.get_setting(key).await.unwrap().as_deref(), Some("0"));
+
+        // An existing account with the default route has no custom proxy.
+        store.upsert_tool("claude", "alice", "ref", &["oauth"], "oauth").await.unwrap();
+        store.delete_setting(key).await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.get_setting(key).await.unwrap().as_deref(), Some("0"));
+
+        store.delete_setting(key).await.unwrap();
+        store.set_setting("upstream_proxy", "http://127.0.0.1:7890").await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.get_setting(key).await.unwrap().as_deref(), Some("1"));
+
+        store.delete_setting(key).await.unwrap();
+        store.delete_setting("upstream_proxy").await.unwrap();
+        let proxy = crate::http::ProxyPref::Manual("http://127.0.0.1:7891".into());
+        store.set_tool_sell_proxy("claude", "alice", &proxy).await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.get_setting(key).await.unwrap().as_deref(), Some("1"));
+
+        store.set_setting(key, "0").await.unwrap();
+        migrate(&store.pool).await;
+        assert_eq!(store.get_setting(key).await.unwrap().as_deref(), Some("0"));
+        assert_eq!(store.list_tools().await.unwrap()[0].sell_proxy, proxy);
+    }
+
+    #[tokio::test]
     async fn sell_proxy_is_scoped_to_the_account_and_survives_reimport() {
         use crate::http::ProxyPref;
 
@@ -1325,15 +1364,18 @@ mod tests {
 
         let store = LocalStore::open_memory().await.unwrap();
         sqlx::query("ALTER TABLE tools DROP COLUMN sell_proxy").execute(&store.pool).await.unwrap();
-        sqlx::query("INSERT INTO tools(provider,account_id,keychain_ref) VALUES('claude','legacy','ref')")
+        sqlx::query("INSERT INTO tools(provider,account_id,keychain_ref) VALUES ('kimi_api','legacy','ref'), ('codex','legacy','ref'), ('claude','legacy','ref')")
             .execute(&store.pool).await.unwrap();
         let proxy = "http://127.0.0.1:7890";
         store.set_setting("upstream_proxy", proxy).await.unwrap();
         migrate(&store.pool).await;
-        assert_eq!(store.list_tools().await.unwrap()[0].sell_proxy, ProxyPref::Manual(proxy.into()));
         store.set_setting("upstream_proxy", "off").await.unwrap();
         migrate(&store.pool).await;
-        assert_eq!(store.list_tools().await.unwrap()[0].sell_proxy, ProxyPref::Manual(proxy.into()));
+        let tools = store.list_tools().await.unwrap();
+        let pref = |provider| &tools.iter().find(|tool| tool.provider == provider).unwrap().sell_proxy;
+        assert_eq!(pref("kimi_api"), &ProxyPref::Manual(proxy.into()));
+        assert_eq!(pref("codex"), &ProxyPref::Auto);
+        assert_eq!(pref("claude"), &ProxyPref::Auto);
     }
 
     #[tokio::test]
