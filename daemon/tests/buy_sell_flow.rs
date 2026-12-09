@@ -147,7 +147,7 @@ async fn buying_without_a_manual_selection_uses_each_platforms_latest_families()
     for tool in tool_config::TOOLS {
         let expected = match *tool {
             "claude" | "claude-desktop" => vec!["claude-sonnet-6-2", "claude-opus-6-10", "claude-haiku-5", "claude-fable-6"],
-            "gemini" => vec!["gemini-4-pro", "gemini-4-flash", "gemini-4-flash-lite"],
+            "gemini" | "antigravity" => vec!["gemini-4-pro", "gemini-4-flash", "gemini-4-flash-lite"],
             "dsh" => vec!["deepseek-v4", "deepseek-r2"],
             _ => vec!["gpt-6-astra", "gpt-6-sol", "gpt-6-terra", "gpt-6-luna"],
         };
@@ -1150,17 +1150,15 @@ async fn regenerating_the_key_rewrites_every_buying_tool() {
     assert_eq!(std::fs::read_to_string(&claude_cfg).unwrap(), original);
 }
 
-/// A model the market prices outside the account's band leaves the market, and
-/// says why — while the account's other models keep selling.
+/// A model the market prices under the account's floor stays on the market as
+/// an ask at that floor — while the account's other models keep selling.
 ///
-/// This is the sell-side price floor: the seller declares what fraction of list
-/// price they are willing to trade at, and the device stops advertising the
-/// lanes the market has moved past. Getting the declaration right matters as
-/// much as getting the local decision right — a lane that is withheld locally
-/// but still indexed on the gateway is a lane that will be dispatched work at
-/// exactly the price its operator refused.
+/// The seller declares what fraction of list price they will trade at. A lane
+/// hidden because the market is cheaper today is one the gateway cannot find
+/// when it escalates the price to match a buyer, so the floor is declared as
+/// the lane's ask instead (see `publisher::a_reserve_above_the_market_is_declared_as_an_ask`).
 #[tokio::test(flavor = "current_thread")]
-async fn a_model_priced_outside_the_band_leaves_the_market() {
+async fn a_model_priced_under_the_floor_is_declared_as_an_ask() {
     // Claude subscription lanes are only declared with the fingerprint module.
     asale_client_core::cloak::assume_available_for_tests();
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -1216,67 +1214,33 @@ async fn a_model_priced_outside_the_band_leaves_the_market() {
             .cloned()
             .unwrap_or_else(|| panic!("{model} missing from the declaration"))
     };
-    assert_eq!(of(opus)["available"], false, "38% of list is under this account's floor");
-    assert_eq!(of(opus)["paused_reason"], "price");
+    assert_eq!(of(opus)["available"], true, "under the floor is an ask, not a withdrawal");
+    assert_eq!(of(opus)["ask_ratio"], 60, "the floor is the offer");
     assert_eq!(of(haiku)["available"], true, "85% of list is inside the band");
 
     let lanes = commands::list_lanes(&state).await.unwrap();
     let lane = |model: &str| {
         lanes["lanes"].as_array().unwrap().iter().find(|l| l["model"] == model).cloned().unwrap()
     };
-    assert_eq!(lane(opus)["status"], "withheld");
+    assert_eq!(lane(opus)["status"], "selling");
     assert_eq!(lane(opus)["ratio"], 38, "the sell page ranks models by this");
-    assert_eq!(
-        lane(opus)["requires_user"],
-        false,
-        "a price the operator set is not something they have to come back and fix"
-    );
     assert_eq!(lane(haiku)["status"], "selling");
 
-    // Widening the band puts it straight back on: raising your own floor is a
-    // decision, not a market move, so it does not wait out the re-entry dwell.
+    // Lowering the floor lowers the ask at once: a decision, not a market move.
     commands::set_account_sell(&state, "claude".into(), account.into(), true, None, Some(20), Some(100), None, None, None)
         .await
         .unwrap();
     let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
     let opus_item = items.as_array().unwrap().iter().find(|i| i["model"] == opus).cloned().unwrap();
-    assert_eq!(opus_item["available"], true, "a widened band sells again at once");
+    assert_eq!(opus_item["available"], true);
+    assert_eq!(opus_item["ask_ratio"], 20, "the new floor is the new offer");
 }
 
-// ── Internal custom endpoints ──────────────────────────────────────────────
-
-/// A one-shot HTTP stub that answers `GET /models` with an OpenAI-style list,
-/// then keeps serving until the test drops it. Returns its base URL.
-///
-/// Real socket rather than a mocked client: the point of the probe is that it
-/// talks to something that answers like an OpenAI-compatible endpoint, and a
-/// stubbed transport would assert the code against itself.
-async fn models_stub(ids: &[&str]) -> String {
-    let body = format!(
-        "{{\"data\":[{}]}}",
-        ids.iter().map(|id| format!("{{\"id\":\"{id}\"}}")).collect::<Vec<_>>().join(",")
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
-            let body = body.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    format!("http://127.0.0.1:{port}/v1")
-}
+// ── Platform channels ──────────────────────────────────────────────────────
+//
+// Custom endpoints and the pasted-key families (qwen, deepseek, openrouter)
+// are platform channels: since they moved to the administration center the
+// client neither offers nor connects them, whatever the server granted.
 
 /// Say what the server would answer about what this account may connect,
 /// without asking it.
@@ -1285,7 +1249,7 @@ async fn models_stub(ids: &[&str]) -> String {
 /// cache is the same thing as the server having just replied — and these tests
 /// have no server. `Some(true)` grants every family including the ones a stock
 /// build does not draw, `Some(false)` grants only those, and `None` is "nobody
-/// answered", which is the one state that must never delete anybody's keys.
+/// answered".
 async fn as_operator(state: &AppState, verdict: Option<bool>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1308,296 +1272,43 @@ async fn seed_catalog(store: &LocalStore, by_provider: serde_json::Value) {
     store.set_setting("sellable_catalog", &catalog.to_string()).await.unwrap();
 }
 
+const PLATFORM_FAMILIES: [&str; 4] = ["custom", "qwen", "deepseek", "openrouter"];
+
+/// Even a login the server granted everything cannot connect a platform
+/// channel from the client, and the endpoint is never probed on the way to the
+/// refusal (the URL is unreachable; the command must fail on the rule, not on a
+/// timeout).
 #[tokio::test(flavor = "current_thread")]
-async fn a_custom_endpoint_sells_the_catalog_it_can_serve_under_market_ids() {
+async fn platform_channels_are_refused_whatever_was_granted() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom");
+    let _sb = Sandbox::new("platform-refused");
     let state = signed_in_state().await;
-    as_operator(&state, Some(true)).await;
-    // What the platform trades. `claude-haiku-4-5` is the interesting one: the
-    // endpoint below spells it `anthropic/claude-haiku-4.5`.
-    seed_catalog(
-        &state.store,
-        serde_json::json!({"claude": ["claude-haiku-4-5"], "codex": ["gpt-5.5"]}),
-    )
-    .await;
-    let base = models_stub(&["anthropic/claude-haiku-4.5", "openai/gpt-5.5", "meta/llama-4"]).await;
 
-    // Floor at the bottom of the range — "sell at whatever the market pays".
-    // A real floor would make this test depend on the live price of a real
-    // model: the daemon's price loop pulls the market's actual ratios in the
-    // background, and a lane priced under its floor is *correctly* withheld,
-    // which has nothing to do with what this test is about. The floor's own
-    // behaviour is covered where it belongs, by the price-band tests.
-    let r = commands::connect_custom_endpoint(
-        &state,
-        base.clone(),
-        "sk-endpoint-key".into(),
-        None,
-        Some("house".into()),
-        Some(5),
-        Some(12),
-        None,
-    )
-    .await
-    .expect("connect");
-
-    assert_eq!(r["provider"], "custom");
-    assert_eq!(r["account_id"], "house");
-    assert_eq!(r["endpoint_models"], 3, "the probe saw the whole menu");
-    assert_eq!(r["sell_enabled"], true);
-    let sellable: Vec<String> = serde_json::from_value(r["sellable_models"].clone()).unwrap();
-    // Traded *and* served, under the market's spelling. `llama-4` is served and
-    // not traded; nothing else in the catalog is traded and not served.
-    assert_eq!(sellable, vec!["claude-haiku-4-5".to_string(), "gpt-5.5".to_string()]);
-
-    // The terms landed on the account exactly as a subscription's would.
-    let tool = state
-        .store
-        .list_tools()
+    for verdict in [Some(true), Some(false), None] {
+        as_operator(&state, verdict).await;
+        let e = commands::connect_custom_endpoint(
+            &state,
+            "https://example.invalid/v1".into(),
+            "sk-x".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
-        .unwrap()
-        .into_iter()
-        .find(|t| t.provider == "custom" && t.account_id == "house")
-        .expect("account row");
-    assert_eq!(tool.sell_min_ratio, 5, "price floor");
-    assert_eq!(tool.sell_concurrency, 12, "concurrency ceiling");
-    assert!(tool.sell_enabled);
+        .expect_err("must be refused");
+        assert!(e.message.contains("administration center"), "{verdict:?}: {}", e.message);
 
-    // And the declaration the market would receive carries that ceiling, under
-    // the market's model ids.
-    let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
-    let items = items.as_array().unwrap();
-    let haiku = items
-        .iter()
-        .find(|i| i["model"] == "claude-haiku-4-5")
-        .expect("the lane is declared");
-    assert_eq!(haiku["provider"], "custom");
-    assert_eq!(haiku["concurrency_free"], 12, "the seller's own ceiling, not a constant");
-    assert_eq!(haiku["available"], true);
-    // The stub answers an OpenAI model list to anyone, so that is what the
-    // probe found — and the lane says so, because the gateway builds this
-    // lane's body from that answer and nothing else tells it.
-    assert_eq!(r["wire"], "openai");
-    assert_eq!(haiku["wire"], "openai");
-
-}
-
-/// A models endpoint that answers only when the key arrives in `header`, the
-/// way an Anthropic-compatible host insists on `x-api-key` and 401s a bearer.
-/// Same reason as [`models_stub`] for using a real socket: the probe's whole
-/// job is to find out which of these a host is.
-async fn models_stub_keyed_by(header: &'static str, ids: &[&str]) -> String {
-    let body = format!(
-        "{{\"data\":[{}]}}",
-        ids.iter().map(|id| format!("{{\"id\":\"{id}\"}}")).collect::<Vec<_>>().join(",")
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
-            let body = body.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                let resp = if req.contains(&format!("{header}:")) {
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                } else {
-                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
-                };
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
+        for provider in ["qwen", "deepseek", "openrouter"] {
+            let e = commands::connect_api_key(&state, provider.into(), "sk-x".into(), None)
+                .await
+                .expect_err("must be refused");
+            assert!(e.message.contains("administration center"), "{provider} {verdict:?}: {}", e.message);
         }
-    });
-    format!("http://127.0.0.1:{port}/v1")
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn an_endpoint_that_speaks_anthropic_is_found_and_sold_as_such() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-wire");
-    let state = signed_in_state().await;
-    as_operator(&state, Some(true)).await;
-    seed_catalog(&state.store, serde_json::json!({"claude": ["claude-haiku-4-5"]})).await;
-    // Refuses a bearer, answers `x-api-key` — which is the whole difference
-    // between the two dialects at the door.
-    let base = models_stub_keyed_by("x-api-key", &["claude-haiku-4-5"]).await;
-
-    // No protocol named: the probe has to work out that a bearer is refused
-    // here and that this host is an Anthropic one.
-    let r = commands::connect_custom_endpoint(
-        &state,
-        base,
-        "sk-endpoint-key".into(),
-        None,
-        Some("relay".into()),
-        Some(10),
-        Some(4),
-        None,
-    )
-    .await
-    .expect("connect");
-    assert_eq!(r["wire"], "claude", "found by asking, not by assuming");
-
-    // And it travels: the gateway reads this field to decide which body to
-    // build for the lane, so a lane that fails to carry it is one that gets
-    // served OpenAI JSON by a host that speaks Anthropic.
-    let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
-    let haiku = items
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["model"] == "claude-haiku-4-5")
-        .expect("the lane is declared")
-        .clone();
-    assert_eq!(haiku["wire"], "claude");
-
-    let listed = commands::list_custom_endpoints(&state).await.unwrap();
-    assert_eq!(listed["endpoints"][0]["wire"], "claude");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_protocol_this_client_cannot_speak_is_refused_rather_than_defaulted() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-wire-unknown");
-    let state = signed_in_state().await;
-    as_operator(&state, Some(true)).await;
-
-    // Silently demoting this to the default would connect the account, sell it,
-    // and answer every request in a dialect the endpoint never agreed to. The
-    // endpoint is not even probed on the way to the refusal.
-    let e = commands::connect_custom_endpoint(
-        &state,
-        "https://example.invalid/v1".into(),
-        "sk-x".into(),
-        Some("bedrock".into()),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .expect_err("must be refused");
-    assert!(e.message.contains("unknown endpoint protocol"), "got: {}", e.message);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_family_this_login_was_not_granted_is_refused_before_it_is_probed() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-off");
-    let state = signed_in_state().await;
-    // An ordinary seller: the server answered, and it did not grant this
-    // family. Knowing the RPC name is not enough, and the endpoint is never
-    // probed on the way to the refusal.
-    as_operator(&state, Some(false)).await;
-
-    let e = commands::connect_custom_endpoint(
-        &state,
-        "https://example.invalid/v1".into(),
-        "sk-x".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .expect_err("must be refused");
-    assert!(e.message.contains("not been granted"), "got: {}", e.message);
-
-    // Same answer for the three pasted-key families, which used to be gated by
-    // a flag compiled into the client and by nothing on the server at all.
-    for provider in ["qwen", "deepseek", "openrouter"] {
-        let e = commands::connect_api_key(&state, provider.into(), "sk-x".into(), None)
-            .await
-            .expect_err("must be refused");
-        assert!(e.message.contains("not been granted"), "{provider}: {}", e.message);
     }
-
-    // And an answer nobody gave is not a grant either.
-    as_operator(&state, None).await;
-    assert!(commands::connect_api_key(&state, "openrouter".into(), "sk-x".into(), None)
-        .await
-        .is_err());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn an_endpoint_can_be_re_read_switched_and_removed() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-manage");
-    let state = signed_in_state().await;
-    as_operator(&state, Some(true)).await;
-    seed_catalog(&state.store, serde_json::json!({"claude": ["claude-haiku-4-5"]})).await;
-    let base = models_stub(&["anthropic/claude-haiku-4.5"]).await;
-
-    // The connect screen asks this before it draws anything.
-    let offer = commands::connect_offer(&state).await.unwrap();
-    let providers = offer["providers"].as_array().unwrap();
-    assert!(providers.iter().any(|p| p == "custom"), "an operator is offered every family");
-    assert!(providers.iter().any(|p| p == "claude"), "and still the ordinary ones");
-
-    commands::connect_custom_endpoint(
-        &state,
-        base,
-        "sk-endpoint-key".into(),
-        None,
-        Some("house".into()),
-        Some(60),
-        Some(8),
-        None,
-    )
-    .await
-    .expect("connect");
-
-    // Listed with its terms and what it is actually selling.
-    let listed = commands::list_custom_endpoints(&state).await.unwrap();
-    let row = &listed["endpoints"][0];
-    assert_eq!(row["account_id"], "house");
-    assert_eq!(row["concurrency"], 8);
-    assert_eq!(row["min_ratio"], 60);
-    assert_eq!(row["sellable_models"][0], "claude-haiku-4-5");
-
-    // Re-reading the model list is the button next to an endpoint whose
-    // operator just added a model upstream.
-    let r = commands::refresh_custom_endpoint(&state, "house".into()).await.expect("refresh");
-    assert_eq!(r["endpoint_models"], 1);
-    assert_eq!(r["sellable_models"][0], "claude-haiku-4-5");
-
-    // The switch is the ordinary per-account one, and an endpoint that is off
-    // keeps its terms rather than losing them.
-    commands::set_account_sell(
-        &state, "custom".into(), "house".into(), false, None, None, None, None, None,
-        None,
-    )
-    .await
-    .unwrap();
-    let listed = commands::list_custom_endpoints(&state).await.unwrap();
-    assert_eq!(listed["endpoints"][0]["sell_enabled"], false);
-    assert_eq!(listed["endpoints"][0]["concurrency"], 8, "terms survive the switch");
-    // Off the market entirely: nothing of this endpoint is declared. (Unlike a
-    // withheld lane, which stays in the snapshot with a reason — a switch that
-    // is off is not on the market at all.)
-    let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
-    assert!(items.as_array().unwrap().is_empty(), "a switched-off endpoint declares nothing");
-
-    // Removal takes the row, the key and the two settings only this kind of
-    // account has — a re-added endpoint must not inherit a stale model list.
-    assert!(commands::remove_custom_endpoint(&state, "house".into()).await.unwrap());
-    let listed = commands::list_custom_endpoints(&state).await.unwrap();
-    assert!(listed["endpoints"].as_array().unwrap().is_empty());
-    assert_eq!(
-        state.store.get_setting("custombase:house").await.unwrap().unwrap_or_default(),
-        "",
-        "the endpoint URL went with it"
-    );
-
+    let tools = state.store.list_tools().await.unwrap();
+    assert!(tools.iter().all(|t| !PLATFORM_FAMILIES.contains(&t.provider.as_str())));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1606,10 +1317,15 @@ async fn the_connect_offer_answers_either_way() {
     let _sb = Sandbox::new("custom-status");
     let state = signed_in_state().await;
 
+    // Granted everything: still only the ordinary families are drawn.
     as_operator(&state, Some(true)).await;
     let offer = commands::connect_offer(&state).await.expect("always answerable");
     assert_eq!(offer["answered"], true);
-    assert!(offer["providers"].as_array().unwrap().iter().any(|p| p == "custom"));
+    let drawn = offer["providers"].as_array().unwrap();
+    assert!(drawn.iter().any(|p| p == "claude"));
+    for platform in PLATFORM_FAMILIES {
+        assert!(!drawn.iter().any(|p| p == platform), "`{platform}` is managed by the admin center");
+    }
 
     // Answerable when nothing has been granted too — that is the whole point:
     // the connect grid has to know what to draw, and a refusal would be
@@ -1617,8 +1333,11 @@ async fn the_connect_offer_answers_either_way() {
     as_operator(&state, Some(false)).await;
     let offer = commands::connect_offer(&state).await.expect("always answerable");
     assert_eq!(offer["answered"], true);
-    assert!(!offer["providers"].as_array().unwrap().iter().any(|p| p == "custom"));
-    assert!(offer["providers"].as_array().unwrap().iter().any(|p| p == "claude"));
+    let drawn = offer["providers"].as_array().unwrap();
+    assert!(drawn.iter().any(|p| p == "claude"));
+    for platform in PLATFORM_FAMILIES {
+        assert!(!drawn.iter().any(|p| p == platform), "`{platform}` must not be drawn");
+    }
 
     // And when the server said nothing at all, the compiled default — the set
     // that is right for everyone — rather than an empty screen.
@@ -1627,8 +1346,8 @@ async fn the_connect_offer_answers_either_way() {
     assert_eq!(offer["answered"], false, "a fallback must announce itself as one");
     let drawn = offer["providers"].as_array().unwrap();
     assert!(drawn.iter().any(|p| p == "claude"), "a stock client still offers the subscriptions");
-    for granted in ["custom", "qwen", "deepseek", "openrouter"] {
-        assert!(!drawn.iter().any(|p| p == granted), "`{granted}` is never drawn unasked");
+    for platform in PLATFORM_FAMILIES {
+        assert!(!drawn.iter().any(|p| p == platform), "`{platform}` is never drawn unasked");
     }
 }
 
@@ -1744,120 +1463,6 @@ async fn subscription_logins_use_their_configured_proxy() {
     }
 }
 
-/// A family a stock build does not draw has to be granted before it can be
-/// connected.
-///
-/// The gateway is what enforces it — `wsrelay::session::declare_supply` drops
-/// the lanes from anybody else — and this is the client half: the tile is not
-/// offered, and the command behind it refuses whether or not the caller found
-/// the RPC name.
-#[tokio::test(flavor = "current_thread")]
-async fn an_ordinary_seller_is_not_offered_the_granted_families() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-not-admin");
-    let state = signed_in_state().await;
-    as_operator(&state, Some(false)).await;
-
-    let offer = commands::connect_offer(&state).await.expect("always answerable");
-    let drawn = offer["providers"].as_array().unwrap();
-    for granted in ["custom", "qwen", "deepseek", "openrouter"] {
-        assert!(!drawn.iter().any(|p| p == granted), "`{granted}` must not be drawn");
-    }
-
-    // Not probed on the way to the refusal: the URL is unreachable and the
-    // command must still fail on the grant rather than on a timeout.
-    let e = commands::connect_custom_endpoint(
-        &state,
-        "https://example.invalid/v1".into(),
-        "sk-x".into(),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .expect_err("must be refused");
-    assert!(e.message.contains("not been granted"), "got: {}", e.message);
-
-    // An unanswerable question is not a grant either — the daemon may simply
-    // not have reached the server yet.
-    as_operator(&state, None).await;
-    let offer = commands::connect_offer(&state).await.unwrap();
-    assert_eq!(offer["answered"], false);
-}
-
-/// The capability was open to everyone once, and a granted family can be taken
-/// back, so an account may still hold one from before. It is cleared out rather
-/// than left to sit on the sell page declaring supply the gateway refuses every
-/// minute.
-#[tokio::test(flavor = "current_thread")]
-async fn an_ordinary_sellers_leftover_endpoint_is_cleared_out() {
-    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("custom-purge");
-    let state = signed_in_state().await;
-    seed_catalog(&state.store, serde_json::json!({"claude": ["claude-haiku-4-5"]})).await;
-    let base = models_stub(&["anthropic/claude-haiku-4.5"]).await;
-
-    // Connected back when it was allowed.
-    as_operator(&state, Some(true)).await;
-    commands::connect_custom_endpoint(
-        &state,
-        base,
-        "sk-endpoint-key".into(),
-        None,
-        Some("house".into()),
-        Some(5),
-        Some(4),
-        None,
-    )
-    .await
-    .expect("connect");
-    let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
-    assert!(!items.as_array().unwrap().is_empty(), "it was on the market");
-
-    // An unknown verdict is not a demotion — that is what a flight with no wifi
-    // looks like, and the account it would delete holds a key the user pasted in
-    // by hand. Driven through the supervisor's own entry point, because that is
-    // where the guard has to hold.
-    as_operator(&state, None).await;
-    assert_eq!(
-        commands::enforce_provider_policy(&state).await,
-        0,
-        "silence is not a demotion"
-    );
-
-    // Neither is a stale answer about whoever was signed in before. The verdict
-    // is cached, nothing keys it to an account, and the one that survived a
-    // sign-out would be deleting the *next* account's endpoints.
-    as_operator(&state, Some(false)).await;
-    commands::logout(&state).await.expect("logout");
-    assert_eq!(
-        commands::enforce_provider_policy(&state).await,
-        0,
-        "the previous account's verdict left with it"
-    );
-
-    // The server answering "no" about this one is.
-    as_operator(&state, Some(false)).await;
-    assert_eq!(commands::enforce_provider_policy(&state).await, 1);
-
-    // Nothing left to declare, and nothing left for a re-added endpoint of the
-    // same name to inherit.
-    let items = asale_daemon::publisher::build_supply_items(&state.store, &state.pool).await;
-    assert!(items.as_array().unwrap().is_empty(), "off the market");
-    let tools = state.store.list_tools().await.unwrap();
-    assert!(tools.iter().all(|t| t.provider != "custom"), "the account row went with it");
-    assert_eq!(
-        state.store.get_setting("custombase:house").await.unwrap().unwrap_or_default(),
-        "",
-        "the endpoint URL went with it"
-    );
-
-    // And it stays gone: the daemon will not re-offer the form.
-    let offer = commands::connect_offer(&state).await.unwrap();
-    assert!(!offer["providers"].as_array().unwrap().iter().any(|p| p == "custom"));
-}
 
 /// The declaration carries the floor the market prices against, and when two
 /// accounts serve the same model it carries the cheaper of them.
