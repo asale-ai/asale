@@ -14,6 +14,43 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Who this process is, as a certification challenge answer states it: the
+/// pid, when the process started (unix ms) and the session id the gateway
+/// gave the selling connection in its last `hello.ack`. The server compares
+/// the session with the one it holds for the device, so an answer computed by
+/// some other copy of the program — not the one serving trades — shows up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub started_at_ms: i64,
+    pub session_id: Option<String>,
+}
+
+static PROCESS_STARTED: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+static WS_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Record the process start time. Call first thing in `main`; a later first
+/// call still works, it just stamps a later time.
+pub fn mark_process_start() -> i64 {
+    *PROCESS_STARTED.get_or_init(|| {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()
+    })
+}
+
+fn set_ws_session(id: Option<String>) {
+    if let Ok(mut s) = WS_SESSION.lock() {
+        *s = id;
+    }
+}
+
+pub fn process_identity() -> ProcessIdentity {
+    ProcessIdentity {
+        pid: std::process::id(),
+        started_at_ms: mark_process_start(),
+        session_id: WS_SESSION.lock().ok().and_then(|s| s.clone()),
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
@@ -664,6 +701,9 @@ async fn run_session(
                                         break;
                                     }
                                     was_online = true;
+                                    set_ws_session(
+                                        env.payload.get("session_id").and_then(|v| v.as_str()).map(str::to_owned),
+                                    );
                                     // Warm the Claude Code version before the
                                     // first call needs it: a cold cache would
                                     // otherwise spend that call on the version

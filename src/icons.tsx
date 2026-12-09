@@ -103,6 +103,7 @@ export const IconStar = (p: P) => (<Svg {...p}><path d="m12 3.5 2.6 5.35 5.9.83-
 export const IconKey = (p: P) => (<Svg {...p}><circle cx="7.5" cy="15.5" r="4.5" /><path d="m10.5 12.5 8-8M17 4l3 3M15 6l2 2" /></Svg>);
 export const IconZap = (p: P) => (<Svg {...p}><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" /></Svg>);
 export const IconShield = (p: P) => (<Svg {...p}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" /></Svg>);
+export const IconHelp = (p: P) => (<Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01" /></Svg>);
 export const IconPower = (p: P) => (<Svg {...p}><path d="M12 3v9M6.4 6.4a8 8 0 1 0 11.2 0" /></Svg>);
 export const IconLoader = (p: P) => (<Svg {...p}><path d="M12 3v3M12 18v3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M3 12h3M18 12h3M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" /></Svg>);
 export const IconArrowLeft = (p: P) => (<Svg {...p}><path d="M19 12H5M12 19l-7-7 7-7" /></Svg>);

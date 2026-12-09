@@ -298,6 +298,72 @@ pub async fn dress(op: Op, body: Vec<u8>, session_id: &str, oauth: bool) -> Resu
     tokio::task::spawn_blocking(move || cloak.call(&req)).await.map_err(|e| e.to_string())?
 }
 
+/// One slice of the program returned to a certification challenge.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CertPick {
+    pub index: u64,
+    /// Lowercase hex SHA-256 of the bytes sent for this slice.
+    pub sha256: String,
+}
+
+/// What the module is asked to answer and seal.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CertQuestion {
+    pub challenge_id: i64,
+    pub nonce: String,
+    /// Lowercase hex SHA-256 of every chunk of the running program, in order.
+    pub chunk_hashes: Vec<String>,
+    pub picks: Vec<CertPick>,
+    pub pid: u32,
+    /// Process start, Unix ms.
+    pub started_at: i64,
+    pub session_id: String,
+}
+
+/// The module's answer: the whole-program digest and, from a build that
+/// carries the seal key, the seal over the whole answer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CertAnswer {
+    pub whole: String,
+    #[serde(default)]
+    pub seal: Option<String>,
+}
+
+/// Answer a certification challenge through the module. `None` when no module
+/// is loaded — the caller then sends no process proof at all, which the server
+/// grades as unbound. The digest formula and the seal key live only in the
+/// signed module, so this repository carries neither.
+pub async fn certify(q: CertQuestion) -> Option<Result<CertAnswer, String>> {
+    #[cfg(test)]
+    if current().is_none() && TEST_STUB.with(|s| s.get()) {
+        return Some(Ok(CertAnswer { whole: format!("stub:{}", q.chunk_hashes.len()), seal: None }));
+    }
+    let cloak = current()?;
+    let input = match serde_json::to_vec(&serde_json::json!({ "op": "cert_answer", "cert": q })) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let raw = match tokio::task::spawn_blocking(move || cloak.call_raw(&input)).await {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    Some(raw.and_then(|raw| {
+        #[derive(serde::Deserialize)]
+        struct Out {
+            #[serde(default)]
+            cert: Option<CertAnswer>,
+            #[serde(default)]
+            error: Option<String>,
+        }
+        let out: Out = serde_json::from_slice(&raw).map_err(|e| format!("module output: {e}"))?;
+        if let Some(e) = out.error {
+            return Err(format!("module: {e}"));
+        }
+        // A module older than `cert_answer` answers some other shape.
+        out.cert.ok_or_else(|| "module does not answer certification challenges".to_string())
+    }))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests run with a pass-through stub unless they switch it off to see the

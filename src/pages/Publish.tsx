@@ -5,7 +5,7 @@ import { groupModelsByFamily } from "@shared/model-groups";
 import {
   invoke, inTauri, realTauri, runOAuthFlow, submitOAuthCode, fmtTokens,
   isSignedOut, gotoSignIn, requireSignIn, DaemonError, toDaemonError,
-  type AccountStatus, type CertificationState, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
+  type AccountStatus, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
   type OAuthFlowStart, type SellProxy, type SupplyTest,
 } from "../lib";
 import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Empty, Mark, CopyChip, FoldToggle } from "../ui";
@@ -15,6 +15,7 @@ import {
 } from "../icons";
 import { ModelMultiSelect, type ModelOption } from "../components/ModelPicker";
 import { CertificationDialog } from "../components/CertificationDialog";
+import { refreshCertification, useThisCertification } from "../lib/certification";
 import { errText } from "../errors";
 import { openExternal } from "../shell";
 import { formatAge } from "./Limits";
@@ -1368,10 +1369,11 @@ export function Publish() {
    *  "" = none. It only reports — the switch it follows is already written. */
   const [gate, setGate] = useState("");
   const [verification, setVerification] = useState<VerifyOverview | null>(null);
-  /** This device's certification standing, and whether its dialog is open.
-   *  Null until read — and after a failed read, which is drawn as "not
-   *  certified": the entry stays, and the dialog says what went wrong. */
-  const [cert, setCert] = useState<CertificationState | null>(null);
+  /** This device's certification standing (shared with the top bar and the
+   *  overview — see lib/certification), and whether its dialog is open. Null
+   *  until read, which is drawn as "not certified": the entry stays, and the
+   *  dialog says what went wrong. */
+  const thisCert = useThisCertification();
   const [certOpen, setCertOpen] = useState(false);
 
   /** Which account tiles the operator has folded open or shut, by the same key.
@@ -1585,22 +1587,7 @@ export function Publish() {
     return () => clearInterval(id);
   }, [loadVerification]);
 
-  // The device's certification standing. Decided by a reviewer, so it moves on
-  // a human timescale; read at the same slow rhythm as verification, and again
-  // whenever the dialog changes it. Silent on failure for the same reason.
-  const loadCert = useCallback(() => {
-    if (!inTauri) return;
-    invoke<CertificationState>("certification_status")
-      .then(setCert)
-      .catch(() => {});
-  }, []);
-  useEffect(() => {
-    if (!inTauri) return;
-    loadCert();
-    const id = setInterval(loadCert, 60000);
-    return () => clearInterval(id);
-  }, [loadCert]);
-  const certStatus = cert?.devices.find((d) => d.this_device)?.certification?.status ?? null;
+  const certStatus = thisCert?.status ?? null;
   const deviceCertified = certStatus === "approved";
 
   // Reputation standing. The gateway reports it once per supply declaration
@@ -3107,7 +3094,7 @@ export function Publish() {
         />
       )}
       {certOpen && (
-        <CertificationDialog onClose={() => setCertOpen(false)} onChanged={loadCert} />
+        <CertificationDialog onClose={() => setCertOpen(false)} onChanged={() => void refreshCertification()} />
       )}
       {proxyEnabled && proxyAccount && (
         <AccountProxyDialog

@@ -466,6 +466,40 @@ fn read_chunks(path: &std::path::Path, chunk_size: u64, indices: &[u64]) -> std:
     Ok(out)
 }
 
+/// The lowercase hex sha256 of every `chunk_size` slice of the file, in order.
+/// What the whole-program digest is built from — inside the signed module
+/// (`cloak::certify`), which also seals the answer; this repository carries
+/// neither the formula's binding to a challenge nor the key.
+fn chunk_hashes(path: &std::path::Path, chunk_size: u64) -> std::io::Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; chunk_size as usize];
+    loop {
+        let mut n = 0;
+        while n < buf.len() {
+            let got = file.read(&mut buf[n..])?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+        }
+        if n == 0 {
+            break;
+        }
+        out.push(hex_lower(&Sha256::digest(&buf[..n])));
+        if n < buf.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Answer an executable challenge: the requested slices of the program that is
 /// running, sent back for the server to compare with the official release's
 /// per-slice hashes. Proves this machine had the official bytes — not, on its
@@ -479,20 +513,55 @@ async fn answer_challenge(state: &AppState, ch: &Value) -> R<Value> {
     if indices.is_empty() || indices.len() > CHALLENGE_MAX_PICKS {
         return Err(err("challenge indices out of range"));
     }
-    let chunks = tokio::task::spawn_blocking(move || {
+    let (chunks, hashes) = tokio::task::spawn_blocking(move || {
         let path = std::env::current_exe()?;
-        read_chunks(&path, chunk_size, &indices)
+        let chunks = read_chunks(&path, chunk_size, &indices)?;
+        let hashes = chunk_hashes(&path, chunk_size)?;
+        Ok::<_, std::io::Error>((chunks, hashes))
     })
     .await
     .map_err(|e| err(e.to_string()))?
     .map_err(|e| err(e.to_string()))?;
+    let picks: Vec<asale_client_core::cloak::CertPick> = chunks
+        .iter()
+        .map(|(index, data)| {
+            use sha2::{Digest, Sha256};
+            asale_client_core::cloak::CertPick { index: *index, sha256: hex_lower(&Sha256::digest(data)) }
+        })
+        .collect();
     use base64::Engine as _;
     let chunks: Vec<Value> = chunks
         .into_iter()
         .map(|(index, data)| json!({ "index": index, "data": base64::engine::general_purpose::STANDARD.encode(data) }))
         .collect();
     let path = format!("/api/v1/certification-challenges/{id}");
-    authed(state, reqwest::Method::POST, &path, Some(json!({ "nonce": nonce, "chunks": chunks }))).await
+    // Which process answered: checked against the session holding this
+    // device's selling connection, so a copy run elsewhere is told apart. The
+    // digest and its seal come from the signed module; without one, no process
+    // proof is sent and the server grades the answer as unbound.
+    let me = asale_client_core::ws::process_identity();
+    let question = asale_client_core::cloak::CertQuestion {
+        challenge_id: id,
+        nonce: nonce.clone(),
+        chunk_hashes: hashes,
+        picks,
+        pid: me.pid,
+        started_at: me.started_at_ms,
+        session_id: me.session_id.clone().unwrap_or_default(),
+    };
+    let process = match asale_client_core::cloak::certify(question).await {
+        Some(Ok(a)) => json!({
+            "pid": me.pid, "started_at": me.started_at_ms, "session_id": me.session_id,
+            "whole": a.whole, "seal": a.seal,
+        }),
+        Some(Err(e)) => {
+            tracing::warn!(challenge = id, "certification answer not sealed: {e}");
+            Value::Null
+        }
+        None => Value::Null,
+    };
+    let body = json!({ "nonce": nonce, "chunks": chunks, "process": process });
+    authed(state, reqwest::Method::POST, &path, Some(body)).await
 }
 
 /// Answer every open challenge the server holds for this device — how a
@@ -536,6 +605,20 @@ mod tests {
         assert_eq!(got[1], (0, data[..100].to_vec()));
         assert!(read_chunks(&dir, 100, &[3]).is_err());
         let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn chunk_hashes_cover_the_file_in_order() {
+        use sha2::{Digest, Sha256};
+        let path = std::env::temp_dir().join(format!("asale-whole-{}", std::process::id()));
+        let data: Vec<u8> = (0..250u32).map(|i| i as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let want: Vec<String> = data.chunks(100).map(|c| hex_lower(&Sha256::digest(c))).collect();
+        assert_eq!(chunk_hashes(&path, 100).unwrap(), want);
+        // An exact multiple of the slice size has no empty trailing slice.
+        std::fs::write(&path, &data[..200]).unwrap();
+        assert_eq!(chunk_hashes(&path, 100).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

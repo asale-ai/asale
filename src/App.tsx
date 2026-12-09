@@ -12,6 +12,8 @@ import { SITE_URL, REPO_URL } from "./links";
 import { StatusWidget } from "./components/StatusWidget";
 import { UpgradeRequiredDialog, useUpgradeNotice } from "./components/UpgradeGate";
 import { UpdateButton } from "./components/UpdateButton";
+import { CertificationButton } from "./components/CertificationButton";
+import { clearCertification, refreshCertification } from "./lib/certification";
 import { hasPendingUpdate, startUpdateWatcher, useUpdateState } from "./lib/updates";
 import { Skeleton, PageSkeleton } from "./ui";
 import type { JSX } from "react";
@@ -117,6 +119,16 @@ export function App() {
     const id = setInterval(poll, 4000);
     return () => { alive = false; clearInterval(id); };
   }, [booted]);
+
+  // The certification standing is the signed-in account's: forget it on
+  // sign-out, and read it afresh when a different account signs in, so one
+  // account's application is never drawn under another's name.
+  const who = profile === undefined ? undefined : profile?.email ?? null;
+  useEffect(() => {
+    if (who === undefined) return;
+    clearCertification();
+    if (who) void refreshCertification();
+  }, [who]);
 
   // Has the platform stopped trading with this build? Gated on `booted` for the
   // same reason the profile poll is: the daemon is not answering before that.
@@ -285,6 +297,10 @@ export function App() {
                   UpdateButton. It sits after the quiet off-app links because it
                   is the one thing in this strip that is ever news. */}
               <UpdateButton />
+              {/* Certification is this device's, not one page's, so its way in
+                  is here — and only once signed in: the application is filed
+                  under the account. */}
+              {profile && <CertificationButton />}
             </div>
             <StatusWidget />
           </div>

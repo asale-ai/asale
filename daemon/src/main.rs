@@ -10,6 +10,7 @@
 //!   ASALE_DATA_DIR (default ~/.asale)
 
 fn main() -> anyhow::Result<()> {
+    asale_client_core::ws::mark_process_start();
     asale_daemon::logging::init();
 
     // Minimal arg parsing: --bind <addr>, --help.
