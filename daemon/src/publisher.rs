@@ -303,14 +303,16 @@ struct CodexEntitlement {
     models: Vec<String>,
     #[serde(default)]
     plan: Option<String>,
+    #[serde(default)]
+    client_version: String,
 }
 
 impl CodexEntitlement {
-    fn is_fresh(&self, now: i64, plan: Option<&str>) -> bool {
+    fn is_fresh(&self, now: i64, plan: Option<&str>, client_version: &str) -> bool {
         // Older builds could write an empty list after a malformed response.
         // Recheck empty results soon, without advertising unconfirmed models.
         let ttl = if self.models.is_empty() { CODEX_ENTITLEMENT_RETRY_BACKOFF } else { CODEX_ENTITLEMENT_TTL };
-        self.plan.as_deref() == plan && now - self.fetched_at < ttl
+        self.plan.as_deref() == plan && self.client_version == client_version && now - self.fetched_at < ttl
     }
 }
 
@@ -329,6 +331,9 @@ impl CodexEntitlement {
 /// is kept however old it is, because a network blip must not take a working
 /// publisher off the market.
 async fn codex_entitlement(store: &LocalStore, tool: &asale_client_core::store::ToolRow) -> Vec<String> {
+    // This starts a version lookup in the background if needed. The catalog
+    // is version-gated, so even a recent answer can miss models once npm resolves.
+    let client_version = asale_client_core::executor::codex_cli_version();
     let key = codex_entitlement_key(&tool.account_id);
     let cached: Option<CodexEntitlement> = store
         .get_setting(&key)
@@ -338,7 +343,7 @@ async fn codex_entitlement(store: &LocalStore, tool: &asale_client_core::store::
         .and_then(|raw| serde_json::from_str(&raw).ok());
     if let Some(c) = &cached {
         let plan = resolve_plan(store, tool).await;
-        if c.is_fresh(now_secs(), plan.as_deref()) {
+        if c.is_fresh(now_secs(), plan.as_deref(), &client_version) {
             return c.models.clone();
         }
     }
@@ -364,13 +369,13 @@ async fn codex_entitlement(store: &LocalStore, tool: &asale_client_core::store::
     // on a first run, and the next rebuild has it).
     let _ = store.set_setting(&retry_key, &now_secs().to_string()).await;
     let (bg, tool) = (store.clone(), tool.clone());
-    tokio::spawn(async move { refresh_codex_entitlement(&bg, &tool).await });
+    tokio::spawn(async move { refresh_codex_entitlement(&bg, &tool, client_version).await });
     stale
 }
 
 /// Ask the account which slugs it may serve and cache the answer. Runs off the
 /// request path — see `codex_entitlement`.
-async fn refresh_codex_entitlement(store: &LocalStore, tool: &asale_client_core::store::ToolRow) {
+async fn refresh_codex_entitlement(store: &LocalStore, tool: &asale_client_core::store::ToolRow, client_version: String) {
     let plan = resolve_plan(store, tool).await;
     let Some(token) = keychain::get(&tool.keychain_ref).ok().flatten() else {
         tracing::warn!(account = %tool.account_id, "codex entitlement: no token in the secret store");
@@ -385,14 +390,14 @@ async fn refresh_codex_entitlement(store: &LocalStore, tool: &asale_client_core:
         .or_else(|| asale_client_core::executor::chatgpt_account_id(&token))
         .unwrap_or_default();
     let http = asale_client_core::http::for_subscription(&tool.sell_proxy);
-    match asale_client_core::discovery::codex_servable_models(&http, &token, &upstream_id).await {
+    match asale_client_core::discovery::codex_servable_models_for_version(&http, &token, &upstream_id, &client_version).await {
         Ok(models) => {
             let key = codex_entitlement_key(&tool.account_id);
             let known: Option<CodexEntitlement> =
                 store.get_setting(&key).await.ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
-            let fresh = CodexEntitlement { fetched_at: now_secs(), models, plan };
+            let fresh = CodexEntitlement { fetched_at: now_secs(), models, plan, client_version };
             if known.as_ref().map(|c| &c.models) != Some(&fresh.models) {
-                tracing::info!(account = %tool.account_id, "codex account serves {:?}", fresh.models);
+                tracing::info!(account = %tool.account_id, client_version = %fresh.client_version, "codex account serves {:?}", fresh.models);
             }
             if let Ok(raw) = serde_json::to_string(&fresh) {
                 let _ = store.set_setting(&key, &raw).await;
@@ -3474,15 +3479,21 @@ mod tests {
             vec![
                 "gpt-5.1".to_string(),      // platform-only: refused upstream
                 "gpt-5-codex".to_string(),  // ditto, despite the name
-                "gpt-5.6-sol".to_string(),  // granted
-                "gpt-5.4-mini".to_string(), // granted
+                "gpt-6-astra".to_string(), // already granted by the older probe
+                "gpt-6.1-sol".to_string(),
+                "gpt-6.2-sol".to_string(),
             ],
         );
         let pulled = Some(SellableCatalog { fetched_at: 1, by_provider, ..Default::default() });
-        let granted = vec!["gpt-5.6-sol".to_string(), "gpt-5.4-mini".to_string(), "gpt-5.5".to_string()];
+        let older = ["gpt-6-astra".into()];
+        assert_eq!(sellable_models(&pulled, "codex", Some(&older)), vec!["gpt-6-astra"]);
+
+        // The current probe adds the two priced Sol models. GPT-6 Sol still
+        // needs a market catalog row even when the upstream returns it.
+        let granted = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-sol"].map(String::from);
         assert_eq!(
             sellable_models(&pulled, "codex", Some(&granted)),
-            vec!["gpt-5.6-sol", "gpt-5.4-mini"],
+            vec!["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol"],
             "the catalog and the grant have to agree"
         );
 
@@ -3563,34 +3574,45 @@ mod tests {
 
     #[test]
     fn codex_empty_entitlements_expire_before_nonempty_ones() {
-        let mut entry = CodexEntitlement { fetched_at: 100, models: vec![], plan: Some("prolite".into()) };
+        let version = asale_client_core::discovery::CODEX_CLIENT_VERSION;
+        let mut entry = CodexEntitlement {
+            fetched_at: 100,
+            models: vec![],
+            plan: Some("prolite".into()),
+            client_version: version.into(),
+        };
         let retry_at = entry.fetched_at + CODEX_ENTITLEMENT_RETRY_BACKOFF;
-        assert!(entry.is_fresh(retry_at - 1, Some("prolite")));
-        assert!(!entry.is_fresh(retry_at, Some("prolite")));
+        assert!(entry.is_fresh(retry_at - 1, Some("prolite"), version));
+        assert!(!entry.is_fresh(retry_at, Some("prolite"), version));
         entry.models.push("gpt-test".into());
-        assert!(entry.is_fresh(retry_at, Some("prolite")));
-        assert!(!entry.is_fresh(retry_at, Some("free")));
+        assert!(entry.is_fresh(retry_at, Some("prolite"), version));
+        assert!(!entry.is_fresh(retry_at, Some("free"), version));
     }
 
-    /// A stale entitlement is answered from cache and refreshed behind the
-    /// answer. `rebuild_pool` is awaited by every page load and every buy
-    /// switch, and this lookup takes ~15s to time out where OpenAI is
-    /// unreachable — so it must never be what the caller waits for.
+    /// Recent caches from an earlier probe version must be refreshed off the
+    /// request path, including legacy records without a recorded version.
     #[tokio::test]
-    async fn stale_codex_entitlement_answers_without_the_network() {
+    async fn codex_version_changes_refresh_a_recent_entitlement_without_blocking() {
         let s = asale_client_core::store::LocalStore::open_memory().await.unwrap();
         s.upsert_tool("codex", "a@b.io", "asale:codex:a@b.io", &["import"], "import").await.unwrap();
         let tool = s.list_tools().await.unwrap().into_iter().next().unwrap();
-        let old = CodexEntitlement { fetched_at: now_secs() - CODEX_ENTITLEMENT_TTL - 1, models: vec!["gpt-5.5".into()], plan: None };
-        s.set_setting(&codex_entitlement_key("a@b.io"), &serde_json::to_string(&old).unwrap()).await.unwrap();
+        let key = codex_entitlement_key(&tool.account_id);
+        let retry_key = codex_entitlement_retry_key(&tool.account_id);
+        let mut old = json!({"fetched_at": now_secs(), "models": ["gpt-6-astra"]});
+        for version in [None, Some("0.153.4")] {
+            if let Some(version) = version {
+                old["client_version"] = json!(version);
+            }
+            s.set_setting(&key, &old.to_string()).await.unwrap();
+            s.set_setting(&retry_key, "0").await.unwrap();
 
-        let began = std::time::Instant::now();
-        assert_eq!(codex_entitlement(&s, &tool).await, vec!["gpt-5.5".to_string()], "the last good list, not an empty one");
-        assert!(began.elapsed().as_secs() < 5, "the caller waited on the upstream lookup");
-        // Written before the refresh starts, so concurrent rebuilds within the
-        // minute reuse this answer instead of each spawning their own lookup.
-        let marker = s.get_setting(&codex_entitlement_retry_key("a@b.io")).await.unwrap();
-        assert!(marker.and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) > 0, "no backoff marker: every rebuild would spawn a lookup");
+            let models = tokio::time::timeout(Duration::from_secs(1), codex_entitlement(&s, &tool)).await.unwrap();
+            assert_eq!(models, vec!["gpt-6-astra"]);
+            // No secret for this test account. A queued probe leaves its
+            // backoff marker and the last good list in place.
+            let marker = s.get_setting(&retry_key).await.unwrap().unwrap();
+            assert!(marker.parse::<i64>().unwrap() > 0);
+        }
     }
 
 
