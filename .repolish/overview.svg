@@ -44,13 +44,13 @@
   <text class="t" x="844" y="101" font-size="14" fill="#000000" text-anchor="end" font-weight="700">23 stars</text>
   <text class="t" x="844" y="119" font-size="13" fill="#595959" text-anchor="end">v1.6.6</text>
   <text class="t" x="36" y="139" font-size="13" fill="#595959" text-anchor="start">Desktop client for the Asale token-sharing network: sell idle Claude, ChatGPT/Codex, Gemini, Kimi and…</text>
-  <text class="t" x="36" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">277</text>
+  <text class="t" x="36" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">280</text>
   <text class="t" x="67" y="165" font-size="12" fill="#595959" text-anchor="start">files</text>
   <text class="t" x="115" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
   <text class="t" x="129" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">7</text>
   <text class="t" x="143" y="165" font-size="12" fill="#595959" text-anchor="start">languages</text>
   <text class="t" x="220" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
-  <text class="t" x="234" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">456</text>
+  <text class="t" x="234" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">458</text>
   <text class="t" x="265" y="165" font-size="12" fill="#595959" text-anchor="start">commits</text>
   <text class="t" x="327" y="165" font-size="13" fill="#d4d4d4" text-anchor="start">·</text>
   <text class="t" x="341" y="165" font-size="14" fill="#000000" text-anchor="start" font-weight="700">146</text>
@@ -61,12 +61,12 @@
   <text class="t" x="844" y="165" font-size="13" fill="#000000" text-anchor="end" font-weight="700">Apache-2.0</text>
   <rect x="36" y="181" width="808" height="1" fill="#d4d4d4"/>
   <text class="t" x="36" y="211" font-size="11" fill="#595959" text-anchor="start" letter-spacing="1.4">LANGUAGES · BY FILE</text>
-  <text class="t" x="844" y="211" font-size="12" fill="#595959" text-anchor="end">277 files · 14 kinds</text>
+  <text class="t" x="844" y="211" font-size="12" fill="#595959" text-anchor="end">280 files · 14 kinds</text>
   <rect x="36" y="228" width="3" height="12" rx="1.5" fill="#000000"/>
   <text class="t" x="48" y="237" font-size="13" fill="#000000" text-anchor="start">Rust</text>
   <rect x="204" y="229" width="300" height="10" rx="2.0" fill="#e6e6e6"/>
-  <rect x="204" y="229" width="107" height="10" rx="2.0" fill="#000000"/>
-  <text class="t" x="560" y="237" font-size="13" fill="#000000" text-anchor="end" font-weight="700">36%</text>
+  <rect x="204" y="229" width="106" height="10" rx="2.0" fill="#000000"/>
+  <text class="t" x="560" y="237" font-size="13" fill="#000000" text-anchor="end" font-weight="700">35%</text>
   <text class="t" x="844" y="237" font-size="13" fill="#595959" text-anchor="end">99</text>
   <rect x="36" y="254" width="3" height="12" rx="1.5" fill="#2e2e2e"/>
   <text class="t" x="48" y="263" font-size="13" fill="#000000" text-anchor="start">Images</text>
@@ -77,9 +77,9 @@
   <rect x="36" y="280" width="3" height="12" rx="1.5" fill="#545454"/>
   <text class="t" x="48" y="289" font-size="13" fill="#000000" text-anchor="start">TypeScript</text>
   <rect x="204" y="281" width="300" height="10" rx="2.0" fill="#e6e6e6"/>
-  <rect x="204" y="281" width="62" height="10" rx="2.0" fill="#545454"/>
+  <rect x="204" y="281" width="64" height="10" rx="2.0" fill="#545454"/>
   <text class="t" x="560" y="289" font-size="13" fill="#000000" text-anchor="end" font-weight="700">21%</text>
-  <text class="t" x="844" y="289" font-size="13" fill="#595959" text-anchor="end">57</text>
+  <text class="t" x="844" y="289" font-size="13" fill="#595959" text-anchor="end">60</text>
   <rect x="36" y="306" width="3" height="12" rx="1.5" fill="#757575"/>
   <text class="t" x="48" y="315" font-size="13" fill="#000000" text-anchor="start">Markdown</text>
   <rect x="204" y="307" width="300" height="10" rx="2.0" fill="#e6e6e6"/>
@@ -95,17 +95,17 @@
   <rect x="36" y="358" width="3" height="12" rx="1.5" fill="#000000"/>
   <text class="t" x="48" y="367" font-size="13" fill="#000000" text-anchor="start">+9 more</text>
   <rect x="204" y="359" width="300" height="10" rx="2.0" fill="#e6e6e6"/>
-  <rect x="204" y="359" width="37" height="10" rx="2.0" fill="#000000"/>
+  <rect x="204" y="359" width="36" height="10" rx="2.0" fill="#000000"/>
   <text class="t" x="560" y="367" font-size="13" fill="#000000" text-anchor="end" font-weight="700">12%</text>
   <text class="t" x="844" y="367" font-size="13" fill="#595959" text-anchor="end">34</text>
   <text class="t" x="36" y="393" font-size="11" fill="#595959" text-anchor="start" letter-spacing="1.4">COMPOSITION</text>
-  <rect x="36" y="405" width="496" height="12" rx="2.0" fill="#000000"/>
-  <rect x="532" y="405" width="219" height="12" rx="2.0" fill="#2e2e2e"/>
-  <rect x="751" y="405" width="53" height="12" rx="2.0" fill="#545454"/>
-  <rect x="803" y="405" width="41" height="12" rx="2.0" fill="#757575"/>
+  <rect x="36" y="405" width="499" height="12" rx="2.0" fill="#000000"/>
+  <rect x="535" y="405" width="216" height="12" rx="2.0" fill="#2e2e2e"/>
+  <rect x="752" y="405" width="52" height="12" rx="2.0" fill="#545454"/>
+  <rect x="804" y="405" width="40" height="12" rx="2.0" fill="#757575"/>
   <rect x="36" y="431" width="9" height="9" rx="2.0" fill="#000000"/>
   <text class="t" x="50" y="439" font-size="12" fill="#595959" text-anchor="start">code</text>
-  <text class="t" x="85" y="439" font-size="12" fill="#000000" text-anchor="start">61%</text>
+  <text class="t" x="85" y="439" font-size="12" fill="#000000" text-anchor="start">62%</text>
   <rect x="127" y="431" width="9" height="9" rx="2.0" fill="#2e2e2e"/>
   <text class="t" x="141" y="439" font-size="12" fill="#595959" text-anchor="start">other</text>
   <text class="t" x="183" y="439" font-size="12" fill="#000000" text-anchor="start">27%</text>
@@ -116,11 +116,11 @@
   <text class="t" x="336" y="439" font-size="12" fill="#595959" text-anchor="start">docs</text>
   <text class="t" x="371" y="439" font-size="12" fill="#000000" text-anchor="start">5%</text>
   <text class="t" x="36" y="467" font-size="11" fill="#595959" text-anchor="start" letter-spacing="1.4">COMMIT ACTIVITY · 52w</text>
-  <text class="t" x="844" y="467" font-size="12" fill="#595959" text-anchor="end">58 PEAK</text>
+  <text class="t" x="844" y="467" font-size="12" fill="#595959" text-anchor="end">62 PEAK</text>
   <rect x="36" y="481" width="808" height="66" rx="6.0" fill="#f2f2f2"/>
   <line x1="44" y1="489" x2="836" y2="489" stroke="#d4d4d4" stroke-width="1" stroke-dasharray="3 5"/>
-  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 521.8 L540.9 497.6 L556.5 496.8 L572.0 521.8 L587.5 520.0 L603.1 519.2 L618.6 495.0 L634.1 515.7 L649.6 524.3 L665.2 529.5 L680.7 535.6 L696.2 529.5 L711.8 532.1 L727.3 534.7 L742.8 533.0 L758.4 538.1 L773.9 535.6 L789.4 517.4 L804.9 489.0 L820.5 501.1 L836.0 538.1 L836.0 539 L44 539 Z" fill="#545454" fill-opacity="0.35"/>
-  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 521.8 L540.9 497.6 L556.5 496.8 L572.0 521.8 L587.5 520.0 L603.1 519.2 L618.6 495.0 L634.1 515.7 L649.6 524.3 L665.2 529.5 L680.7 535.6 L696.2 529.5 L711.8 532.1 L727.3 534.7 L742.8 533.0 L758.4 538.1 L773.9 535.6 L789.4 517.4 L804.9 489.0 L820.5 501.1 L836.0 538.1" fill="none" stroke="#545454" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 518.8 L540.9 499.5 L556.5 504.3 L572.0 522.9 L587.5 517.2 L603.1 521.3 L618.6 501.1 L634.1 517.2 L649.6 525.3 L665.2 530.1 L680.7 535.8 L696.2 530.1 L711.8 532.5 L727.3 535.0 L742.8 533.4 L758.4 538.2 L773.9 529.3 L789.4 525.3 L804.9 489.0 L820.5 505.1 L836.0 538.2 L836.0 539 L44 539 Z" fill="#545454" fill-opacity="0.35"/>
+  <path d="M44.0 539.0 L59.5 539.0 L75.1 539.0 L90.6 539.0 L106.1 539.0 L121.6 539.0 L137.2 539.0 L152.7 539.0 L168.2 539.0 L183.8 539.0 L199.3 539.0 L214.8 539.0 L230.4 539.0 L245.9 539.0 L261.4 539.0 L276.9 539.0 L292.5 539.0 L308.0 539.0 L323.5 539.0 L339.1 539.0 L354.6 539.0 L370.1 539.0 L385.6 539.0 L401.2 539.0 L416.7 539.0 L432.2 539.0 L447.8 539.0 L463.3 539.0 L478.8 539.0 L494.4 539.0 L509.9 539.0 L525.4 518.8 L540.9 499.5 L556.5 504.3 L572.0 522.9 L587.5 517.2 L603.1 521.3 L618.6 501.1 L634.1 517.2 L649.6 525.3 L665.2 530.1 L680.7 535.8 L696.2 530.1 L711.8 532.5 L727.3 535.0 L742.8 533.4 L758.4 538.2 L773.9 529.3 L789.4 525.3 L804.9 489.0 L820.5 505.1 L836.0 538.2" fill="none" stroke="#545454" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
   <text class="t" x="36" y="561" font-size="11" fill="#595959" text-anchor="start">-52w</text>
   <text class="t" x="844" y="561" font-size="11" fill="#595959" text-anchor="end">today</text>
   <!--star-history-->
