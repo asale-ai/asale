@@ -188,12 +188,12 @@ pub async fn wallet_deposit_session(state: &AppState, chain: String, amount: Opt
 /// charge is fixed here and the wallet gains exactly that, without one the
 /// processor's page collects it and the surcharge comes out of what arrives
 /// instead. `null` and an omitted field mean the same thing to the server.
-pub async fn wallet_card_session(state: &AppState, amount: Option<i64>, open_local: bool) -> R<Value> {
+pub async fn wallet_card_session(state: &AppState, amount: Option<i64>, open_local: bool, locale: Option<&str>) -> R<Value> {
     let out = authed(
         state,
         reqwest::Method::POST,
         "/api/v1/wallet/card-session",
-        Some(json!({ "amount": amount })),
+        Some(json!({ "amount": amount, "locale": locale })),
     )
     .await?;
     if open_local {
@@ -226,12 +226,12 @@ pub async fn wallet_card_session(state: &AppState, amount: Option<i64>, open_loc
 /// asale-web embeds this same URL in an iframe instead — it can, because
 /// `pay.asale.ai` names `asale.ai` in its `frame-ancestors` and does not name
 /// `tauri://localhost`.
-pub async fn wallet_paygate_session(state: &AppState, amount: i64, open_local: bool) -> R<Value> {
+pub async fn wallet_paygate_session(state: &AppState, amount: i64, open_local: bool, locale: Option<&str>) -> R<Value> {
     let out = authed(
         state,
         reqwest::Method::POST,
         "/api/v1/wallet/paygate-session",
-        Some(json!({ "amount": amount })),
+        Some(json!({ "amount": amount, "locale": locale })),
     )
     .await?;
     open_checkout(&out, open_local);
@@ -249,12 +249,12 @@ pub async fn wallet_paygate_session(state: &AppState, amount: i64, open_local: b
 /// So this is two calls, not one call with a flag the client may forget to
 /// pass: asking to look at a deposit address and asking to move money out are
 /// different requests, and the second one is the one that cannot be taken back.
-pub async fn wallet_paygate_panel(state: &AppState, withdraw: bool, open_local: bool) -> R<Value> {
+pub async fn wallet_paygate_panel(state: &AppState, withdraw: bool, open_local: bool, locale: Option<&str>) -> R<Value> {
     let out = authed(
         state,
         reqwest::Method::POST,
         "/api/v1/wallet/paygate-panel",
-        Some(json!({ "withdraw": withdraw })),
+        Some(json!({ "withdraw": withdraw, "locale": locale })),
     )
     .await?;
     open_checkout(&out, open_local);

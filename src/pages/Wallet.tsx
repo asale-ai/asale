@@ -114,6 +114,7 @@ export function WalletPage() {
       const out = await invoke<{ url: string }>("wallet_paygate_panel", {
         withdraw: mode === "withdraw",
         openLocal: realTauri,
+        locale: i18n.language,
       });
       if (!realTauri) window.open(out.url, "_blank", "noopener,noreferrer");
       setAwaitingPanel(true);

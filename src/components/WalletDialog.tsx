@@ -640,8 +640,8 @@ function CardTopUpSheet({
       // 且别人的壳里套一张卡表单正是钓鱼页的形状），网关那页同理 —— 它的
       // frame-ancestors 里写的是 asale.ai，没有 tauri://localhost。
       const s = paygate
-        ? await invoke<CardSession>("wallet_paygate_session", { amount: micros, openLocal: realTauri })
-        : await invoke<CardSession>("wallet_card_session", { amount: micros, openLocal: realTauri });
+        ? await invoke<CardSession>("wallet_paygate_session", { amount: micros, openLocal: realTauri, locale: i18n.language })
+        : await invoke<CardSession>("wallet_card_session", { amount: micros, openLocal: realTauri, locale: i18n.language });
       setSession(s);
       if (!realTauri) window.open(s.checkout_url, "_blank", "noopener,noreferrer");
     } catch (e) {
