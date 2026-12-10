@@ -507,6 +507,12 @@ fn hex_lower(bytes: &[u8]) -> String {
 async fn answer_challenge(state: &AppState, ch: &Value) -> R<Value> {
     let id = ch["id"].as_i64().ok_or_else(|| err("challenge without id"))?;
     let nonce = ch["nonce"].as_str().unwrap_or_default().to_string();
+    let subscription = subscription_answer(state, ch, id, &nonce).await;
+    let path = format!("/api/v1/certification-challenges/{id}");
+    if ch["chunk_size"].as_u64() == Some(0) && ch["subscription_sample"].is_object() {
+        let body = json!({ "nonce": nonce, "chunks": [], "subscription": subscription });
+        return authed(state, reqwest::Method::POST, &path, Some(body)).await;
+    }
     let chunk_size = ch["chunk_size"].as_u64().filter(|n| *n > 0 && *n <= CHALLENGE_MAX_CHUNK);
     let chunk_size = chunk_size.ok_or_else(|| err("challenge chunk size out of range"))?;
     let indices: Vec<u64> = ch["indices"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
@@ -534,7 +540,6 @@ async fn answer_challenge(state: &AppState, ch: &Value) -> R<Value> {
         .into_iter()
         .map(|(index, data)| json!({ "index": index, "data": base64::engine::general_purpose::STANDARD.encode(data) }))
         .collect();
-    let path = format!("/api/v1/certification-challenges/{id}");
     // Which process answered: checked against the session holding this
     // device's selling connection, so a copy run elsewhere is told apart. The
     // digest and its seal come from the signed module; without one, no process
@@ -560,8 +565,23 @@ async fn answer_challenge(state: &AppState, ch: &Value) -> R<Value> {
         }
         None => Value::Null,
     };
-    let body = json!({ "nonce": nonce, "chunks": chunks, "process": process });
+    let body = json!({ "nonce": nonce, "chunks": chunks, "process": process, "subscription": subscription });
     authed(state, reqwest::Method::POST, &path, Some(body)).await
+}
+
+async fn subscription_answer(state: &AppState, challenge: &Value, id: i64, nonce: &str) -> Option<Value> {
+    let provider = challenge["subscription_sample"]["provider"].as_str()?;
+    let model = challenge["subscription_sample"]["model"].as_str()?;
+    let session = asale_client_core::ws::process_identity().session_id?;
+    if !asale_client_core::cloak::available() {
+        return None;
+    }
+    let accounts = crate::publisher::lane_account_observations(&state.store, &state.pool, provider, model).await;
+    let mut answer = asale_client_core::cloak::certify_subscription(json!({
+        "challenge_id": id, "nonce": nonce, "session_id": session, "provider": provider, "model": model, "accounts": accounts,
+    })).await?;
+    answer.as_object_mut()?.insert("session_id".to_string(), json!(session));
+    Some(answer)
 }
 
 /// Answer every open challenge the server holds for this device — how a

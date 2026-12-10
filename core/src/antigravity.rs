@@ -836,6 +836,14 @@ pub async fn model_quota(http: &reqwest::Client, token: &str, project: &str) -> 
     call(http, INFERENCE, "retrieveUserQuota", token, json!({"project": project})).await
 }
 
+/// Read account metadata for the project already used by this account.
+pub async fn account_profile(http: &reqwest::Client, token: &str, project: &str) -> anyhow::Result<Value> {
+    let id = project_id(project).ok_or_else(|| anyhow::anyhow!("missing verified Antigravity project"))?;
+    let profile = load_code_assist(http, INFERENCE, token, Some(id)).await?;
+    anyhow::ensure!(self::project(&profile).is_none_or(|reported| reported == id), "Antigravity returned a different project");
+    Ok(profile)
+}
+
 /// Verify inference on the same model and route used for a sale.
 pub async fn check_generation(http: &reqwest::Client, token: &str, project: &str, model: &str) -> anyhow::Result<()> {
     let body = json!({

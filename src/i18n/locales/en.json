@@ -1274,7 +1274,7 @@
     },
     "valueEmpty": "(empty)",
     "onlyThese": "The environment report is these {{n}} items, with exactly the values shown here. The application also carries this device's ID.",
-    "consent": "I have read the items above and agree to send them to the Asale platform for certification review.",
+    "consent": "I have read the items above and agree to send them to the Asale platform for certification review. The platform runs random spot checks after the application. I agree that the checks may collect masked subscription account identifiers, plans and the models they supply.",
     "componentNone": "Runtime build verification is not live yet. There is nothing to install or do right now.",
     "componentNoProof": "The application carries the environment report listed in the previous step and nothing else. That report is this client's own description of the machine, with no build attestation attached.",
     "componentReview": "The decision rests on manual review by the platform, and spot checks continue after approval.",

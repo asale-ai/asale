@@ -735,6 +735,8 @@ pub(crate) async fn record_quota_headers(
         let plan = headers.get("x-codex-plan-type").filter(|p| !p.is_empty());
         if let Some(plan) = plan {
             let _ = store.set_setting(&plan_key, plan).await;
+            let observation = json!({ "at": now_secs(), "tier": plan });
+            let _ = store.set_setting(&codex_plan_header_key(account_id), &observation.to_string()).await;
         }
         if !windows.is_empty() {
             let plan = match plan {
@@ -748,6 +750,21 @@ pub(crate) async fn record_quota_headers(
     } else {
         record_quota_windows(store, provider, account_id, &Value::Array(windows)).await
     }
+}
+
+pub(crate) fn codex_plan_header_key(account_id: &str) -> String {
+    format!("codex_plan_header:{account_id}")
+}
+
+/// Keep the plan received from Codex distinct from a locally imported claim.
+pub(crate) async fn recent_codex_plan_header(store: &LocalStore, account_id: &str, now: i64) -> Option<String> {
+    let saved = store.get_setting(&codex_plan_header_key(account_id)).await.ok()??;
+    let observation: Value = serde_json::from_str(&saved).ok()?;
+    let at = observation["at"].as_i64()?;
+    if at <= 0 || at > now || now - at >= CODEX_SNAPSHOT_TTL {
+        return None;
+    }
+    observation["tier"].as_str().map(str::to_owned)
 }
 
 /// Bank a reading, however it was obtained — Codex's response headers or
@@ -941,11 +958,16 @@ async fn codex_plan_change_rechecks_without_erasing_quota() {
     store.set_setting(&key, &old.to_string()).await.unwrap();
     store.set_setting("plan:codex:account-a", "plus").await.unwrap();
     assert!(codex_snapshot_current(&store, provider, account, now).await);
+    assert_eq!(recent_codex_plan_header(&store, account, now).await, None);
 
     let mut headers = BTreeMap::from([("x-codex-plan-type".into(), "pro".into())]);
     record_quota_headers(&store, provider, account, &headers).await;
     assert!(!codex_snapshot_current(&store, provider, account, now).await);
     assert_eq!(store.get_setting(&key).await.unwrap(), Some(old.to_string()));
+    let observed_at = now_secs();
+    assert_eq!(recent_codex_plan_header(&store, account, observed_at).await.as_deref(), Some("pro"));
+    assert_eq!(recent_codex_plan_header(&store, "account-b", observed_at).await, None);
+    assert_eq!(recent_codex_plan_header(&store, account, observed_at + CODEX_SNAPSHOT_TTL).await, None);
 
     headers.remove("x-codex-plan-type");
     headers.insert("x-codex-primary-used-percent".into(), "8".into());
@@ -1221,16 +1243,9 @@ async fn gemini_project(http: &reqwest::Client, state: &AppState, account_id: &s
     if let Some(p) = state.store.get_setting(&key).await.ok().flatten().filter(|s| !s.is_empty()) {
         return Ok(p);
     }
-    let body = code_assist_post(
-        http,
-        token,
-        "loadCodeAssist",
-        json!({ "metadata": { "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" } }),
-    )
-    .await?;
+    let body = gemini_account_profile(http, token).await?;
     // The paid tier's name is the one that says "Pro" or "Ultra"; the current
-    // tier's id (`free-tier`, `standard-tier`) is the fallback that at least
-    // separates a free login from a paid one.
+    // tier's id is the fallback used to size existing sellers' quota windows.
     let plan = body
         .pointer("/paidTier/name")
         .or_else(|| body.pointer("/currentTier/name"))
@@ -1249,6 +1264,16 @@ async fn gemini_project(http: &reqwest::Client, state: &AppState, account_id: &s
         .to_string();
     let _ = state.store.set_setting(&key, &project).await;
     Ok(project)
+}
+
+pub(crate) async fn gemini_account_profile(http: &reqwest::Client, token: &str) -> R<Value> {
+    code_assist_post(
+        http,
+        token,
+        "loadCodeAssist",
+        json!({ "metadata": { "ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI" } }),
+    )
+    .await
 }
 
 /// Fetch + normalize Gemini's Code Assist quota buckets.

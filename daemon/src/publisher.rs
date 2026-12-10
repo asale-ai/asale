@@ -1358,6 +1358,91 @@ impl SupplySource for PoolSupplySource {
 /// The declaration this device would send right now, as a JSON array of
 /// `SupplyItem`. Split out from the trait so it can be exercised directly.
 pub async fn build_supply_items(store: &LocalStore, pool: &StdMutex<AccountPool>) -> serde_json::Value {
+    build_supply(store, pool, None).await
+}
+
+struct LaneAccounts<'a> {
+    provider: &'a str,
+    model: &'a str,
+    members: Vec<(String, String)>,
+}
+
+/// Read the same account cohort as a normal declaration for this lane. The
+/// caller passes these local observations to the signed module.
+pub(crate) async fn lane_account_observations(store: &LocalStore, pool: &StdMutex<AccountPool>, provider: &str, model: &str) -> serde_json::Value {
+    let mut lane = LaneAccounts { provider, model, members: Vec::new() };
+    build_supply(store, pool, Some(&mut lane)).await;
+    let tools = store.list_tools().await.unwrap_or_default();
+    let observations = lane.members.into_iter().filter_map(|(account_id, fingerprint)| {
+        let tool = tools.iter().find(|tool| tool.provider == provider && tool.account_id == account_id)?.clone();
+        Some(async move {
+            let mut evidence = tokio::time::timeout(
+                std::time::Duration::from_secs(8), vendor_account_observations(store, &tool),
+            ).await.unwrap_or_default();
+            evidence.extend([
+                ("account_id".into(), json!(account_id)),
+                ("fingerprint".into(), json!(fingerprint)),
+            ]);
+            serde_json::Value::Object(evidence)
+        })
+    });
+    use futures_util::{stream, StreamExt};
+    json!(stream::iter(observations.take(65)).buffered(8).collect::<Vec<_>>().await)
+}
+
+async fn vendor_account_observations(store: &LocalStore, tool: &asale_client_core::store::ToolRow) -> serde_json::Map<String, serde_json::Value> {
+    use asale_client_core::http;
+    use serde_json::{Map, Value};
+
+    let (provider, account) = (tool.provider.as_str(), tool.account_id.as_str());
+    let mut evidence = Map::new();
+    if provider == "codex" {
+        let header = crate::commands::usage::recent_codex_plan_header(store, account, now_secs()).await;
+        evidence.insert("plan_header".into(), json!(header));
+        evidence.insert("plan".into(), json!(resolve_plan(store, tool).await));
+        return evidence;
+    }
+
+    if !asale_protocol::ids::is_claude_family(provider) && !matches!(provider, "antigravity" | "gemini") {
+        return evidence;
+    }
+    let Ok(Some(token)) = keychain::get(&keychain::token_ref(provider, account)) else { return evidence };
+    if asale_protocol::ids::is_claude_family(provider) {
+        let client = http::for_subscription(&tool.sell_proxy);
+        if let Ok(profile) = asale_client_core::discovery::fetch_claude_profile(&client, &token).await {
+            evidence.insert("live_tier".into(), json!(profile.pointer("/organization/rate_limit_tier").and_then(Value::as_str)));
+            evidence.insert("live_organization".into(), json!(profile.pointer("/organization/organization_type").and_then(Value::as_str)));
+            let email = profile.pointer("/account/email").or_else(|| profile.pointer("/account/email_address"));
+            evidence.insert("live_email".into(), json!(email.and_then(Value::as_str)));
+        }
+    } else {
+        let profile = if provider == "antigravity" {
+            match antigravity_quota_route(store, account).await {
+                Some((project, proxy)) => asale_client_core::antigravity::account_profile(
+                    &http::for_antigravity(&proxy), &token, &project,
+                ).await.ok(),
+                None => None,
+            }
+        } else {
+            crate::commands::usage::gemini_account_profile(&http::for_subscription(&tool.sell_proxy), &token).await.ok()
+        };
+        if let Some(profile) = profile {
+            // Only the tier identifiers and labels enter the module.
+            for (field, alias) in [("paidTier", "paid_tier"), ("currentTier", "current_tier")] {
+                if let Some(tier) = [field, alias].into_iter().find_map(|key| profile.get(key).filter(|tier| tier.is_object())) {
+                    let id = tier["id"].as_str().filter(|id| !id.trim().is_empty());
+                    let name = tier["name"].as_str().filter(|name| !name.trim().is_empty());
+                    if id.is_some() || name.is_some() {
+                        evidence.insert(field.into(), json!({ "id": id, "name": name }));
+                    }
+                }
+            }
+        }
+    }
+    evidence
+}
+
+async fn build_supply(store: &LocalStore, pool: &StdMutex<AccountPool>, mut inspected: Option<&mut LaneAccounts<'_>>) -> serde_json::Value {
     let price_min: i64 = local_policy(store).await.min_price;
     let now = now_secs();
     // The dialect each lane is offered in, decided once and used both to pick
@@ -1416,7 +1501,13 @@ pub async fn build_supply_items(store: &LocalStore, pool: &StdMutex<AccountPool>
         if let Some(provider) = Provider::from_str_opt(&v.provider) {
             offer.search_adapters.insert(asale_protocol::search::adapter(provider, v.upstream_base.as_deref().unwrap_or(""), &v.model).to_string());
         }
-        offer.credentials.insert(credential_mark(&v.provider, &v.account_id, &v.upstream_base));
+        let mark = credential_mark(&v.provider, &v.account_id, &v.upstream_base);
+        if let Some(lane) = inspected.as_deref_mut() {
+            if lane.provider == v.provider && lane.model == v.model {
+                lane.members.push((v.account_id.clone(), mark.clone()));
+            }
+        }
+        offer.credentials.insert(mark);
         if v.status == "selling" {
             // Each account's headroom is its own (spec §4): summing here never
             // lets one account borrow another's, because `rebuild_pool`
@@ -2766,6 +2857,9 @@ pub fn account_setting_keys(provider: &str, account_id: &str) -> Vec<String> {
         crate::commands::usage::codex_login_expired_key(account_id),
         custom_models_key(provider, account_id),
     ];
+    if provider == "codex" {
+        keys.push(crate::commands::usage::codex_plan_header_key(account_id));
+    }
     if provider == "antigravity" {
         keys.push(format!("antigravity_models:{account_id}"));
         keys.push(antigravity_retry_key(account_id));

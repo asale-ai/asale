@@ -364,6 +364,14 @@ pub async fn certify(q: CertQuestion) -> Option<Result<CertAnswer, String>> {
     }))
 }
 
+/// Carry the signed module's subscription evidence through the host ABI.
+pub async fn certify_subscription(question: serde_json::Value) -> Option<serde_json::Value> {
+    let cloak = current()?;
+    let input = serde_json::to_vec(&serde_json::json!({ "op": "cert_subscription", "subscription": question })).ok()?;
+    let response = tokio::task::spawn_blocking(move || cloak.call_raw(&input)).await.ok()?.ok()?;
+    serde_json::from_slice::<serde_json::Value>(&response).ok()?.get_mut("subscription").map(serde_json::Value::take)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests run with a pass-through stub unless they switch it off to see the
