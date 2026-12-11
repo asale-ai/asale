@@ -1579,17 +1579,8 @@ pub async fn execute(
             }
         }
         scan.push(&bytes);
-        // Budget guard: interrupt if output exceeds the granted budget.
-        //
-        // What it can *do* about it depends on when it finds out, and that is
-        // the upstream's choice rather than ours — see `UsageScanner::completed`.
-        // A cap the upstream could enforce itself never gets here at all; the
-        // gateway forwards it as `max_tokens` / `max_output_tokens` and the
-        // vendor stops on its own. The exception is the ChatGPT Codex backend,
-        // which answers `400 {"detail":"Unsupported parameter:
-        // max_output_tokens"}` to the field and then reports its usage only at
-        // the end — so on that one lane this guard is always retroactive, and
-        // the whole of its effect is the finish reason below.
+        // Stop reading once the upstream reports an overrun. Some backends
+        // only include usage in the final event.
         if scan.usage().output_tokens > req.budget_tokens && req.budget_tokens > 0 {
             budget_hit = true;
         }
@@ -1603,19 +1594,7 @@ pub async fn execute(
             seq += 1;
         }
         if budget_hit {
-            // Only an error if there was something left to cut off. A stream
-            // that has already signed off delivered a whole answer, and ending
-            // it with an error frame made the gateway record a settled call as
-            // `interrupted`, put a failure on the seller's lane, and hand the
-            // buyer a complete reply with a fault stapled to the end of it.
-            // The bill is bounded either way — the gateway caps usage at the
-            // budget it signed — so the frame bought nothing.
-            if !scan.completed() {
-                send_error_detail(
-                    out, &task_id, "BUDGET_EXCEEDED", "output exceeded budget",
-                    &format!("{} output tokens against a budget of {}", scan.usage().output_tokens, req.budget_tokens), false,
-                );
-            }
+            // Flush the renamer and send stream_end with the observed usage.
             break;
         }
     }
@@ -1633,6 +1612,7 @@ pub async fn execute(
     // stream_end with the best usage we have — including a final frame that
     // arrived without a trailing newline.
     let usage = scan.flush();
+    budget_hit |= req.budget_tokens > 0 && usage.output_tokens > req.budget_tokens;
     if recovery && (200..300).contains(&status) && !budget_hit
         && recovery_reply.as_deref().is_some_and(|body| asale_protocol::recovery::healthy(recovery_wire(), body, true))
     {
@@ -2065,8 +2045,6 @@ pub struct UsageScanner {
     usage: Usage,
     /// Bytes after the last newline seen — an SSE line still being delivered.
     partial: Vec<u8>,
-    /// Whether the stream has announced its own end.
-    completed: bool,
 }
 
 /// Cap on the held fragment. SSE is newline-framed, so a line this long means
@@ -2087,7 +2065,6 @@ impl UsageScanner {
             Some(cut) => {
                 let complete: Vec<u8> = self.partial.drain(..=cut).collect();
                 accumulate_usage(&mut self.usage, &complete);
-                self.completed |= stream_ended(&complete);
             }
             // No line has ended yet. Keep waiting — unless what we are holding
             // has stopped being plausibly one SSE line.
@@ -2100,23 +2077,6 @@ impl UsageScanner {
     /// consume the scanner.
     pub fn usage(&self) -> Usage {
         self.usage
-    }
-
-    /// Whether the upstream has signed off on this stream.
-    ///
-    /// The budget guard needs the difference between "the model is still
-    /// writing and has already passed the cap" and "the cap was only exceeded
-    /// by the usage frame the stream ends with". Only the first is a runaway
-    /// worth cutting into; the second is an answer that arrived complete, and
-    /// treating it as an error told the buyer their finished reply had failed.
-    ///
-    /// The two cases are not a matter of taste about which dialect reports
-    /// usage when — they are exactly that. Anthropic counts output as it goes,
-    /// so a runaway is caught while there is still something to stop. The
-    /// Responses dialect reports usage once, in `response.completed`, so the
-    /// guard cannot fire there until the generation is already paid for.
-    pub fn completed(&self) -> bool {
-        self.completed
     }
 
     /// Parse whatever fragment is still held and return the total. For a stream
@@ -2149,34 +2109,6 @@ pub fn accumulate_usage(usage: &mut Usage, bytes: &[u8]) {
             merge_usage(usage, &v);
         }
     }
-}
-
-/// Whether an SSE fragment carries a dialect's own "that was all" marker.
-///
-/// Each vendor spells it differently and Gemini does not spell it at all — its
-/// stream simply stops — so a `false` here means "no proof the stream is over",
-/// which is the safe reading for the one caller: [`UsageScanner::completed`],
-/// whose `true` suppresses an error.
-fn stream_ended(bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
-    text.split('\n').any(|line| {
-        let Some(payload) = line.trim().strip_prefix("data:") else { return false };
-        let payload = payload.trim();
-        // OpenAI chat completions.
-        if payload == "[DONE]" {
-            return true;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { return false };
-        matches!(
-            v.get("type").and_then(|t| t.as_str()),
-            // Responses: the terminal event, whichever way it ended. `incomplete`
-            // is the upstream's own truncation (its cap, not ours) and `failed`
-            // is an upstream error — both mean nothing further is coming.
-            Some("response.completed" | "response.incomplete" | "response.failed")
-                // Anthropic.
-                | Some("message_stop")
-        )
-    })
 }
 
 /// Usage from a non-streaming response body: the same dialect shapes, without
@@ -2755,42 +2687,6 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":13,"outpu
         assert!(scan.partial.len() <= MAX_PARTIAL_LINE, "fragment is bounded");
     }
 
-    /// Which dialects can tell the guard the stream is over, and which cannot.
-    ///
-    /// This is what decides whether passing the budget is an error or just a
-    /// truncated turn, so it is worth pinning per dialect rather than trusting
-    /// one example.
-    #[test]
-    fn the_scanner_knows_when_a_stream_has_signed_off() {
-        let ended = |frames: &[&str]| {
-            let mut s = UsageScanner::new();
-            for f in frames {
-                s.push(format!("{f}\n").as_bytes());
-            }
-            s.completed()
-        };
-        // Responses — the only place the Codex backend ever reports usage, and
-        // it is the terminal event itself.
-        assert!(ended(&[r#"data: {"type":"response.completed","response":{"usage":{"output_tokens":551}}}"#]));
-        assert!(ended(&[r#"data: {"type":"response.incomplete","response":{}}"#]));
-        assert!(ended(&[r#"data: {"type":"message_stop"}"#]));
-        assert!(ended(&["data: [DONE]"]));
-
-        // Mid-flight: Anthropic reports output as it goes, so a runaway is
-        // caught while there is still something to cut off.
-        assert!(!ended(&[r#"data: {"type":"message_delta","usage":{"output_tokens":900}}"#]));
-        assert!(!ended(&[r#"data: {"type":"response.output_text.delta","delta":"hi"}"#]));
-        // Gemini never says it is done; "no proof" must not read as "over".
-        assert!(!ended(&[r#"data: {"usageMetadata":{"candidatesTokenCount":12}}"#]));
-
-        // A terminal frame split across two transport chunks is still terminal.
-        let mut s = UsageScanner::new();
-        s.push(br#"data: {"type":"response.comp"#);
-        assert!(!s.completed(), "half a line proves nothing");
-        s.push(b"leted\",\"response\":{}}\n");
-        assert!(s.completed());
-    }
-
     /// The gateway key the tests pretend is pinned into the build.
     fn test_gateway_key() -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[3u8; 32])
@@ -3138,14 +3034,19 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
-    async fn budget_exceeded_interrupts() {
+    async fn budget_exceeded_ends_stream_without_an_error() {
         let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
 data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n";
         let url = spawn_http(sse).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
         execute(&crate::http::plain(), &StaticToken(Some("k".into())), req(&url, "claude", 100), &tx, None, &test_verifier(), never_canceled()).await;
         let frames = drain(&mut rx);
-        assert!(frames.iter().any(|f| f.payload["code"] == "BUDGET_EXCEEDED"));
+        assert!(!frames.iter().any(|f| f.msg_type == protocol::T_ERROR));
+        assert!(frames.iter().any(|f| f.msg_type == protocol::T_STREAM_CHUNK));
+        let end = frames.last().unwrap();
+        assert_eq!(end.msg_type, protocol::T_STREAM_END);
+        assert_eq!(end.payload["finish_reason"], "budget");
+        assert_eq!(end.payload["usage"]["output_tokens"], 500);
     }
 
     /// The same overshoot, discovered a frame too late to do anything about.
