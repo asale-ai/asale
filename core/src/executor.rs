@@ -1789,6 +1789,18 @@ impl NpmVersion {
         }
     }
 
+    /// Like [`get`](Self::get), but a cold cache waits (bounded) for npm instead
+    /// of answering with the built-in fallback. For callers whose answer is
+    /// cached downstream, where one stale claim outlives the call by hours.
+    async fn get_fresh(&'static self) -> String {
+        if self.latest.read().unwrap().is_none() && !cfg!(test) {
+            if let Some(v) = self.fetch().await {
+                *self.latest.write().unwrap() = Some((v, Instant::now()));
+            }
+        }
+        self.get()
+    }
+
     /// Ask npm, once at a time, off the request path. A miss leaves the cache as
     /// it was, so an offline seller keeps claiming the built-in version rather
     /// than re-fetching on every call.
@@ -1854,6 +1866,14 @@ pub(crate) fn claude_code_version() -> String {
 /// shipping it rather than waiting for a release of ours.
 pub fn codex_cli_version() -> String {
     CODEX_CLI.get()
+}
+
+/// [`codex_cli_version`] for the entitlement lookup: on a cold start it waits
+/// for npm rather than claiming the built-in version. That lookup is cached for
+/// an hour, and asking `/codex/models` as an old client hides every model newer
+/// than it — a restart used to drop the newest slugs from a seller for that hour.
+pub async fn codex_cli_version_fresh() -> String {
+    CODEX_CLI.get_fresh().await
 }
 
 /// The user-agent a Codex call travels under. Same shape the gateway builds

@@ -52,6 +52,15 @@
 //! If no codex binary can be found to dump the native catalog, we write no
 //! catalog at all and leave the picker alone — `model` in config.toml still
 //! points at the bought model, so the switch works, it just is not browsable.
+//!
+//! ## With no selection ("any model")
+//!
+//! The native catalog is kept exactly as Codex ships it, and the market's
+//! newest OpenAI releases the installed Codex does not know yet are added as
+//! synthesized entries, listed first (see [`write_unrestricted`]). Without
+//! that, a release newer than the user's Codex — `gpt-6.3-astra` on 0.177 —
+//! could be bought but never picked. The buy page records the market list
+//! ([`set_market_models`]); a change in it reads as drift and is re-applied.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -95,6 +104,42 @@ pub fn aliases_path() -> PathBuf {
 /// inside the catalog, whose shape is Codex's to define.
 fn version_path() -> PathBuf {
     home().join(".asale").join("codex-version")
+}
+
+/// The OpenAI models the market currently offers as defaults, as the buy page
+/// last saw them (see [`set_market_models`]). With no buy selection ("any
+/// model") the catalog is Codex's own plus whichever of these it lacks — a
+/// release newer than the installed Codex would otherwise never be pickable.
+fn market_path() -> PathBuf {
+    home().join(".asale").join("codex-market.json")
+}
+
+/// The market list the "any model" catalog on disk was generated from. Kept
+/// apart from [`market_path`] so a market change reads as drift.
+fn applied_path() -> PathBuf {
+    home().join(".asale").join("codex-market-applied.json")
+}
+
+fn read_list(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the current files were written for "any model" (rather than for a
+/// selection, or not at all).
+pub fn unrestricted_applied() -> bool {
+    applied_path().exists()
+}
+
+/// Record the market's current OpenAI models. Written only when they changed,
+/// since this runs on every Buy-page poll. Returns whether anything changed.
+pub fn set_market_models(models: &[String]) -> Result<bool> {
+    if read_list(&market_path()) == models && market_path().exists() {
+        return Ok(false);
+    }
+    write_atomic(&market_path(), &serde_json::to_string(models)?)?;
+    Ok(true)
 }
 
 /// The installed Codex builds, as they identify themselves. `--version` reads
@@ -191,7 +236,65 @@ pub fn write(models: &[String]) -> Result<Option<Generated>> {
     // Stamped last: a catalog with no stamp beside it reads as stale, which
     // costs one rebuild rather than leaving Codex unable to start.
     write_atomic(&version_path(), &installed_version())?;
+    // This catalog is a selection's, not the "any model" one.
+    let _ = std::fs::remove_file(applied_path());
     Ok(Some(Generated { path: target, start_slug }))
+}
+
+/// Generate the catalog for "any model": every native entry exactly as Codex
+/// ships it, plus an entry for each market model (see [`set_market_models`])
+/// the installed Codex does not know yet, listed first.
+///
+/// `Ok(None)` means there is nothing to point Codex at — no market models on
+/// record, or no codex binary to dump the native catalog from. Either way the
+/// market list is stamped as applied, so the drift check does not retry a
+/// 20-second dump on every poll; a Codex upgrade or a market change still does.
+pub fn write_unrestricted() -> Result<Option<PathBuf>> {
+    let market = read_list(&market_path());
+    let built = if market.is_empty() { None } else { unrestricted_entries(native_catalog(), &market) };
+    let Some((entries, extras)) = built else {
+        write_atomic(&applied_path(), &serde_json::to_string(&market)?)?;
+        return Ok(None);
+    };
+    let target = path();
+    write_atomic(&target, &serde_json::to_string_pretty(&json!({ "models": entries }))?)?;
+    // Each added slug *is* the market id, so the proxy has nothing to translate;
+    // the identity entries only replace whatever a selection left behind.
+    write_atomic(
+        &aliases_path(),
+        &serde_json::to_string_pretty(&Value::Object(
+            extras.iter().map(|m| (m.clone(), json!(m))).collect::<Map<_, _>>(),
+        ))?,
+    )?;
+    write_atomic(&version_path(), &installed_version())?;
+    write_atomic(&applied_path(), &serde_json::to_string(&market)?)?;
+    Ok(Some(target))
+}
+
+/// The "any model" entries and the market ids that had to be added. Natives
+/// keep everything but their priority, which moves down past the additions so
+/// the newest releases head the picker.
+fn unrestricted_entries(native: Option<Vec<Value>>, market: &[String]) -> Option<(Vec<Value>, Vec<String>)> {
+    let native = native?;
+    let template = template(&native)?.clone();
+    let extras: Vec<String> = market.iter()
+        .filter(|m| !native.iter().any(|n| slug_of(n) == m.as_str()))
+        .cloned().collect();
+    let shift = extras.len() as i64;
+    let mut entries: Vec<Value> = extras.iter().enumerate().map(|(i, model)| {
+        let mut e = template.clone();
+        if let Some(o) = e.as_object_mut() {
+            o.insert("slug".into(), json!(model));
+        }
+        carrier(e, model, i)
+    }).collect();
+    entries.extend(native.into_iter().map(|mut n| {
+        if let Some(p) = n.get("priority").and_then(Value::as_i64) {
+            n["priority"] = json!(p + shift);
+        }
+        n
+    }));
+    Some((entries, extras))
 }
 
 /// The market model a slug Codex asked for stands for, if it is one of ours.
@@ -214,6 +317,7 @@ pub fn remove() {
     let _ = std::fs::remove_file(path());
     let _ = std::fs::remove_file(aliases_path());
     let _ = std::fs::remove_file(version_path());
+    let _ = std::fs::remove_file(applied_path());
 }
 
 /// Does this config value point at the catalog we generate? Used by the
@@ -321,9 +425,24 @@ fn bundled_binaries(applications: &Path) -> Vec<PathBuf> {
 }
 
 /// A nonempty buy selection needs both the catalog pointer and its alias map.
+///
+/// An empty one ("any model") matches when a catalog of the user's own is
+/// configured (never ours to touch), or when the current market list has been
+/// applied: through our catalog, or — when there was nothing to add — with
+/// none at all.
 pub fn selection_matches(models: &[String], configured_path: Option<&str>) -> bool {
     if models.is_empty() {
-        return !configured_path.is_some_and(is_ours);
+        if configured_path.is_some_and(|p| !is_ours(p)) {
+            return true;
+        }
+        let ours = configured_path.is_some_and(is_ours);
+        let market = read_list(&market_path());
+        if market.is_empty() {
+            return !ours;
+        }
+        return applied_path().exists()
+            && read_list(&applied_path()) == market
+            && (ours || !path().exists());
     }
     if !configured_path.is_some_and(is_ours) {
         return false;

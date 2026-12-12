@@ -15,7 +15,7 @@ resolver = "2"
 members = ["protocol", "core", "daemon", "cli", "src-tauri", "cloak-host"]
 
 [workspace.package]
-version = "1.6.9"
+version = "1.7.0"
 edition = "2021"
 
 [workspace.dependencies]

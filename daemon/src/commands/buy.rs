@@ -321,7 +321,26 @@ fn warn_once(tool: &str, msg: String) {
     }
 }
 
+/// Hand the market's newest OpenAI text models to the Codex catalog, for
+/// "any model" mode (see `codex_catalog::write_unrestricted`). Reads only the
+/// cached buy catalog; a change surfaces as Codex drift on the next check.
+async fn sync_codex_market(store: &asale_client_core::store::LocalStore) {
+    let catalog: Vec<Value> = match store.get_setting(BUY_CATALOG_KEY).await {
+        Ok(cached) => cached.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        Err(_) => return,
+    };
+    // An empty cache means "not fetched yet", not "the market is empty".
+    if catalog.is_empty() { return; }
+    let models = latest_platform_models(&catalog, "openai");
+    if let Err(e) = tokio::task::spawn_blocking(move || crate::codex_catalog::set_market_models(&models))
+        .await.map_err(|e| anyhow::anyhow!(e)).and_then(|r| r)
+    {
+        warn_once("codex", format!("could not record market models: {e}"));
+    }
+}
+
 pub async fn reconcile_configs(state: &AppState) -> Vec<String> {
+    sync_codex_market(&state.store).await;
     // Seed before looking for a key so the picker has defaults even while
     // signed out. An enabled legacy empty profile must also be republished.
     let desktop_seeded = match ensure_desktop_models(&state.store).await {
@@ -692,6 +711,7 @@ pub async fn set_buy_tool(
         // re-applies its config, so the tool picks the new model up.
         let prev = state.store.buy_tool(&tool).await.map_err(err)?;
         let selected = prev.models.clone();
+        if tool == "codex" { sync_codex_market(&state.store).await; }
 
         let (t, b, k) = (tool.clone(), base.clone(), key);
         let backup = tokio::task::spawn_blocking(move || tool_config::apply(&t, &b, &k, &selected))

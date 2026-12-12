@@ -471,7 +471,7 @@ pub const CODEX_CLIENT_VERSION: &str = "0.153.4";
 /// An empty list is a real answer — "this account may not use this surface" —
 /// and not an error.
 pub async fn codex_servable_models(http: &reqwest::Client, token: &str, chatgpt_account_id: &str) -> anyhow::Result<Vec<String>> {
-    let version = crate::executor::codex_cli_version();
+    let version = crate::executor::codex_cli_version_fresh().await;
     // The catalog carries every model's full prompt and tool schema — about
     // 850 KB as identity, which through a slow proxy took ~90 s and was cut
     // off by the timeout mid-body ("200 OK: invalid JSON"), leaving the

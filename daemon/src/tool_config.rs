@@ -1117,7 +1117,8 @@ fn apply_codex(base_url: &str, token: &str, models: &[String]) -> Result<()> {
 
     // The buy selection: start on the first model, and offer the whole
     // selection in the picker. With no selection ("any model"), Codex keeps its
-    // own model and catalog — there is nothing specific to point it at.
+    // own model and native catalog, topped up with the market's newest releases
+    // that this Codex does not know yet (see `codex_catalog::write_unrestricted`).
     match models.first() {
         Some(model) => match crate::codex_catalog::write(models)? {
             // Our catalog publishes market models under native slugs, so what
@@ -1135,7 +1136,22 @@ fn apply_codex(base_url: &str, token: &str, models: &[String]) -> Result<()> {
                 doc[CODEX_MODEL] = toml_edit::value(model.as_str());
             }
         },
-        None => drop_our_catalog(&mut doc, true),
+        None => {
+            let theirs = doc
+                .get(CODEX_CATALOG)
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| !crate::codex_catalog::is_ours(p));
+            // A catalog of the user's own is theirs to keep up to date.
+            if !theirs {
+                // `model` is only ours when a selection put a carrier there; in
+                // "any model" mode it is whatever the user picked in Codex.
+                let was_selection = !crate::codex_catalog::unrestricted_applied();
+                drop_our_catalog(&mut doc, was_selection);
+                if let Some(path) = crate::codex_catalog::write_unrestricted()? {
+                    doc[CODEX_CATALOG] = toml_edit::value(path.to_string_lossy().as_ref());
+                }
+            }
+        }
     }
     write_atomic(config_path, &doc.to_string())?;
 
@@ -2859,6 +2875,68 @@ mod tests {
             let doc = read_raw(&paths[0]).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
             assert_eq!(doc[CODEX_MODEL].as_str(), Some("gpt-5-codex"), "'any model' keeps the user's own");
             assert!(doc.get(CODEX_CATALOG).is_none(), "and its own picker");
+            assert!(!crate::codex_catalog::path().exists());
+        });
+    }
+
+    #[test]
+    fn codex_without_a_selection_adds_market_models_this_codex_lacks() {
+        with_temp_home(|| {
+            codex_stub(&["gpt-5.2", "gpt-6.2-astra"]);
+            let paths = config_paths("codex");
+            std::fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
+            std::fs::write(&paths[0], "model = \"gpt-6.2-astra\"\n").unwrap();
+            crate::codex_catalog::set_market_models(&models(&["gpt-6.3-astra", "gpt-6.2-astra"])).unwrap();
+            assert!(!codex_models_match(&[]), "a market list not applied yet is drift");
+
+            apply("codex", "http://127.0.0.1:9787", "sk-asale-codex", &[]).unwrap();
+
+            let doc = read_raw(&paths[0]).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(doc[CODEX_MODEL].as_str(), Some("gpt-6.2-astra"), "the user's model stays");
+            assert!(doc[CODEX_CATALOG].as_str().is_some_and(crate::codex_catalog::is_ours));
+            let catalog: Value =
+                serde_json::from_str(&std::fs::read_to_string(crate::codex_catalog::path()).unwrap()).unwrap();
+            let entries = catalog["models"].as_array().unwrap();
+            let slugs: Vec<&str> = entries.iter().map(|e| e["slug"].as_str().unwrap()).collect();
+            assert_eq!(slugs, ["gpt-6.3-astra", "gpt-5.2", "gpt-6.2-astra"], "only the unknown one is added, first");
+            assert_eq!(entries[0]["visibility"], "list");
+            assert!(
+                entries.iter().skip(1).all(|e| e["visibility"] != "hide"),
+                "natives are left as Codex ships them"
+            );
+            assert_eq!(crate::codex_catalog::alias_for("gpt-6.3-astra").as_deref(), Some("gpt-6.3-astra"));
+            assert!(codex_models_match(&[]));
+
+            // A model the user picked from our catalog survives a market change.
+            std::fs::write(&paths[0], read_raw(&paths[0]).unwrap().replace("gpt-6.2-astra", "gpt-6.3-astra")).unwrap();
+            crate::codex_catalog::set_market_models(&models(&["gpt-6.4-astra"])).unwrap();
+            assert!(!codex_models_match(&[]), "a market change is drift");
+            apply("codex", "http://127.0.0.1:9787", "sk-asale-codex", &[]).unwrap();
+            let doc = read_raw(&paths[0]).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(doc[CODEX_MODEL].as_str(), Some("gpt-6.3-astra"));
+            assert!(codex_models_match(&[]));
+
+            // Switching to a selection replaces it; back to "any model" restores it.
+            apply("codex", "http://127.0.0.1:9787", "sk-asale-codex", &models(&["claude-opus-5"])).unwrap();
+            assert!(!codex_models_match(&[]));
+            apply("codex", "http://127.0.0.1:9787", "sk-asale-codex", &[]).unwrap();
+            assert!(codex_models_match(&[]));
+            assert!(crate::codex_catalog::alias_for("claude-opus-5").is_none(), "the selection's aliases are gone");
+        });
+    }
+
+    #[test]
+    fn codex_without_a_selection_keeps_a_users_own_catalog() {
+        with_temp_home(|| {
+            codex_stub(&["gpt-5.2"]);
+            let paths = config_paths("codex");
+            std::fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
+            std::fs::write(&paths[0], "model_catalog_json = \"/home/me/models.json\"\n").unwrap();
+            crate::codex_catalog::set_market_models(&models(&["gpt-6.3-astra"])).unwrap();
+            assert!(codex_models_match(&[]));
+            apply("codex", "http://127.0.0.1:9787", "sk-asale-codex", &[]).unwrap();
+            let doc = read_raw(&paths[0]).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(doc[CODEX_CATALOG].as_str(), Some("/home/me/models.json"));
             assert!(!crate::codex_catalog::path().exists());
         });
     }
