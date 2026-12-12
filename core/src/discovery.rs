@@ -448,7 +448,7 @@ impl ToolAdapter for CodexAdapter {
 /// user-agent the gateway builds from `spec(Provider::Codex)` — a test below
 /// holds the two together — because that constant is what an un-upgraded seller
 /// still sends, and what this one falls back to.
-pub const CODEX_CLIENT_VERSION: &str = "0.153.4";
+pub const CODEX_CLIENT_VERSION: &str = "0.175.0";
 
 /// The model slugs a ChatGPT account's Codex surface will actually serve.
 ///
@@ -472,6 +472,16 @@ pub const CODEX_CLIENT_VERSION: &str = "0.153.4";
 /// and not an error.
 pub async fn codex_servable_models(http: &reqwest::Client, token: &str, chatgpt_account_id: &str) -> anyhow::Result<Vec<String>> {
     let version = crate::executor::codex_cli_version();
+    codex_servable_models_for_version(http, token, chatgpt_account_id, &version).await
+}
+
+/// Let the publisher key its entitlement cache by the exact version sent.
+pub async fn codex_servable_models_for_version(
+    http: &reqwest::Client,
+    token: &str,
+    chatgpt_account_id: &str,
+    version: &str,
+) -> anyhow::Result<Vec<String>> {
     // The catalog carries every model's full prompt and tool schema — about
     // 850 KB as identity, which through a slow proxy took ~90 s and was cut
     // off by the timeout mid-body ("200 OK: invalid JSON"), leaving the
