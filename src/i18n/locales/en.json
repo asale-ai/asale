@@ -236,7 +236,7 @@
       "fail": {
         "transport": "Could not reach the platform",
         "gateway": "The market did not route to this device",
-        "unpinned": "Another seller answered — this proves nothing about your lane. Update the platform and try again.",
+        "unpinned": "Could not confirm that the selected subscription served this request. Check the transaction record.",
         "served": "Served, but the reply could not be read"
       },
       "tookSeconds": "{{s}}s round trip",

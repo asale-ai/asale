@@ -35,12 +35,20 @@ pub struct SalePrice {
     pub basis_points: i64,
     /// The documented open-market discount when the seller's floor exceeds this cap.
     pub open_cap_basis_points: i64,
+    /// Install-scoped subscription for a seller self-test. Older publishers
+    /// reject the bound signature if they cannot enforce this restriction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account: Option<String>,
     pub signature: String,
 }
 
 impl SalePrice {
     pub fn signed_message(&self, task_id: &str, exp: i64) -> String {
-        format!("asale:sale-price:v1|{task_id}|{exp}|{}|{}", self.basis_points, self.open_cap_basis_points)
+        let message = format!("asale:sale-price:v1|{task_id}|{exp}|{}|{}", self.basis_points, self.open_cap_basis_points);
+        match &self.target_account {
+            Some(fp) => format!("{message}|account:{fp}"),
+            None => message,
+        }
     }
 }
 

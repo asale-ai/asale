@@ -1648,6 +1648,11 @@ fn credential_mark(provider: &str, account_id: &str, upstream_base: &Option<Stri
     hex16(&h.finalize())
 }
 
+/// The identity shared by test routing and transaction attribution.
+pub(crate) fn account_fingerprint(provider: &str, account_id: &str) -> String {
+    credential_mark(provider, account_id, &None)
+}
+
 /// One lane's mark, over every account that contributes to it.
 ///
 /// A lane can be served by several accounts, and the question the gateway asks
@@ -1848,7 +1853,7 @@ impl TokenProvider for PoolTokens {
         match keychain::get(&picked.keychain_ref).ok().flatten() {
             Some(token) => Some(LeasedToken {
                 token,
-                account_fingerprint: credential_mark(provider, &picked.account_id, &None),
+                account_fingerprint: account_fingerprint(provider, &picked.account_id),
                 account_id: picked.account_id,
                 session_id: None,
                 upstream_account_id: picked.upstream_account_id,
@@ -2183,6 +2188,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         };
         let mut a = AccountRuntime::new(&tool.provider, &tool.account_id, &tool.keychain_ref)
             .with_models(sellable_models(&catalog, &tool.provider, entitled.as_deref()));
+        a.account_fingerprint = account_fingerprint(&tool.provider, &tool.account_id);
         a.antigravity_project = antigravity_project;
         a.upstream_account_id = store
             .get_setting(&upstream_acct_key(&tool.provider, &tool.account_id))

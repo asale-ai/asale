@@ -151,7 +151,11 @@ pub const H_CLIENT_VERSION: &str = "x-asale-client-version";
 /// to fail repeatedly until their reputation collapses. Owning both sides makes
 /// it a self-test and nothing else: the tokens come off the caller's own
 /// subscription window, which is exactly what they are trying to measure.
+/// Account-specific tests send `device|provider|account_fingerprint` as one
+/// target. Older gateways reject the separator instead of silently widening it.
 pub const H_TARGET_DEVICE: &str = "x-asale-target-device";
+/// Only returned when the publisher's task.account report confirms the pin.
+pub const H_ACCOUNT_CONFIRMED: &str = "x-asale-account-confirmed";
 
 /// Buy-side request header naming the tool the request came from.
 ///

@@ -403,6 +403,8 @@ pub enum Strategy {
 #[derive(Debug, Clone)]
 pub struct AccountRuntime {
     pub provider: String,
+    /// Same per-install identity reported in task.account.
+    pub account_fingerprint: String,
     pub account_id: String,
     /// Keychain reference for the access token (never the token itself).
     pub keychain_ref: String,
@@ -549,6 +551,7 @@ impl AccountRuntime {
     pub fn new(provider: &str, account_id: &str, keychain_ref: &str) -> AccountRuntime {
         AccountRuntime {
             provider: provider.to_string(),
+            account_fingerprint: String::new(),
             account_id: account_id.to_string(),
             keychain_ref: keychain_ref.to_string(),
             sell_proxy: crate::http::ProxyPref::default(),
@@ -1131,6 +1134,9 @@ impl AccountPool {
             let ok = match (model, sell_only) {
                 (Some(m), true) if price.is_some() => {
                     let price = price.unwrap();
+                    if price.target_account.as_ref().is_some_and(|fp| fp.is_empty() || fp != &a.account_fingerprint) {
+                        continue;
+                    }
                     let minimum = a.sell_min_ratio * 100;
                     let minimum = if price.open_cap_basis_points > 0 {
                         minimum.min(price.open_cap_basis_points)
@@ -1894,9 +1900,36 @@ mod tests {
     const LUNA: &str = "gpt-5.6-luna";
 
     #[test]
+    fn self_test_only_leases_the_selected_subscription() {
+        let mut other = banded("other", (5, 100));
+        other.account_fingerprint = "0000000000000001".into();
+        let mut selected = banded("selected", (40, 100));
+        selected.account_fingerprint = "0000000000000002".into();
+        selected.concurrency_max = 1;
+        let mut price = asale_protocol::payload::SalePrice {
+            basis_points: 3900, open_cap_basis_points: 0, signature: String::new(),
+            target_account: Some(selected.account_fingerprint.clone()),
+        };
+        let mut pool = AccountPool::new(Strategy::FillFirst);
+        pool.set_accounts(vec![other, selected]);
+        let pick = |p: &mut AccountPool, q: &_| p.pick_at_sale_price("claude", OPUS, None, 10, q);
+        assert!(pick(&mut pool, &price).is_none(), "below the selected floor");
+        price.basis_points = 4000;
+        assert_eq!(pick(&mut pool, &price).unwrap().account_id, "selected");
+        assert!(pick(&mut pool, &price).is_none(), "selected is busy");
+        pool.on_success("claude", "selected", OPUS, 0);
+        pool.pause_lane("claude", "selected", OPUS, PauseReason::Manual, 0);
+        assert!(pick(&mut pool, &price).is_none(), "selected is paused");
+        price.target_account = Some("0000000000000003".into());
+        assert!(pick(&mut pool, &price).is_none(), "account disappeared");
+        price.target_account = None;
+        assert_eq!(pick(&mut pool, &price).unwrap().account_id, "other");
+    }
+
+    #[test]
     fn signed_trade_price_selects_an_account_at_or_above_its_floor() {
         let price = |basis_points, open_cap_basis_points| asale_protocol::payload::SalePrice {
-            basis_points, open_cap_basis_points, signature: String::new(),
+            basis_points, open_cap_basis_points, target_account: None, signature: String::new(),
         };
         let mut pool = AccountPool::new(Strategy::RoundRobin);
         pool.set_accounts(vec![banded("certified", (40, 80))]);

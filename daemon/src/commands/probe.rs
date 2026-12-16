@@ -22,7 +22,8 @@
 //! The single difference is who serves it: the request carries
 //! [`H_TARGET_DEVICE`](asale_protocol::frame::H_TARGET_DEVICE), which the
 //! gateway honours only for a device on the caller's own account, so matching
-//! is narrowed to this machine instead of choosing across the market. It is
+//! is narrowed to this machine and provider. The signed quote pins the
+//! subscription fingerprint inside the local pool. The selection is
 //! narrowed and not exempted — a lane out of window, out of slots or cooling
 //! off is refused here exactly as it would be for a stranger, because a test
 //! that could pass where a buyer would fail is worse than no test.
@@ -43,7 +44,7 @@ use crate::state::AppState;
 use super::{R, now_secs};
 
 /// Send one small generation directly from this seller. The ordinary market
-/// self-test cannot route to a cooling lane and may select another account.
+/// self-test cannot route to a cooling lane.
 pub async fn check_antigravity_recovery(state: &AppState, account_id: String, model: String) -> R<Value> {
     use asale_client_core::{antigravity, http};
 
@@ -252,7 +253,7 @@ fn usage_of(wire: &str, v: &Value) -> (i64, i64) {
 }
 
 /// What a gateway response means for the test, decided from its status line and
-/// two headers before a byte of the body is read.
+/// the gateway response headers.
 ///
 /// A function of its own because "did this work" is the entire product here and
 /// it is *not* the status code. Two of these four outcomes wear a 200, and both
@@ -264,18 +265,22 @@ enum Verdict {
     Refused,
     /// A 200 the gateway meant as a refusal, rendered as an assistant turn.
     Notice,
-    /// A 200 that really is an answer — from somebody else's lane.
+    /// An answer without proof of the selected subscription.
     Unpinned,
-    /// A 200 from this device.
+    /// A 200 from the selected subscription.
     Served,
 }
 
-fn verdict(status: u16, notice: &str, served_self: bool) -> Verdict {
+fn confirmed(prov: &Value, provider: &str) -> bool {
+    prov["self"] == true && prov["account_confirmed"] == true && prov["upstream"] == provider
+}
+
+fn verdict(status: u16, notice: &str, confirmed: bool) -> Verdict {
     if !(200..300).contains(&status) {
         Verdict::Refused
     } else if !notice.trim().is_empty() {
         Verdict::Notice
-    } else if !served_self {
+    } else if !confirmed {
         Verdict::Unpinned
     } else {
         Verdict::Served
@@ -284,10 +289,7 @@ fn verdict(status: u16, notice: &str, served_self: bool) -> Verdict {
 
 /// Who the gateway says served this, straight off the response headers.
 ///
-/// Worth surfacing even on a success: `self` proves the pin was honoured, and
-/// `upstream` is what catches a lane serving from a different subscription than
-/// the row the button was pressed on — one device can hold several accounts of
-/// the same provider, and which one the pool leases is its own decision.
+/// A device-level self match alone cannot prove which subscription served.
 fn provenance(h: &reqwest::header::HeaderMap) -> Value {
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     json!({
@@ -295,6 +297,7 @@ fn provenance(h: &reqwest::header::HeaderMap) -> Value {
         "model": get("x-asale-model"),
         "task": get("x-asale-task"),
         "self": get("x-asale-self") == "1",
+        "account_confirmed": get(asale_protocol::frame::H_ACCOUNT_CONFIRMED) == "1",
     })
 }
 
@@ -390,13 +393,7 @@ async fn wait_until_declared(state: &AppState, provider: &str, model: &str) {
     }
 }
 
-/// Run one real purchase against this device's own lane.
-///
-/// `provider` and `account_id` name the row the button was pressed on; they are
-/// checked here and reported back, but they do not steer the request. Supply is
-/// declared per `(device, model)` and the seller-side pool picks the account
-/// when the task arrives, so the honest thing to do is say which account
-/// actually served (see [`provenance`]) rather than to promise one in advance.
+/// Run one real purchase against exactly the subscription selected on Sell.
 pub async fn test_supply(
     state: &AppState,
     provider: String,
@@ -458,8 +455,10 @@ pub async fn test_supply(
     let url = format!("{base}{}", wire.path.replace("{model}", &model));
     let body = body_for(wire.id, &model);
 
+    let fingerprint = crate::publisher::account_fingerprint(&provider, &account_id);
+    let target = format!("{}|{provider}|{fingerprint}", state.device_id());
     let started = Instant::now();
-    let resp = send(state, &url, &body, &key).await;
+    let resp = send(state, &url, &body, &key, &target).await;
     // A key the gateway does not know is not a verdict on this lane. It is the
     // same fault the proxy self-heals on every buy, and reporting it as "your
     // selling is broken" would send the user to look at their subscription.
@@ -467,7 +466,7 @@ pub async fn test_supply(
         Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
             super::buy::mint_consumer_key(state).await?;
             let key = state.asale_key.read().await.clone().unwrap_or(key);
-            send(state, &url, &body, &key).await
+            send(state, &url, &body, &key, &target).await
         }
         other => other,
     };
@@ -503,7 +502,7 @@ pub async fn test_supply(
         .to_string();
     let payload: Value = resp.json().await.unwrap_or(Value::Null);
 
-    match verdict(status.as_u16(), &notice, prov["self"].as_bool().unwrap_or(false)) {
+    match verdict(status.as_u16(), &notice, confirmed(&prov, &provider)) {
         // A status code the gateway meant as a refusal. Its envelope carries a
         // translation key and its values; the frontend renders them in the
         // user's own language, so they must not be flattened to the English
@@ -549,20 +548,8 @@ pub async fn test_supply(
                 "error": { "error": reply_text(wire.id, &payload) },
             }));
         }
-        // An answer, from somebody else's lane.
-        //
-        // A platform older than the pin ignores the header rather than
-        // rejecting it, and then this is an ordinary buy: matching picks
-        // whichever seller it likes, a stranger's lane serves it perfectly
-        // well, and the seller who pressed the button is told their selling
-        // works on the strength of a subscription that is not theirs. That is
-        // the one wrong answer this feature can give, and it is worse than any
-        // failure it could report.
         Verdict::Unpinned => {
-            tracing::warn!(
-                %model,
-                "the platform served this test from another seller — the target-device pin was not honoured"
-            );
+            tracing::warn!(%model, "the gateway did not confirm the selected subscription");
             return Ok(json!({
                 "ok": false,
                 "stage": "unpinned",
@@ -613,13 +600,14 @@ async fn send(
     url: &str,
     body: &Value,
     key: &str,
+    target: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req = asale_client_core::http::plain()
         .post(url)
         .timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
         .header("authorization", format!("Bearer {key}"))
         .header("content-type", "application/json")
-        .header(asale_protocol::frame::H_TARGET_DEVICE, state.device_id());
+        .header(asale_protocol::frame::H_TARGET_DEVICE, target);
     if let Some(lang) = state.store.get_setting("language").await.ok().flatten() {
         if !lang.trim().is_empty() {
             req = req.header("accept-language", lang);
@@ -853,6 +841,17 @@ mod tests {
         assert_eq!(envelope["error"], "no supply for model claude-fable-5");
         assert_eq!(envelope["key"], "errors.market.noSupply");
         assert_eq!(envelope["params"]["model"], "claude-fable-5");
+    }
+
+    #[test]
+    fn a_self_match_without_the_selected_subscription_is_not_a_pass() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-asale-self", "1".parse().unwrap());
+        headers.insert("x-asale-upstream", "claude".parse().unwrap());
+        assert!(!confirmed(&provenance(&headers), "claude"));
+        headers.insert(asale_protocol::frame::H_ACCOUNT_CONFIRMED, "1".parse().unwrap());
+        assert!(confirmed(&provenance(&headers), "claude"));
+        assert!(!confirmed(&provenance(&headers), "codex"));
     }
 
     #[test]

@@ -494,7 +494,7 @@ async fn lease_for_task(
         }
         // Nothing to wait for: no account on this device can serve this lane at
         // all, which is a fact about the lane and is reported as one.
-        if !tokens.saturated(provider, model) {
+        if price.is_some_and(|p| p.target_account.is_some()) || !tokens.saturated(provider, model) {
             return Err(LeaseFailure::NoAccount);
         }
         // Every slot stayed busy for the whole wait: a healthy lane that is
@@ -662,7 +662,8 @@ pub async fn execute(
         else if url.contains(":generateContent") || url.contains(":streamGenerateContent") { Wire::Gemini }
         else { Wire::Openai }
     };
-    let mut failovers_left = if recovery { 0 } else { protocol::MAX_TASK_ACCOUNT_REPORTS - 1 };
+    let target_account = req.sale_price.as_ref().and_then(|p| p.target_account.as_deref());
+    let mut failovers_left = if recovery || target_account.is_some() { 0 } else { protocol::MAX_TASK_ACCOUNT_REPORTS - 1 };
     // C1: the bearer only ever goes to the vendor's own host, over TLS.
     if provider != "custom" && !upstream_url_allowed(&provider, &req.upstream.url) {
         tracing::warn!(task = %task_id, provider = %provider, url = %req.upstream.url, "refusing relayed request: upstream host is not this provider's");
@@ -703,7 +704,9 @@ pub async fn execute(
                 match held.take() {
                     Some(f) => f.report(out, records, &task_id, &provider, &model).await,
                     None => {
-                        if req.sale_price.is_some() {
+                        if target_account.is_some() {
+                            send_error(out, &task_id, protocol::codes::LANE_BUSY, "selected subscription unavailable at the quoted price", false);
+                        } else if req.sale_price.is_some() {
                             send_error(out, &task_id, protocol::codes::LANE_BUSY, "no local account offers this model at the quoted price", true);
                         } else {
                             send_error(out, &task_id, "TOKEN_EXPIRED", "no local token for provider", true);
@@ -732,6 +735,12 @@ pub async fn execute(
                 return;
             }
         };
+        // A TokenProvider that ignored the pin must never send the wrong bearer.
+        if target_account.is_some_and(|fp| fp.is_empty() || fp != lease.account_fingerprint) {
+            tokens.report(&provider, &lease.account_id, &model, TaskOutcome::Success { tokens_used: 0 });
+            send_error(out, &task_id, protocol::codes::LANE_BUSY, "selected subscription unavailable", false);
+            return;
+        }
         if !recovery && !lease.account_fingerprint.is_empty() {
             let _ = out.send(Envelope::with_id(
                 &task_id,
@@ -3136,6 +3145,14 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         }
     }
     impl TokenProvider for TwoAccounts {
+        fn acquire_priced(&self, provider: &str, model: &str, price: Option<&asale_protocol::payload::SalePrice>) -> Option<LeasedToken> {
+            let mut lease = self.acquire(provider, model)?;
+            if price.is_some() {
+                lease.account_fingerprint = if lease.account_id == "acc-broke" { "0000000000000001" } else { "0000000000000002" }.into();
+            }
+            Some(lease)
+        }
+
         fn token_for(&self, _p: &str) -> Option<String> {
             Some("k".into())
         }
@@ -3170,6 +3187,33 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             }
         });
         format!("http://127.0.0.1:{port}/")
+    }
+
+    #[tokio::test]
+    async fn a_pinned_self_test_stops_on_the_selected_accounts_error() {
+        use ed25519_dalek::Signer;
+        let url = spawn_http_seq(vec![
+            "HTTP/1.1 402 Payment Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]).await;
+        let mut request = req(&url, "claude", 0);
+        let mut price = asale_protocol::payload::SalePrice {
+            basis_points: 1500, open_cap_basis_points: 0, signature: String::new(),
+            target_account: Some("0000000000000001".into()),
+        };
+        let message = price.signed_message(&request.task_id, request.exp);
+        price.signature = B64.encode(test_gateway_key().sign(message.as_bytes()).to_bytes());
+        request.sale_price = Some(price.clone());
+        price.target_account = None;
+        assert!(!test_verifier().verify_sale_price(&request.task_id, request.exp, &price));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tok = TwoAccounts { failed: Default::default() };
+        execute(&crate::http::plain(), &tok, request, &tx, None, &test_verifier(), never_canceled()).await;
+        let frames = drain(&mut rx);
+        assert_eq!(frames[0].msg_type, protocol::T_TASK_ACCOUNT);
+        assert_eq!(frames[0].payload["account_name"], "acc-broke");
+        assert_eq!(frames.last().unwrap().msg_type, protocol::T_ERROR);
+        assert_eq!(tok.failed.lock().unwrap().as_slice(), ["acc-broke"]);
     }
 
     /// A device selling one model through several accounts is a *single* lane
