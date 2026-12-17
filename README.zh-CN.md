@@ -15,7 +15,7 @@
 
 [English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-[官网](https://asale.ai) · [模型市场](https://asale.ai/zh/market) ·
+[官网](https://asale.ai) · [模型市场](https://asale.ai/zh/market) · [博客](https://asale.ai/zh/blog) ·
 [全球分布](https://asale.ai/zh/distribution) · [钱包](https://asale.ai/zh/wallet) ·
 [**⬇ 下载客户端**](#下载与安装)
 

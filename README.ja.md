@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · **日本語**
 
-[公式サイト](https://asale.ai) · [マーケット](https://asale.ai/ja/market) ·
+[公式サイト](https://asale.ai) · [マーケット](https://asale.ai/ja/market) · [ブログ](https://asale.ai/ja/blog) ·
 [世界分布](https://asale.ai/ja/distribution) · [ウォレット](https://asale.ai/ja/wallet) ·
 [**⬇ クライアントをダウンロード**](#ダウンロードとインストール)
 

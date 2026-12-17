@@ -18,7 +18,7 @@ Turn idle quota into income; when you hit a limit, someone else takes over.
 
 **English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-[Website](https://asale.ai) · [Market](https://asale.ai/en/market) ·
+[Website](https://asale.ai) · [Market](https://asale.ai/en/market) · [Blog](https://asale.ai/en/blog) ·
 [Global map](https://asale.ai/en/distribution) · [Wallet](https://asale.ai/en/wallet) ·
 [**⬇ Download the client**](#download--install)
 
