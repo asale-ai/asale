@@ -224,7 +224,9 @@ async fn claude_desktop_defaults_populate_and_repair_an_empty_profile() {
 
     // Simulate an older install with buying enabled but no selected models.
     state.store.set_buy_tool("claude-desktop", None, Some(&[]), None, None).await.unwrap();
-    tool_config::apply("claude-desktop", "unused", "sk-asale-test", &[]).unwrap();
+    let mut empty_profile = profile.clone();
+    empty_profile.as_object_mut().unwrap().remove("inferenceModels");
+    std::fs::write(profile_path, empty_profile.to_string()).unwrap();
     assert!(!tool_config::claude_desktop_models_match(&before.models));
     let listed = commands::buy_tools(&state).await.unwrap();
     assert!(listed["repaired"].as_array().unwrap().contains(&serde_json::json!("claude-desktop")));
@@ -279,6 +281,20 @@ async fn claude_desktop_defaults_populate_and_repair_an_empty_profile() {
     assert!(state.store.buy_tool("claude-desktop").await.unwrap().models.is_empty());
     let listed = commands::buy_tools(&state).await.unwrap();
     assert!(listed["repaired"].as_array().unwrap().is_empty(), "manual clear stays cleared");
+    assert!(tool_config::claude_desktop_models_match(&upgraded.models));
+    // Also repair the invalid profile left behind by a manual clear on older builds.
+    std::fs::write(profile_path, empty_profile.to_string()).unwrap();
+    assert_eq!(commands::reconcile_configs(&state).await, ["claude-desktop"]);
+    assert!(tool_config::claude_desktop_models_match(&upgraded.models));
+    commands::refresh_buy_tool_keys(&state, "sk-asale-rotated").await.unwrap();
+    assert!(tool_config::claude_desktop_models_match(&upgraded.models));
+    cache_claude_catalog(&state.store, &catalog).await;
+    assert_eq!(commands::reconcile_configs(&state).await, ["claude-desktop"]);
+    assert!(tool_config::claude_desktop_models_match(&before.models));
+    let cleared = state.store.buy_tool("claude-desktop").await.unwrap();
+    assert!(cleared.models.is_empty());
+    assert_eq!(cleared.backup_json, before.backup_json);
+    assert_eq!(cleared.since_ts, before.since_ts);
     commands::set_buy_tool(&state, "claude-desktop".into(), false, None).await.unwrap();
 }
 

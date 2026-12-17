@@ -175,6 +175,16 @@ async fn buy_gate(st: &ProxyState, tool: Option<&str>, model: &str) -> BuyDecisi
     // `tool_config::CLAUDE_DESKTOP_ROLES`). Resolve the slot it asked for back
     // to the model that was bought.
     if tool == "claude-desktop" {
+        // Unrestricted mode resolves only the versionless menu roles. Leave
+        // explicit model ids alone, including older Claude releases.
+        if allowed.is_empty() {
+            if !crate::tool_config::CLAUDE_DESKTOP_ROLES.contains(&model) {
+                return BuyDecision::Pass;
+            }
+            let slots = crate::commands::config_models(&st.store, tool, allowed).await;
+            return crate::tool_config::claude_desktop_alias(model, &slots)
+                .map(BuyDecision::Substitute).unwrap_or(BuyDecision::Pass);
+        }
         if let Some(bought) = crate::tool_config::claude_desktop_alias(model, &allowed) {
             return BuyDecision::Substitute(bought);
         }
@@ -202,10 +212,10 @@ async fn buy_gate(st: &ProxyState, tool: Option<&str>, model: &str) -> BuyDecisi
 /// selection: one role slot per selected model, labelled with the real name.
 ///
 /// Anthropic's own `/v1/models` shape, because that is the dialect the app
-/// speaks to a gateway. With nothing selected the list is empty — which is the
-/// honest answer, and the Buy page asks for a selection for this very reason.
+/// speaks to a gateway. Discovery must agree with the profile even on a clear.
 async fn claude_desktop_models(st: &ProxyState) -> Response {
-    let models = crate::commands::buy_models(&st.store, "claude-desktop").await;
+    let selected = crate::commands::buy_models(&st.store, "claude-desktop").await;
+    let models = crate::commands::config_models(&st.store, "claude-desktop", selected).await;
     let data: Vec<serde_json::Value> = models
         .iter()
         .zip(crate::tool_config::CLAUDE_DESKTOP_ROLES)
@@ -1612,6 +1622,29 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
         assert_eq!(captured_body(rx.await.unwrap())["model"], "kimi-k2-thinking");
+    }
+
+    #[tokio::test]
+    async fn unrestricted_desktop_routes_menu_roles_without_restricting_explicit_ids() {
+        let st = state(Some("sk-asale-test")).await;
+        let tool = Some("claude-desktop");
+        st.store.set_setting("claude_desktop_catalog_ids",
+            r#"["claude-opus-6","claude-haiku-5","claude-haiku-6","claude-fable-5"]"#,
+        ).await.unwrap();
+        let response = claude_desktop_models(&st).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let menu: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Missing Sonnet must not cause Haiku title requests to buy Fable.
+        let expected = ["claude-sonnet", "claude-opus-6", "claude-haiku-6", "claude-fable-5"];
+        assert_eq!(menu["data"].as_array().unwrap().len(), expected.len());
+        for (i, role) in crate::tool_config::CLAUDE_DESKTOP_ROLES.iter().enumerate() {
+            assert_eq!(menu["data"][i]["id"], *role);
+            assert_eq!(menu["data"][i]["display_name"], expected[i]);
+            assert!(matches!(buy_gate(&st, tool, role).await, BuyDecision::Substitute(id) if id == expected[i]));
+        }
+        for model in ["claude-opus-4-8", "claude-haiku-5", "gpt-6.3-astra"] {
+            assert!(matches!(buy_gate(&st, tool, model).await, BuyDecision::Pass));
+        }
     }
 
     #[tokio::test]

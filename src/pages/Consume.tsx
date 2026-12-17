@@ -580,18 +580,12 @@ export function Consume() {
                           <IconAlert /><span>{t("consume.dshNeedsModel")}</span>
                         </div>
                       )}
-                      {/* The desktop app rejects other vendors’ model ids, so
-                          asale publishes four versionless role slots. This
-                          caps the menu at four, and makes an empty
-                          selection an empty model menu. */}
                       {tool.id === "claude-desktop" && (
-                        <div
-                          className={`callout ${tool.models.length === 0 ? "warn" : "info"} compact card-foot`}
-                        >
+                        <div className="callout info compact card-foot">
                           <IconAlert />
                           <span>
                             {tool.models.length === 0
-                              ? t("consume.desktopNeedsModel")
+                              ? t("consume.desktopDefaultModels")
                               : t("consume.desktopRoleSlots", {
                                   n: Math.min(tool.models.length, 4),
                                 })}

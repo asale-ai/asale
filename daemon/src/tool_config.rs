@@ -708,15 +708,20 @@ pub fn codex_models_match(models: &[String]) -> bool {
     crate::codex_catalog::selection_matches(models, configured)
 }
 
+/// Direct callers without a cached catalog can still publish native roles.
+fn desktop_menu(models: &[String]) -> Value {
+    let count = if models.is_empty() { CLAUDE_DESKTOP_ROLES.len() } else { models.len() };
+    Value::Array(CLAUDE_DESKTOP_ROLES.iter().take(count).enumerate().map(|(i, role)| {
+        let label = models.get(i).map(String::as_str).unwrap_or(role);
+        serde_json::json!({"name": role, "labelOverride": label})
+    }).collect())
+}
+
 /// A catalog update can change automatic defaults while the endpoint and
 /// deployment mode stay the same. Republish the menu when its slots differ.
 pub fn claude_desktop_models_match(models: &[String]) -> bool {
-    let expected: Vec<Value> = models.iter().zip(CLAUDE_DESKTOP_ROLES)
-        .map(|(model, role)| serde_json::json!({"name": role, "labelOverride": model}))
-        .collect();
     let profile = read_json(&config_paths("claude-desktop")[3]);
-    (models.is_empty() && profile.get("inferenceModels").is_none())
-        || profile.get("inferenceModels") == Some(&Value::Array(expected))
+    profile.get("inferenceModels") == Some(&desktop_menu(models))
 }
 
 /// Configs written before the provider carried its own bearer 401 on Codex
@@ -994,23 +999,7 @@ fn apply_claude_desktop(token: &str, models: &[String]) -> Result<()> {
     // silently stopped working. Switching back is this switch's job, and
     // turning it off restores the chooser with everything else.
     profile.insert("disableDeploymentModeChooser".into(), Value::Bool(true));
-    // The bought models, published under the slots the app will accept and
-    // labelled with what they really are. An empty selection publishes none —
-    // there is no id the app would take that means "any model the market
-    // offers" (the Buy page says so).
-    let published: Vec<Value> = models
-        .iter()
-        .zip(CLAUDE_DESKTOP_ROLES)
-        .map(|(model, role)| {
-            let mut item = Map::new();
-            item.insert("name".into(), Value::String((*role).to_string()));
-            item.insert("labelOverride".into(), Value::String(model.clone()));
-            Value::Object(item)
-        })
-        .collect();
-    if !published.is_empty() {
-        profile.insert("inferenceModels".into(), Value::Array(published));
-    }
+    profile.insert("inferenceModels".into(), desktop_menu(models));
 
     // The two mode files and the index belong to the app, not to us: they carry
     // its own settings and anybody else's profiles. A file we cannot parse is

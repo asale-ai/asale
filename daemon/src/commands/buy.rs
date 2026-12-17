@@ -150,8 +150,7 @@ fn latest_platform_models(catalog: &[Value], provider: &str) -> Vec<String> {
     picked.into_iter().map(|(_, (id, _))| id.to_string()).collect()
 }
 
-async fn ensure_tool_models(store: &asale_client_core::store::LocalStore, tool: &str) -> R<bool> {
-    if !uses_default_models(store, tool).await? { return Ok(false); }
+async fn catalog_defaults(store: &asale_client_core::store::LocalStore, tool: &str) -> R<Vec<String>> {
     let catalog: Vec<Value> = store.get_setting(BUY_CATALOG_KEY).await.map_err(err)?
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut defaults = latest_platform_models(&catalog, default_platform(tool));
@@ -161,6 +160,27 @@ async fn ensure_tool_models(store: &asale_client_core::store::LocalStore, tool: 
             .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         defaults = latest_desktop_models(&ids);
     }
+    Ok(defaults)
+}
+
+/// A manual clear removes the buy restriction, but Desktop still requires a
+/// menu. Never shift another family into a missing slot on a partial catalog.
+/// These defaults are for publication and routing only, not the stored selection.
+pub(crate) async fn config_models(
+    store: &asale_client_core::store::LocalStore, tool: &str, selected: Vec<String>,
+) -> Vec<String> {
+    if tool != "claude-desktop" || !selected.is_empty() { return selected; }
+    let defaults = catalog_defaults(store, tool).await.unwrap_or_default();
+    tool_config::CLAUDE_DESKTOP_ROLES.iter().map(|role| {
+        let family = role.trim_start_matches("claude-");
+        defaults.iter().find(|id| desktop_model_version(id, family).is_some())
+            .cloned().unwrap_or_else(|| (*role).to_string())
+    }).collect()
+}
+
+async fn ensure_tool_models(store: &asale_client_core::store::LocalStore, tool: &str) -> R<bool> {
+    if !uses_default_models(store, tool).await? { return Ok(false); }
+    let defaults = catalog_defaults(store, tool).await?;
     let buy = store.buy_tool(tool).await.map_err(err)?;
     if defaults.is_empty() || (tool == "claude-desktop" && defaults.len() != DESKTOP_FAMILIES.len())
         || defaults == buy.models { return Ok(false); }
@@ -370,7 +390,8 @@ pub async fn reconcile_configs(state: &AppState) -> Vec<String> {
             buy = updated;
         }
         let t = tool.to_string();
-        let selected = buy.models.clone();
+        let models = config_models(&state.store, tool, buy.models).await;
+        let selected = models.clone();
         let drifted =
             tokio::task::spawn_blocking(move || {
                 tool_config::needs_reapply(&t)
@@ -380,7 +401,7 @@ pub async fn reconcile_configs(state: &AppState) -> Vec<String> {
         if !drifted && !defaults_changed && !(*tool == "claude-desktop" && desktop_seeded) {
             continue;
         }
-        let (t, b, k, models) = (tool.to_string(), base.clone(), key.clone(), buy.models.clone());
+        let (t, b, k) = (tool.to_string(), base.clone(), key.clone());
         // The snapshot `apply` returns is of asale's own writing (or of whoever
         // took the file over) — dropped on purpose, see `refresh_buy_tool_keys`.
         match tokio::task::spawn_blocking(move || tool_config::apply(&t, &b, &k, &models)).await {
@@ -715,7 +736,7 @@ pub async fn set_buy_tool(
         // Editing the model selection of a tool that is already buying
         // re-applies its config, so the tool picks the new model up.
         let prev = state.store.buy_tool(&tool).await.map_err(err)?;
-        let selected = prev.models.clone();
+        let selected = config_models(&state.store, &tool, prev.models.clone()).await;
         if tool == "codex" { sync_codex_market(&state.store).await; }
 
         let (t, b, k) = (tool.clone(), base.clone(), key);
@@ -848,7 +869,8 @@ pub async fn refresh_buy_tool_keys(state: &AppState, key: &str) -> R<Vec<String>
         if !buy.enabled {
             continue;
         }
-        let (t, b, k, models) = (tool.to_string(), base.clone(), key.to_string(), buy.models.clone());
+        let models = config_models(&state.store, tool, buy.models).await;
+        let (t, b, k) = (tool.to_string(), base.clone(), key.to_string());
         // `apply` returns a snapshot of what it overwrote, which here is
         // asale's own writing — dropped on purpose. The backup a restore must
         // use is the one taken when the switch went on.
