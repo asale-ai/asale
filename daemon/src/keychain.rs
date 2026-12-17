@@ -142,6 +142,31 @@ pub fn set(account: &str, secret: &str) -> Result<()> {
     write_map(&map)
 }
 
+/// Commit both halves of a login in a single encrypted-file replacement.
+/// A late refresh cannot overwrite a newer login or resurrect a removed one.
+pub(crate) fn replace_login(
+    provider: &str,
+    account: &str,
+    expected_refresh: Option<&str>,
+    access: &str,
+    refresh: Option<&str>,
+) -> Result<bool> {
+    let _g = lock();
+    let mut map = read_map()?;
+    let reference = refresh_ref(provider, account);
+    if expected_refresh.is_some() && map.get(&reference).map(String::as_str) != expected_refresh {
+        return Ok(false);
+    }
+    map.insert(token_ref(provider, account), access.to_owned());
+    if let Some(value) = refresh {
+        map.insert(reference, value.to_owned());
+    } else {
+        map.remove(&reference);
+    }
+    write_map(&map)?;
+    Ok(true)
+}
+
 /// Read a secret; returns None if absent.
 pub fn get(account: &str) -> Result<Option<String>> {
     let _g = lock();

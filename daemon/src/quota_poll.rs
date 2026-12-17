@@ -280,16 +280,19 @@ pub fn spawn_quota_loop(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
         let mut last_probe: std::collections::HashMap<String, i64> = Default::default();
         loop {
             let now = crate::commands::now_secs();
-            let tools = state.store.list_tools().await.unwrap_or_default();
+            let mut tools = state.store.list_tools().await.unwrap_or_default();
             // Which plan each account is on, before how much of it is left: the
             // plan picks the cap the utilisation is applied to, so reading them
             // the other way round would gate a whole sweep on a stale one.
             //
-            // Every connected account, not only the selling ones — the Limits
-            // page sizes a switched-off subscription too, and this is a free
-            // endpoint asked twice a day.
+            // Keep disabled and expired Claude accounts offline for all polls.
+            for tool in &mut tools {
+                if !crate::claude_refresh::may_poll(&state.store, tool, now).await {
+                    tool.sell_enabled = false;
+                }
+            }
             let mut replan = false;
-            for tool in tools.iter().filter(|t| asale_protocol::ids::is_claude_family(&t.provider)) {
+            for tool in tools.iter().filter(|t| t.sell_enabled && asale_protocol::ids::is_claude_family(&t.provider)) {
                 replan |= refresh_plan(&state, tool, now).await;
                 replan |= refresh_credits(&state, tool, now).await;
             }

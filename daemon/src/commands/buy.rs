@@ -407,8 +407,8 @@ pub async fn buy_tools(state: &AppState) -> R<Value> {
     // Repair before reporting, so a drifted config is fixed by the time the
     // page paints instead of being reported to the user as their problem.
     let repaired = reconcile_configs(state).await;
-    // One scan for all three tools — each hits the filesystem/keychain.
-    let discovered = tokio::task::spawn_blocking(cli_scan::scan).await.map_err(err)?;
+    // Claude Code's account metadata lives separately from the login secrets.
+    let discovered = tokio::task::spawn_blocking(cli_scan::background_scan).await.map_err(err)?;
 
     let mut out = Vec::new();
     for tool in tool_config::TOOLS {
@@ -432,10 +432,11 @@ pub async fn buy_tools(state: &AppState) -> R<Value> {
 
         // The account this CLI is locally signed in as (identity only — the buy
         // side never imports or uses these credentials).
-        let account = discovered
-            .iter()
-            .find(|d| d.provider == *tool)
-            .and_then(|d| d.account_hint.clone());
+        let account = if *tool == "claude" {
+            tokio::task::spawn_blocking(cli_scan::claude_local_account).await.map_err(err)?
+        } else {
+            discovered.iter().find(|d| d.provider == *tool).and_then(|d| d.account_hint.clone())
+        };
         let plan = discovered.iter().find(|d| d.provider == *tool).and_then(|d| d.plan.clone());
 
         // One row per tool now, so the switch, the model list and the "buying
@@ -619,6 +620,10 @@ fn opener(path: &std::path::Path) -> std::process::Command {
 fn settle_after_buying_stopped(state: &std::sync::Arc<AppState>, tool: String) {
     let st = state.clone();
     tokio::spawn(async move {
+        if asale_protocol::ids::is_claude_family(&tool) {
+            super::sell::accounts_changed(&st).await;
+            return;
+        }
         // A successful import re-derives all of it itself; only its failure
         // path — a tool with no local login — still needs the sweep.
         match super::accounts::import_from_cli(&st, tool.clone()).await {

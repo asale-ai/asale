@@ -136,9 +136,21 @@ fn sources(provider: &str) -> Vec<(String, Option<String>, Parser)> {
 
 /// Scan all known CLIs; returns every parseable source (does not import).
 pub fn scan() -> Vec<DiscoveredCred> {
+    scan_sources(true)
+}
+
+/// Only an explicit user scan may open Claude Code's credential stores.
+pub(crate) fn background_scan() -> Vec<DiscoveredCred> {
+    scan_sources(false)
+}
+
+fn scan_sources(include_claude: bool) -> Vec<DiscoveredCred> {
     let now = now_secs();
     let mut found = Vec::new();
     for provider in crate::tool_config::TOOLS {
+        if !include_claude && asale_protocol::ids::is_claude_family(provider) {
+            continue;
+        }
         for s in load_all(provider) {
             found.push(DiscoveredCred {
                 provider: provider.to_string(),

@@ -1416,6 +1416,9 @@ async fn vendor_account_observations(store: &LocalStore, tool: &asale_client_cor
     if !asale_protocol::ids::is_claude_family(provider) && !matches!(provider, "antigravity" | "gemini") {
         return evidence;
     }
+    if !crate::claude_refresh::may_poll(store, tool, now_secs()).await {
+        return evidence;
+    }
     let Ok(Some(token)) = keychain::get(&keychain::token_ref(provider, account)) else { return evidence };
     if asale_protocol::ids::is_claude_family(provider) {
         let client = http::for_subscription(&tool.sell_proxy);
@@ -2204,7 +2207,13 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
             (true, true) => gate.as_ref().and_then(|(g, _)| g.account_resume_at(0)).filter(|t| *t > 0),
             (true, false) => Some(crate::commands::day_start_ts() + 86_400),
         };
-        a.expires_at = expires_at;
+        // Reuse the pool's expired status to prevent dispatch and show the
+        // existing reconnect prompt, even before the old access token expires.
+        a.expires_at = if crate::claude_refresh::blocked(store, tool).await.unwrap_or(true) {
+            Some(0)
+        } else {
+            expires_at
+        };
         a.sell_enabled = tool.provider != "gemini" && tool.sell_enabled;
         a.sell_proxy = tool.sell_proxy.clone();
         a.origin = tool.origin.clone();
@@ -2660,6 +2669,10 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
     let now = now_secs();
     for tool in tools {
         if !asale_protocol::PROVIDERS.iter().any(|p|p.id==tool.provider&&p.offered_by_default){continue;}
+        let claude = asale_protocol::ids::is_claude_family(&tool.provider);
+        if claude && !crate::claude_refresh::eligible(&tool) {
+            continue;
+        }
         let adapter = match adapter_for(&tool.provider) {
             Some(a) => a,
             None => continue,
@@ -2675,13 +2688,20 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
             Some(r) if !r.is_empty() => r,
             _ => continue,
         };
-        let refreshed = adapter.refresh_account(&refresh_token, &tool.sell_proxy).await;
+        let refreshed = if claude {
+            match crate::claude_refresh::refresh(store, &tool, adapter.as_ref(), &refresh_token, now).await? {
+                Some(t) => Ok(t),
+                None => continue,
+            }
+        } else {
+            adapter.refresh_account(&refresh_token, &tool.sell_proxy).await
+        };
         match refreshed {
             Ok(t) => {
-                persist_refresh(store, &tool.provider, &tool.account_id, &t).await?;
-                // `refresh_token` is the one this account held *before* the
-                // refresh — the proof the file still belongs to this login.
-                write_back_shared_credential(&tool, &t, &refresh_token, now).await;
+                if !claude {
+                    persist_refresh(store, &tool.provider, &tool.account_id, &t).await?;
+                    write_back_shared_credential(&tool, &t, &refresh_token, now).await;
+                }
                 // The vendor just handed us a working token for this account,
                 // which is a direct answer to whatever `auth` pause the old one
                 // earned. Cleared on disk before the pool, because the rebuild
@@ -2742,12 +2762,7 @@ async fn refresh_due_tokens(store: &LocalStore, pool: &Arc<StdMutex<AccountPool>
 
 /// Put a refreshed token back into the CLI files an imported account came from.
 ///
-/// An `origin = "import"` account is the locally installed CLI's own login, and
-/// both Anthropic and OpenAI rotate the refresh token on redemption: the copy in
-/// `~/.claude/.credentials.json` dies the instant asale refreshes. Storing the
-/// replacement only in asale's own keychain therefore logs the user out of their
-/// own Claude Code some hours after they start the app, with nothing connecting
-/// the two events — so the new token goes back where the CLI reads it.
+/// Claude Code owns its own refresh token. Its stores are never written here.
 ///
 /// Best-effort by design: every failure here leaves asale itself working (it has
 /// the token) and is reported rather than propagated, because a credential file
@@ -2762,7 +2777,7 @@ async fn write_back_shared_credential(
     old_refresh: &str,
     now: i64,
 ) {
-    if tool.origin.as_deref() != Some("import") {
+    if asale_protocol::ids::is_claude_family(&tool.provider) || tool.origin.as_deref() != Some("import") {
         return;
     }
     // `sources` lists every store this one account was found in; a

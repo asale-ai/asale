@@ -169,6 +169,56 @@ pub trait ToolAdapter: Send + Sync {
     fn upstream(&self) -> UpstreamSpec;
 }
 
+/// A refresh token may have been consumed even if the reply was lost. Only
+/// explicit transient HTTP failures qualify for a bounded retry.
+#[derive(Debug)]
+pub enum ClaudeRefreshError {
+    AccountOnHold,
+    Rejected,
+    Retryable { retry_after: u64 },
+    Unknown,
+}
+
+impl std::fmt::Display for ClaudeRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AccountOnHold => "Claude account restricted, review the account with Anthropic",
+            Self::Rejected => "Claude rejected the refresh token, sign in again",
+            Self::Retryable { .. } => "Claude refresh temporarily unavailable",
+            Self::Unknown => "Claude refresh outcome unknown, sign in again",
+        })
+    }
+}
+
+impl std::error::Error for ClaudeRefreshError {}
+
+fn claude_refresh_error(status: u16, body: &serde_json::Value, retry_after: u64) -> ClaudeRefreshError {
+    let error = &body["error"];
+    // A hold needs a structured, provider-specific signal. Never infer it
+    // from a generic authentication failure or free-form security notice.
+    if status == 400 && error.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("invalid_grant")) {
+        let hold = body["error_description"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("account_on_hold"));
+        let restricted = body["error_uri"].as_str().and_then(|s| reqwest::Url::parse(s.trim()).ok()).is_some_and(|url| {
+            url.scheme() == "https" && url.host_str() == Some("claude.ai") && url.port().is_none()
+                && url.username().is_empty() && url.password().is_none()
+                && url.path_segments().and_then(|mut parts| parts.next()).is_some_and(|s| s.eq_ignore_ascii_case("restricted"))
+        });
+        if hold || restricted {
+            return ClaudeRefreshError::AccountOnHold;
+        }
+    }
+    let rejected = [error.as_str(), error["type"].as_str(), error["code"].as_str(), body["code"].as_str()]
+        .into_iter().flatten().any(|code| matches!(code, "invalid_grant" | "invalid_client" | "token_revoked"
+            | "refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated" | "account_on_hold"));
+    if rejected || status == 401 {
+        ClaudeRefreshError::Rejected
+    } else if status == 429 || (500..600).contains(&status) {
+        ClaudeRefreshError::Retryable { retry_after }
+    } else {
+        ClaudeRefreshError::Unknown
+    }
+}
+
 /// Turn a token-endpoint response into a `RefreshedToken`, reporting the HTTP
 /// status when the endpoint refused us.
 ///
@@ -179,8 +229,22 @@ pub trait ToolAdapter: Send + Sync {
 /// saw "missing access_token" and could not tell the two apart.
 pub async fn parse_token_response(provider: &str, resp: reqwest::Response) -> anyhow::Result<RefreshedToken> {
     let status = resp.status();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
     let body = resp.text().await.unwrap_or_default();
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    if provider == "claude" {
+        if !status.is_success() {
+            return Err(claude_refresh_error(status.as_u16(), &v, retry_after).into());
+        }
+        // Never include a token response in logs, even when it is malformed.
+        let mut token = parse_refresh_response(&v).map_err(|_| ClaudeRefreshError::Unknown)?;
+        if token.access_token.trim().is_empty() || !token.expires_at.is_some_and(|at| at > now_secs() + 300) {
+            return Err(ClaudeRefreshError::Unknown.into());
+        }
+        token.refresh_token = token.refresh_token.filter(|s| !s.trim().is_empty());
+        return Ok(token);
+    }
     if status.is_success() {
         return parse_refresh_response(&v);
     }
@@ -200,10 +264,10 @@ pub fn parse_refresh_response(v: &serde_json::Value) -> anyhow::Result<Refreshed
     let access = v
         .get("access_token")
         .and_then(|x| x.as_str())
-        .ok_or_else(|| anyhow::anyhow!("refresh response missing access_token: {v}"))?
+        .ok_or_else(|| anyhow::anyhow!("refresh response missing access_token"))?
         .to_string();
     let refresh = v.get("refresh_token").and_then(|x| x.as_str()).map(String::from);
-    let expires_at = v.get("expires_in").and_then(|x| x.as_i64()).map(|secs| now_secs() + secs);
+    let expires_at = v.get("expires_in").and_then(|x| x.as_i64()).and_then(|secs| now_secs().checked_add(secs));
     Ok(RefreshedToken { access_token: access, refresh_token: refresh, expires_at })
 }
 
@@ -1057,6 +1121,29 @@ mod tests {
         let unknown = plan_window_cap(Provider::Claude, None);
         let pro = plan_window_cap(Provider::Claude, Some("pro"));
         assert!(unknown < pro);
+    }
+
+    #[test]
+    fn claude_hold_requires_structured_restriction() {
+        let held = |status, body: serde_json::Value| matches!(
+            claude_refresh_error(status, &body, 0), ClaudeRefreshError::AccountOnHold
+        );
+        let hold = serde_json::json!({"error":"invalid_grant", "error_description":"account_on_hold"});
+        assert!(held(400, hold.clone()));
+        assert!(!held(500, hold));
+        assert!(!held(400, serde_json::json!("invalid_grant: not account_on_hold")));
+        assert!(!held(400, serde_json::json!({"error":"invalid_grant", "error_description":"Refresh token expired"})));
+        assert!(!held(400, serde_json::json!({"error":"invalid_request", "error_description":"account_on_hold"})));
+        for (uri, expected) in [
+            ("https://claude.ai/restricted?ref=example", true),
+            ("https://claude.ai:443/restricted/", true),
+            ("https://claude.ai.example.org/restricted", false),
+            ("https://claude.ai:8443/restricted", false),
+            ("https://claude.ai/restricted-other", false),
+            ("http://claude.ai/restricted", false),
+        ] {
+            assert_eq!(held(400, serde_json::json!({"error":"invalid_grant", "error_uri":uri})), expected);
+        }
     }
 
     #[test]

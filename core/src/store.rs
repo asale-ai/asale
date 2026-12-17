@@ -513,6 +513,18 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Atomically claim a setting across tasks and daemon processes. A stale
+    /// reader must never overwrite another process's in-flight refresh.
+    pub async fn claim_setting(&self, key: &str, expected: Option<&str>, value: &str) -> anyhow::Result<bool> {
+        let changed = match expected {
+            None => sqlx::query("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING")
+                .bind(key).bind(value).execute(&self.pool).await?,
+            Some(old) => sqlx::query("UPDATE settings SET v=? WHERE k=? AND v=?")
+                .bind(value).bind(key).bind(old).execute(&self.pool).await?,
+        };
+        Ok(changed.rows_affected() == 1)
+    }
+
     /// A new device starts without the previous device's registration owner.
     pub async fn replace_device_id(&self, id: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
@@ -637,6 +649,14 @@ impl LocalStore {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    /// An upstream restriction must not change the user's limits, or turn
+    /// selling back on automatically when the grant is replaced.
+    pub async fn disable_tool_sell(&self, provider: &str, account_id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE tools SET sell_enabled=0 WHERE provider=? AND account_id=?")
+            .bind(provider).bind(account_id).execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Set one account's sell switch and daily token cap (0 = unlimited).

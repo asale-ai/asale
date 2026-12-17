@@ -183,6 +183,8 @@
       "changed": "The account or model state has changed. Check the current selling status."
     },
     "connectAntigravity": "Connect Antigravity",
+    "claudeHold": "Claude account restricted",
+    "claudeHoldHint": "Claude has restricted this account. This credential is disabled. Check your account on claude.ai and reconnect once the restriction is lifted.",
     "expiredHint": "This credential has expired or could not be refreshed — reconnect the account before selling again.",
     "codexLoginExpired": "Your Codex sign-in has expired. On the Sell page, click the refresh button next to the account to sign in again.",
     "reauth": "Sign in again",
@@ -222,7 +224,7 @@
     "limitUnlimitedKey": "No limit — capped only by this key's balance",
     "ofSubscription": "of subscription/day",
     "cliRescan": "Re-import",
-    "cliRescanHint": "Re-scan this machine's CLI credentials and import them (already done once at startup)",
+    "cliRescanHint": "Scan and import local CLI credentials. Claude imports only the current access token on request and stops using it at expiry.",
     "cliImportedN": "Imported {{n}} account(s) from this machine.",
     "sellSwitch": "Sell this account",
     "foldShow": "Show settings",

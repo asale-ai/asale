@@ -306,13 +306,20 @@ async fn finish_provider_oauth(
     } else { None };
 
     // Persist tokens in the secret store; the store only holds references (§3.4).
-    keychain::set(&keychain::token_ref(provider, &account_id), access).map_err(err)?;
-    if let Some(refresh) = tokens["refresh_token"].as_str() {
-        keychain::set(&keychain::refresh_ref(provider, &account_id), refresh).map_err(err)?;
+    let refresh = tokens["refresh_token"].as_str();
+    if claude {
+        keychain::replace_login(provider, &account_id, None, access, refresh.filter(|s| !s.trim().is_empty())).map_err(err)?;
+    } else {
+        keychain::set(&keychain::token_ref(provider, &account_id), access).map_err(err)?;
+        if let Some(refresh) = refresh {
+            keychain::set(&keychain::refresh_ref(provider, &account_id), refresh).map_err(err)?;
+        }
     }
     if let Some(secs) = tokens["expires_in"].as_i64() {
         let exp = (now_secs() + secs).to_string();
         state.store.set_setting(&publisher::exp_key(provider, &account_id), &exp).await.map_err(err)?;
+    } else if claude {
+        state.store.delete_setting(&publisher::exp_key(provider, &account_id)).await.map_err(err)?;
     }
     // origin=oauth: asale ran this login itself, so it exclusively owns the
     // resulting refresh token — no rotation conflict with a local CLI (§4).

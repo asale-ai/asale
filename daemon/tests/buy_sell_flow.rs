@@ -675,7 +675,18 @@ async fn identity_prefers_a_real_account_over_the_nameless_placeholder() {
     let accounts = r["accounts"].as_array().unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0]["account_id"], "real@x.com", "resolved to the named account, not the placeholder");
+    assert_eq!(accounts[0]["has_refresh_token"], false);
+    assert!(keychain::get(&keychain::refresh_ref("claude", "real@x.com")).unwrap().is_none());
+    assert!(std::fs::read_to_string(format!("{home}/.claude/.credentials.json")).unwrap().contains("rt-shared"));
     assert_eq!(r["dropped"][0], "claude-cli");
+
+    // A subsequent manual scan must not clobber an independent OAuth login.
+    let reference = keychain::token_ref("claude", "real@x.com");
+    let refresh = keychain::refresh_ref("claude", "real@x.com");
+    state.store.upsert_tool("claude", "real@x.com", &reference, &["oauth"], "oauth").await.unwrap();
+    keychain::set(&refresh, "private-refresh").unwrap();
+    commands::import_from_cli(&state, "claude".into()).await.unwrap();
+    assert_eq!(keychain::get(&refresh).unwrap().as_deref(), Some("private-refresh"));
 
     let rows = commands::list_accounts(&state).await.unwrap();
     let claude: Vec<_> = rows.as_array().unwrap().iter().filter(|a| a["provider"] == "claude").collect();

@@ -435,6 +435,9 @@ pub(crate) async fn endpoint_windows_cached(
     // page while another account could have answered.
     let mut last_err: Option<String> = None;
     for account in tools.iter().filter(|t| t.provider == provider) {
+        if !crate::claude_refresh::may_poll(&state.store, account, now).await {
+            continue;
+        }
         let key = keychain::token_ref(provider, &account.account_id);
         let Some(token) = keychain::get(&key).ok().flatten() else {
             last_err = Some(format!("{}: no OAuth token in the local secret store", account.account_id));

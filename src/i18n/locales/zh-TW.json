@@ -183,6 +183,8 @@
       "changed": "帳號或模型狀態已更新，請查看目前的賣出狀態。"
     },
     "connectAntigravity": "連接 Antigravity",
+    "claudeHold": "Claude 帳號受限",
+    "claudeHoldHint": "Claude 已限制此帳號。此憑證已停用。請在 Claude 官網確認帳號狀態，解除限制後再連線。",
     "expiredHint": "此憑證已失效或無法自動更新，請重新連接帳號後再賣出。",
     "codexLoginExpired": "Codex 登入已過期。請在「賣出」頁點選該帳號右側的重新整理按鈕重新登入。",
     "reauth": "重新登入",
@@ -222,7 +224,7 @@
     "limitUnlimitedKey": "不限量——僅受該 API Key 的餘額限制",
     "ofSubscription": "佔訂閱日額度",
     "cliRescan": "重新匯入",
-    "cliRescanHint": "重新掃描本機 CLI 憑證並匯入（啟動時已自動執行一次）",
+    "cliRescanHint": "掃描並匯入本機 CLI 憑證。Claude 僅手動匯入目前的存取權杖，到期後停止使用。",
     "cliImportedN": "已從本機匯入 {{n}} 個帳號。",
     "sellSwitch": "賣出此帳號",
     "foldShow": "展開設定",

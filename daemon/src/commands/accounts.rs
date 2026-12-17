@@ -20,12 +20,17 @@ pub async fn discovery_scan() -> R<Value> {
     Ok(json!(found))
 }
 
-/// Import every CLI credential found on this machine (spec §3.3). Runs
-/// automatically at daemon startup and behind the UI's refresh button, so the
-/// user never has to trigger a scan by hand. Best-effort: a provider that fails
-/// to import is reported, not fatal.
+/// Explicit rescan from the UI.
 pub async fn import_cli_all(state: &AppState) -> R<Value> {
-    let found = tokio::task::spawn_blocking(cli_scan::scan).await.map_err(err)?;
+    import_scanned(state, cli_scan::scan).await
+}
+
+pub(crate) async fn import_at_startup(state: &AppState) -> R<Value> {
+    import_scanned(state, cli_scan::background_scan).await
+}
+
+async fn import_scanned(state: &AppState, scan: fn() -> Vec<cli_scan::DiscoveredCred>) -> R<Value> {
+    let found = tokio::task::spawn_blocking(scan).await.map_err(err)?;
 
     // A provider can be discovered through several sources (keychain + file);
     // `import_from_cli` merges them per subscription account, so drive it once
@@ -100,25 +105,27 @@ fn codex_token_plan(token: &str) -> Option<String> {
 
 /// Accounts of `provider` whose credential asale holds exclusively — its own
 /// browser login or a pasted key — rather than a copy of a local CLI's.
-async fn exclusively_held_accounts(state: &AppState, provider: &str) -> std::collections::HashSet<String> {
-    state
+async fn exclusively_held_accounts(state: &AppState, provider: &str) -> R<std::collections::HashSet<String>> {
+    // Abort on a read error. Assuming no existing logins could let an import
+    // replace an OAuth credential and delete its private refresh token.
+    Ok(state
         .store
         .list_tools()
         .await
-        .unwrap_or_default()
+        .map_err(err)?
         .into_iter()
         .filter(|t| t.provider == provider && matches!(t.origin.as_deref(), Some("oauth") | Some("api_key")))
         .map(|t| t.account_id)
-        .collect()
+        .collect())
 }
 
-/// The already-imported account whose stored refresh token *is* this
-/// credential's — i.e. the same login, discovered again. Matching on the token
+/// Match a known login by refresh token or, for access-only Claude imports,
+/// by the current access token. Matching on the token
 /// keeps an account's identity stable when the network (and so the profile
 /// endpoint) is unavailable, instead of splitting it into a second record under
 /// a fallback id.
 pub(crate) async fn known_account_for(state: &AppState, provider: &str, cred: &cli_import::CliCred) -> Option<String> {
-    let refresh = cred.refresh_token.as_deref().filter(|r| !r.is_empty())?;
+    let refresh = cred.refresh_token.as_deref().filter(|r| !r.is_empty());
     let tools = state.store.list_tools().await.ok()?;
     // The `<provider>-cli` placeholder is deliberately *not* a match: a stale
     // row filed under it holds this very token, and reusing its id would keep
@@ -126,6 +133,10 @@ pub(crate) async fn known_account_for(state: &AppState, provider: &str, cred: &c
     // real identity.
     let placeholder = format!("{provider}-cli");
     for tool in tools.iter().filter(|t| t.provider == provider && t.account_id != placeholder) {
+        if provider == "claude" && keychain::get(&tool.keychain_ref).ok().flatten().as_deref() == Some(cred.access_token.as_str()) {
+            return Some(tool.account_id.clone());
+        }
+        let Some(refresh) = refresh else { continue };
         let stored = keychain::get(&keychain::refresh_ref(provider, &tool.account_id)).ok().flatten();
         if stored.as_deref() == Some(refresh) {
             return Some(tool.account_id.clone());
@@ -154,8 +165,10 @@ pub(crate) async fn resolve_account_id(state: &AppState, provider: &str, cred: &
         return known;
     }
     if provider == "claude" {
-        if let Some(email) = cli_scan::claude_profile_email(&cred.access_token).await {
-            return email;
+        if cred.expires_at.is_none_or(|at| at > now_secs()) {
+            if let Some(email) = cli_scan::claude_profile_email(&cred.access_token).await {
+                return email;
+            }
         }
         // C10: `~/.claude.json` names Claude Code's *own* login, so it only
         // vouches for Claude Code's own stores. A credential opencode holds
@@ -220,7 +233,7 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
         identified.push((account_id, sc));
     }
     let accounts = cli_import::merge_by_account(identified, now_secs());
-    let held_exclusively = exclusively_held_accounts(state, &provider).await;
+    let held_exclusively = exclusively_held_accounts(state, &provider).await?;
 
     let mut out = Vec::with_capacity(accounts.len());
     // Accounts whose access token this import actually changed (C2).
@@ -244,9 +257,17 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
         }
         // Persist exactly like oauth_login: secret-store tokens + store references.
         if !exclusive {
-            keychain::set(&keychain::token_ref(&provider, &account_id), &cred.access_token).map_err(err)?;
-            if let Some(refresh) = &cred.refresh_token {
-                keychain::set(&keychain::refresh_ref(&provider, &account_id), refresh).map_err(err)?;
+            // Only Claude Code may rotate its login. Drop legacy copies on re-import.
+            if provider == "claude" {
+                keychain::replace_login(&provider, &account_id, None, &cred.access_token, None).map_err(err)?;
+                if cred.expires_at.is_none() {
+                    state.store.delete_setting(&publisher::exp_key(&provider, &account_id)).await.map_err(err)?;
+                }
+            } else {
+                keychain::set(&keychain::token_ref(&provider, &account_id), &cred.access_token).map_err(err)?;
+                if let Some(refresh) = &cred.refresh_token {
+                    keychain::set(&keychain::refresh_ref(&provider, &account_id), refresh).map_err(err)?;
+                }
             }
             // Belongs to the credential above: keeping the CLI's expiry against
             // asale's own token would refresh it at the wrong moment.
@@ -284,10 +305,8 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
             let _ = state.store.set_setting(&format!("plan:{provider}:{account_id}"), &plan).await;
         }
         // origin=import: this credential is a *copy* of one the locally installed
-        // CLI is also using. asale never writes back to the CLI's own store, but
-        // the upstream refresh token is shared, so a refresh by either side can
-        // rotate the other out — surfaced in the UI as a warning on the sell
-        // switch. The chosen source leads the list; the rest are the other
+        // CLI is also using. Claude imports are access-only. The chosen
+        // source leads the list; the rest are the other
         // stores that hold this same account.
         // An exclusively held account keeps naming the credential asale
         // actually holds first (`oauth`/`api_key`); the CLI stores follow as
@@ -332,7 +351,7 @@ pub async fn import_from_cli(state: &AppState, provider: String) -> R<Value> {
             "sources": sources,
             "plan": cred.plan,
             "expires_at": cred.expires_at,
-            "has_refresh_token": cred.refresh_token.is_some(),
+            "has_refresh_token": provider != "claude" && cred.refresh_token.is_some(),
         }));
     }
     let dropped = drop_legacy_placeholder(state, &provider, &out).await;
@@ -452,6 +471,12 @@ pub async fn list_accounts(state: &AppState) -> R<Value> {
         let model_average = gate.as_ref().and_then(|(g, _)| g.model_average());
         let mut row = serde_json::to_value(&s).map_err(err)?;
         if let Some(obj) = row.as_object_mut() {
+            if let Some(tool) = tool {
+                if crate::claude_refresh::on_hold(&state.store, tool).await.map_err(err)? {
+                    obj.insert("claude_account_on_hold".into(), json!(true));
+                    obj.insert("sell_enabled".into(), json!(false));
+                }
+            }
             if s.provider == "codex" && state.store.get_setting(&super::usage::codex_login_expired_key(&s.account_id))
                 .await.ok().flatten().as_deref() == Some("1")
             {
@@ -554,6 +579,9 @@ pub async fn set_account_sell(
         .iter()
         .find(|t| t.provider == provider && t.account_id == account_id)
         .ok_or("unknown account")?;
+    if enabled && crate::claude_refresh::on_hold(&state.store, existing).await.map_err(err)? {
+        return Err(cmd_err!("publish.claudeHoldHint", "Claude account restricted, review your account with Anthropic"));
+    }
     if let Some(limit) = window_limit {
         if !(0..=100).contains(&limit) {
             return Err("subscription window sell threshold must be a whole percent from 0 to 100".into());

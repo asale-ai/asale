@@ -1453,7 +1453,7 @@ export function Publish() {
   const [keyDraft, setKeyDraft] = useState("");
   const [keyLabel, setKeyLabel] = useState("");
 
-  // Local-CLI import: the daemon runs it at startup, this only re-runs it.
+  // Explicit local CLI import. Background discovery skips Claude Code.
   const [rescanning, setRescanning] = useState(false);
   const [importMsg, setImportMsg] = useState("");
   const [importWarnings, setImportWarnings] = useState<string[]>([]);
@@ -2006,8 +2006,7 @@ export function Publish() {
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   }
 
-  // Re-run the local-CLI import (same routine the daemon runs on startup) —
-  // used when the user has just logged into a CLI and wants it picked up now.
+  // Include Claude Code only when the user requests a scan.
   async function rescanCli() {
     setRescanning(true); setImportErr(""); setImportMsg(""); setImportWarnings([]);
     try {
@@ -2423,7 +2422,8 @@ export function Publish() {
                       </div>
                       <div className="acct-meta">
                         <span className="mono">{a.provider}</span>
-                        {!legacyGemini && (antigravitySuspended
+                        {a.claude_account_on_hold && <span className="pill warn">{t("publish.claudeHold")}</span>}
+                        {!legacyGemini && !a.claude_account_on_hold && (antigravitySuspended
                           ? <span className="pill warn">{t("publish.statusAntigravitySuspended")}</span>
                           : statusPill(a.login_expired ? "expired" : a.status))}
                         {a.shared_with_local_cli
@@ -2476,7 +2476,7 @@ export function Publish() {
                             type="checkbox"
                             checked={a.sell_enabled}
                             onChange={(e) => setSell(a, e.target.checked)}
-                            disabled={!inTauri || !!pending[k]}
+                            disabled={!inTauri || !!pending[k] || a.claude_account_on_hold}
                           />
                           <span className="track" />
                         </label>
@@ -2554,7 +2554,12 @@ export function Publish() {
                     </div>
                   )}
                   {recovery && (recovery.good ? <Ok>{recovery.text}</Ok> : <Err>{recovery.text}</Err>)}
-                  {!legacyGemini && deadCred && !antigravitySuspended && (
+                  {a.claude_account_on_hold && (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("publish.claudeHoldHint")}</span>
+                    </div>
+                  )}
+                  {!legacyGemini && deadCred && !antigravitySuspended && !a.claude_account_on_hold && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t(a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
                       {canReauth(a) && (

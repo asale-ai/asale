@@ -711,6 +711,7 @@ export interface SellProxy {
 
 export interface AccountStatus {
   sell_proxy?: SellProxy;
+  claude_account_on_hold?: boolean;
   login_expired?: boolean;
   provider: string;
   account_id: string;

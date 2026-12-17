@@ -183,6 +183,8 @@
       "changed": "アカウントまたはモデルの状態が変わりました。現在の販売ステータスをご確認ください。"
     },
     "connectAntigravity": "Antigravity に接続",
+    "claudeHold": "Claude アカウントに制限あり",
+    "claudeHoldHint": "Claude がこのアカウントを制限したため、認証情報を無効にしました。Claude 公式サイトで状態を確認し、制限解除後に再接続してください。",
     "expiredHint": "この資格情報は失効したか更新できませんでした。アカウントを再接続してから販売してください。",
     "codexLoginExpired": "Codex のログインの有効期限が切れました。「販売」ページでアカウント右側の更新ボタンを押して、再ログインしてください。",
     "reauth": "再ログイン",
@@ -222,7 +224,7 @@
     "limitUnlimitedKey": "上限なし — このAPIキーの残高のみが制限",
     "ofSubscription": "購読日次上限に対して",
     "cliRescan": "再インポート",
-    "cliRescanHint": "この端末の CLI 資格情報を再スキャンしてインポート（起動時に一度自動実行済み）",
+    "cliRescanHint": "ローカル CLI の認証情報をインポートします。Claude は手動で現在のアクセストークンのみを取り込み、有効期限が切れると使用を停止します。",
     "cliImportedN": "この端末から {{n}} 件のアカウントをインポートしました。",
     "sellSwitch": "このアカウントを販売する",
     "foldShow": "設定を表示",

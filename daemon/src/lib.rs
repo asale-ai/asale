@@ -12,6 +12,7 @@
 //!     remotely from any browser (B/S), gated by the daemon token.
 
 pub mod auth_store;
+mod claude_refresh;
 pub mod cli_scan;
 pub mod codex_catalog;
 pub mod commands;
@@ -335,12 +336,12 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     quota_poll::spawn_quota_loop(app_state.clone());
 
     // Auto-import local CLI credentials at startup (spec §3.3): the machine's
-    // installed Claude Code / Codex / gemini-cli accounts join the sell pool
+    // eligible accounts (excluding Claude Code) join the sell pool
     // without the user having to run a scan from the UI.
     {
         let st = app_state.clone();
         tokio::spawn(async move {
-            match commands::import_cli_all(&st).await {
+            match commands::import_at_startup(&st).await {
                 Ok(v) => {
                     let n = v["imported"].as_array().map(|a| a.len()).unwrap_or(0);
                     tracing::info!("cli auto-import: {n} account(s) imported");

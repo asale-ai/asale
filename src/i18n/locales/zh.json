@@ -183,6 +183,8 @@
       "changed": "账号或模型状态已更新，请查看当前卖出状态。"
     },
     "connectAntigravity": "连接 Antigravity",
+    "claudeHold": "Claude 账户受限",
+    "claudeHoldHint": "Claude 已限制该账户。此凭据已停用。请在 Claude 官网核查账户状态，解除限制后再连接。",
     "expiredHint": "该凭证已失效或无法自动刷新，请重新连接账号后再卖出。",
     "codexLoginExpired": "Codex 登录已过期。请在「卖出」页点击该账号右侧的刷新按钮重新登录。",
     "reauth": "重新登录",
@@ -222,7 +224,7 @@
     "limitUnlimitedKey": "不限量——仅受该 API Key 的余额限制",
     "ofSubscription": "占订阅日额度",
     "cliRescan": "重新导入",
-    "cliRescanHint": "重新扫描本机 CLI 凭据并导入（启动时已自动执行一次）",
+    "cliRescanHint": "扫描并导入本机 CLI 凭据。Claude 仅手动导入当前访问令牌，到期后停止使用。",
     "cliImportedN": "已从本机导入 {{n}} 个账号。",
     "sellSwitch": "卖出该账号",
     "foldShow": "展开设置",
