@@ -107,6 +107,7 @@ static SYSTEM: RwLock<Option<Option<String>>> = RwLock::new(None);
 static UPSTREAM: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
 type SaleClients = HashMap<(Option<String>, bool, bool), reqwest::Client>;
 static SALE: LazyLock<RwLock<SaleClients>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+static MARKET: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
 static PLAIN: RwLock<Option<(Option<String>, reqwest::Client)>> = RwLock::new(None);
 
 #[cfg(test)]
@@ -212,7 +213,7 @@ fn cached_system_proxy() -> Option<String> {
 
 /// The shared client for provider (upstream) calls.
 pub fn upstream() -> reqwest::Client {
-    cached(&UPSTREAM, upstream_proxy(), false)
+    cached(&UPSTREAM, upstream_proxy(), false, false)
 }
 
 /// Use a subscription's explicit route, or inherit the client setting.
@@ -276,27 +277,33 @@ fn routed_client(proxy: Option<String>, follow_redirects: bool, honor_no_proxy_e
     clients
         .entry(key)
         .or_insert_with_key(|(url, follow, honor_no_proxy_env)| {
-            build_inner(url.as_deref(), false, *follow, *honor_no_proxy_env)
+            build_inner(url.as_deref(), false, *follow, *honor_no_proxy_env, false)
         })
         .clone()
 }
 
 /// The shared client for asale's own server and loopback services.
 pub fn plain() -> reqwest::Client {
-    cached(&PLAIN, plain_proxy(), true)
+    cached(&PLAIN, plain_proxy(), true, false)
+}
+
+/// Only market JSON opts into decoding. Relays and signed downloads need the original bytes.
+pub fn market() -> reqwest::Client {
+    cached(&MARKET, plain_proxy(), true, true)
 }
 
 fn cached(
     slot: &RwLock<Option<(Option<String>, reqwest::Client)>>,
     want: Option<String>,
     identify_to_asale: bool,
+    gzip: bool,
 ) -> reqwest::Client {
     if let Some((have, client)) = slot.read().unwrap().as_ref() {
         if *have == want {
             return client.clone();
         }
     }
-    let client = build_inner(want.as_deref(), identify_to_asale, true, true);
+    let client = build_inner(want.as_deref(), identify_to_asale, true, true, gzip);
     *slot.write().unwrap() = Some((want, client.clone()));
     client
 }
@@ -305,7 +312,7 @@ fn cached(
 /// before it is saved).
 pub fn build(proxy: Option<&str>) -> reqwest::Client {
     // A probe, not a call to asale — nothing should be told our version by it.
-    build_inner(proxy, false, true, true)
+    build_inner(proxy, false, true, true, false)
 }
 
 /// `identify_to_asale` adds the version header the platform's minimum-version
@@ -314,11 +321,12 @@ pub fn build(proxy: Option<&str>) -> reqwest::Client {
 /// can differ from what their SDK sends and trip an anti-abuse heuristic.
 fn build_inner(
     proxy: Option<&str>, identify_to_asale: bool, follow_redirects: bool, honor_no_proxy_env: bool,
+    gzip: bool,
 ) -> reqwest::Client {
     // `.no_proxy()` first: left to itself reqwest re-reads `https_proxy` & co.
     // and would quietly proxy a connection we resolved as direct, making
     // "off" a lie. Resolution above is the authority, not reqwest.
-    let mut b = reqwest::Client::builder().user_agent(UA).connect_timeout(Duration::from_secs(20)).no_proxy();
+    let mut b = reqwest::Client::builder().gzip(gzip).user_agent(UA).connect_timeout(Duration::from_secs(20)).no_proxy();
     if !follow_redirects {
         b = b.redirect(reqwest::redirect::Policy::none());
     }
@@ -340,7 +348,7 @@ fn build_inner(
     }
     b.build().unwrap_or_else(|e| {
         tracing::warn!("http client build failed ({e}); falling back to defaults");
-        let mut fallback = reqwest::Client::builder().no_proxy();
+        let mut fallback = reqwest::Client::builder().gzip(gzip).no_proxy();
         if !follow_redirects {
             fallback = fallback.redirect(reqwest::redirect::Policy::none());
         }

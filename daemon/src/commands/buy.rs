@@ -896,7 +896,7 @@ fn market_models_url(api_base: &str) -> String {
 
 /// Market models available to subscribe to (public endpoint on the web API).
 pub async fn market_models(state: &AppState) -> R<Value> {
-    let http = asale_client_core::http::plain();
+    let http = asale_client_core::http::market();
     let resp = http
         .get(market_models_url(&state.cfg.server_api_base))
         .send()
@@ -927,7 +927,7 @@ pub async fn market_models(state: &AppState) -> R<Value> {
 /// app makes the same single request the landing page does, and the two agree
 /// on which models are featured without the client holding its own list.
 pub async fn market_featured(state: &AppState) -> R<Value> {
-    let http = asale_client_core::http::plain();
+    let http = asale_client_core::http::market();
     let resp = http
         .get(format!("{}/api/v1/market/featured", state.cfg.server_api_base))
         .send()
@@ -943,7 +943,7 @@ const GLOBE_MINUTES: i64 = 1440;
 /// Country membership + seller→buyer token lanes for the overview map (public
 /// endpoint, aggregated country-level; it identifies no account).
 pub async fn market_globe(state: &AppState) -> R<Value> {
-    let http = asale_client_core::http::plain();
+    let http = asale_client_core::http::market();
     let resp = http
         .get(format!(
             "{}/api/v1/market/globe?minutes={GLOBE_MINUTES}",

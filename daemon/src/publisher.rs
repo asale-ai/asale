@@ -32,7 +32,7 @@ use std::time::Duration;
 
 // ── Sellable model catalog (server-authoritative) ──────────────────────────
 
-/// Settings key holding the last catalog pulled from `/market/models`.
+/// Settings key holding the last seller catalog and price snapshot.
 const CATALOG_KEY: &str = "sellable_catalog";
 
 /// When the tradable set last moved. Read as a floor on how old a derived
@@ -57,6 +57,12 @@ const PRICE_TTL: i64 = 60;
 /// what the market currently pays for it.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 struct SellableCatalog {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    catalog_tag: Option<String>,
+    #[serde(default)]
+    price_tag: Option<String>,
     fetched_at: i64,
     by_provider: std::collections::BTreeMap<String, Vec<String>>,
     /// What the market pays per model, in whole percent **of** the vendor's
@@ -979,21 +985,77 @@ async fn load_catalog(store: &LocalStore) -> Option<SellableCatalog> {
         .filter(|c| c.fetched_at > 0)
 }
 
-/// Pull the tradable catalog and cache it. Returns whether the model set moved,
-/// which is the caller's cue to rebuild the pool and re-declare.
+// Catalog and prices share one SQLite row. Re-read after acquiring the lock so
+// concurrent startup, recovery and publish requests cannot overwrite each other.
+static MARKET_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn market_record(store: &LocalStore, api_base: &str) -> anyhow::Result<SellableCatalog> {
+    use sha2::{Digest, Sha256};
+    let source = format!("{:x}", Sha256::digest(api_base.as_bytes()));
+    let mut record = store.get_setting(CATALOG_KEY).await?
+        .and_then(|raw| serde_json::from_str::<SellableCatalog>(&raw).ok())
+        .filter(|c| c.source.is_empty() || c.source == source)
+        .unwrap_or_default();
+    record.source = source;
+    Ok(record)
+}
+
+fn fresh_at(timestamp: i64, ttl: i64) -> bool {
+    timestamp > 0 && (0..ttl).contains(&now_secs().saturating_sub(timestamp))
+}
+
+enum MarketReply {
+    Unchanged,
+    Rows(Vec<serde_json::Value>, Option<String>),
+}
+
+async fn fetch_market(api_base: &str, path: &str, tag: Option<&str>) -> anyhow::Result<MarketReply> {
+    use reqwest::{header, StatusCode};
+    let http = asale_client_core::http::market();
+    let request = |suffix: &str| http.get(format!("{api_base}/api/v1/market/{suffix}"))
+        .timeout(Duration::from_secs(20));
+    let mut req = request(path);
+    if let Some(tag) = tag {
+        req = req.header(header::IF_NONE_MATCH, tag);
+    }
+    let mut res = req.send().await?;
+    if res.status() == StatusCode::NOT_MODIFIED && tag.is_some() {
+        return Ok(MarketReply::Unchanged);
+    }
+    // Old deployments have only /models. Never amplify transient failures or
+    // rate limits with another, much larger request, or reuse a different URL's tag.
+    let legacy = matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED);
+    if legacy {
+        res = request("models").send().await?;
+    }
+    anyhow::ensure!(res.status() == StatusCode::OK, "market/{path} returned {}", res.status());
+    let tag = res.headers().get(header::ETAG).filter(|_| !legacy)
+        .and_then(|v| v.to_str().ok()).map(str::to_owned);
+    #[derive(serde::Deserialize)]
+    struct List { models: Vec<serde_json::Value> }
+    let rows = res.json::<List>().await?.models;
+    Ok(MarketReply::Rows(rows, tag))
+}
+
+/// Pull the tradable catalog only when due, including on daemon restart.
 pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> anyhow::Result<bool> {
-    let http = asale_client_core::http::plain();
-    let resp = http.get(format!("{api_base}/api/v1/market/models")).send().await?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await?;
-    let rows = body
-        .get("models")
-        .and_then(|m| m.as_array())
-        .ok_or_else(|| anyhow::anyhow!("market/models returned {status}: {body}"))?;
+    let _guard = MARKET_REFRESH.lock().await;
+    let mut previous = market_record(store, api_base).await?;
+    if fresh_at(previous.fetched_at, CATALOG_TTL) {
+        return Ok(false);
+    }
+    let (rows, tag) = match fetch_market(api_base, "catalog", previous.catalog_tag.as_deref()).await? {
+        MarketReply::Unchanged => {
+            previous.fetched_at = now_secs();
+            store.set_setting(CATALOG_KEY, &serde_json::to_string(&previous)?).await?;
+            return Ok(false);
+        }
+        MarketReply::Rows(rows, tag) => (rows, tag),
+    };
 
     let mut by_provider: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut splits: std::collections::BTreeMap<String, i32> = Default::default();
-    for row in rows {
+    for row in &rows {
         let model = row.get("model").and_then(|v| v.as_str()).unwrap_or_default();
         let vendor = row.get("provider").and_then(|v| v.as_str()).unwrap_or_default();
         let modality = row_modality(row);
@@ -1031,13 +1093,6 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
         list.dedup();
     }
 
-    let previous = store
-        .get_setting(CATALOG_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<SellableCatalog>(&raw).ok())
-        .unwrap_or_default();
     let changed = previous.by_provider != by_provider;
     // The prices ride along in the same record and are refreshed on their own,
     // much faster clock — so carry them over rather than blanking every band
@@ -1045,9 +1100,9 @@ pub async fn refresh_sellable_catalog(store: &LocalStore, api_base: &str) -> any
     let fresh = SellableCatalog {
         fetched_at: now_secs(),
         by_provider,
-        ratios: previous.ratios,
-        priced_at: previous.priced_at,
+        catalog_tag: tag,
         splits,
+        ..previous
     };
     store.set_setting(CATALOG_KEY, &serde_json::to_string(&fresh)?).await?;
     if changed {
@@ -1091,18 +1146,22 @@ pub async fn split_prices(store: &LocalStore) -> std::collections::BTreeMap<Stri
 /// older deployment reads no price at all — which is indistinguishable, on
 /// screen, from a market that pays nothing.
 pub async fn refresh_market_prices(store: &LocalStore, api_base: &str) -> anyhow::Result<()> {
-    let http = asale_client_core::http::plain();
-    let mut rows = fetch_ratio_rows(&http, &format!("{api_base}/api/v1/market/ratios")).await;
-    if rows.is_err() {
-        let fallback = fetch_ratio_rows(&http, &format!("{api_base}/api/v1/market/models")).await;
-        if fallback.is_ok() {
-            tracing::debug!("market/ratios unavailable; read prices from market/models instead");
-            rows = fallback;
-        }
+    let _guard = MARKET_REFRESH.lock().await;
+    let mut catalog = market_record(store, api_base).await?;
+    if fresh_at(catalog.priced_at, PRICE_TTL) && !catalog.ratios.is_empty() {
+        return Ok(());
     }
+    let tag = catalog.price_tag.as_deref().filter(|_| !catalog.ratios.is_empty());
+    let (rows, tag) = match fetch_market(api_base, "ratios", tag).await? {
+        MarketReply::Unchanged => {
+            catalog.priced_at = now_secs();
+            return store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog)?).await;
+        }
+        MarketReply::Rows(rows, tag) => (rows, tag),
+    };
 
     let mut ratios: std::collections::BTreeMap<String, i32> = Default::default();
-    for row in rows? {
+    for row in rows {
         let model = row.get("model").and_then(|v| v.as_str()).unwrap_or_default();
         // `ratio` is the fraction of list price, in [0.10, 1.00]. A row without
         // one says nothing about the price and is skipped rather than defaulted
@@ -1119,47 +1178,23 @@ pub async fn refresh_market_prices(store: &LocalStore, api_base: &str) -> anyhow
         anyhow::bail!("the market returned no prices");
     }
 
-    let mut catalog = store
-        .get_setting(CATALOG_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<SellableCatalog>(&raw).ok())
-        .unwrap_or_default();
+    catalog.price_tag = tag;
     catalog.ratios = ratios;
     catalog.priced_at = now_secs();
     store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog)?).await?;
     Ok(())
 }
 
-/// GET a market endpoint and hand back its `models` array. Both endpoints that
-/// carry prices answer in this shape.
-async fn fetch_ratio_rows(
-    http: &reqwest::Client,
-    url: &str,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    let resp = http.get(url).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("{url} returned {status}");
-    }
-    let body: serde_json::Value = resp.json().await?;
-    body.get("models")
-        .and_then(|m| m.as_array())
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("{url} returned no models array: {body}"))
-}
-
 /// Whether the cached catalog is due for a pull.
 async fn catalog_is_stale(store: &LocalStore) -> bool {
     let fetched_at = load_catalog(store).await.map(|c| c.fetched_at).unwrap_or(0);
-    now_secs() - fetched_at >= CATALOG_TTL
+    !fresh_at(fetched_at, CATALOG_TTL)
 }
 
 /// Whether the cached market prices are due for a pull.
 async fn prices_are_stale(store: &LocalStore) -> bool {
     let priced_at = load_catalog(store).await.map(|c| c.priced_at).unwrap_or(0);
-    now_secs() - priced_at >= PRICE_TTL
+    !fresh_at(priced_at, PRICE_TTL)
 }
 
 // ── Publisher policy (server-authoritative, mirrored locally) ──────────────
@@ -2905,6 +2940,63 @@ fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn market_refresh_deduplicates_and_revalidates_persisted_data() {
+        use axum::{http::{HeaderMap, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let handler = move |headers: HeaderMap| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert!(headers["accept-encoding"].to_str().unwrap().contains("gzip"));
+                if headers.get("if-none-match").is_some() {
+                    assert_eq!(headers["if-none-match"], r#"W/"v1""#);
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                ([("etag", r#"W/"v1""#)], Json(json!({"models":[{
+                    "model":"test", "provider":"openai", "modality":"text", "ratio":0.42,
+                    "split_pct":33
+                }]}))).into_response()
+            }
+        };
+        let router = Router::new().route("/api/v1/market/catalog", get(handler.clone()))
+            .route("/api/v1/market/ratios", get(handler.clone()))
+            .route("/old/api/v1/market/models", get(handler))
+            .route("/busy/api/v1/market/catalog", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route("/busy/api/v1/market/models", get(|| async { StatusCode::OK }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let store = LocalStore::open_memory().await.unwrap();
+        let (a,b,c) = tokio::join!(refresh_sellable_catalog(&store, &base),
+            refresh_sellable_catalog(&store, &base), refresh_market_prices(&store, &base));
+        assert_ne!(a.unwrap(), b.unwrap());
+        c.unwrap();
+        refresh_market_prices(&store, &base).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut old = load_catalog(&store).await.unwrap();
+        old.fetched_at = 1;
+        old.priced_at = 1;
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&old).unwrap()).await.unwrap();
+        assert!(!refresh_sellable_catalog(&store, &base).await.unwrap());
+        refresh_market_prices(&store, &base).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let revalidated = load_catalog(&store).await.unwrap();
+        assert_eq!(revalidated.splits["test"], 33);
+        assert_eq!(revalidated.ratios["test"], 42);
+        assert!(!catalog_is_stale(&store).await && !prices_are_stale(&store).await);
+        let legacy = format!("{base}/old");
+        refresh_sellable_catalog(&store, &legacy).await.unwrap();
+        refresh_market_prices(&store, &legacy).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(load_catalog(&store).await.unwrap().catalog_tag.is_none());
+        let err = refresh_sellable_catalog(&store, &format!("{base}/busy")).await.unwrap_err();
+        assert!(err.to_string().contains("429"));
+        server.abort();
+    }
+
     /// The three ways a row says "no split" must read the same, and a catalog
     /// cached by a client that predates segments must still load.
     #[test]
