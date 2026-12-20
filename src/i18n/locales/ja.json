@@ -190,6 +190,7 @@
     "reauth": "再ログイン",
     "reconnect": "このアカウントを再接続",
     "blockedHint": "上流がリクエストを拒否しました（HTTP 403）。サービス提供元の通知を確認し、問題が解決してから販売を再開してください。",
+    "statusVerification": "Google アカウントの確認が必要です",
     "statusAntigravitySuspended": "Antigravity へのアクセス停止中",
     "antigravitySuspendedHint": "Google は、利用規約違反によりこのアカウントの Antigravity へのアクセスを停止したと報告しています。Google の公式ページで状況を確認し、再審査を申請してください。",
     "antigravityAppeal": "Google に再審査を申請",
@@ -291,6 +292,7 @@
       "untradable": "共有対象外",
       "unsupported": "上流に該当モデルなし",
       "credits": "追加使用量が必要（有効化を検知すると自動再開）",
+      "verification_required": "Google アカウントを確認してから販売を再開してください",
       "client_unsupported": "OAuth クライアントのサポートが終了しました。アカウントを移行してください",
       "price": "価格がレンジ外"
     },

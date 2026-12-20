@@ -84,6 +84,7 @@ fn param(value: &str) -> Option<String> {
     Some(out)
 }
 
+pub const VERIFICATION_REQUIRED: &str = "verification_required";
 pub const TOS_VIOLATION: &str = "tos_violation";
 
 fn reports_account_tos_suspension(message: &str) -> bool {
@@ -92,11 +93,11 @@ fn reports_account_tos_suspension(message: &str) -> bool {
         || message.starts_with("your access to antigravity has been temporarily suspended due to violating the terms of service")
 }
 
-fn has_google_tos_reason(error: &Value) -> bool {
+fn has_google_reason(error: &Value, reason: &str) -> bool {
     error["details"].as_array().is_some_and(|details| {
         details.iter().any(|detail| {
             detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
-                && detail["reason"] == "TOS_VIOLATION"
+                && detail["reason"] == reason
         })
     })
 }
@@ -118,6 +119,7 @@ const REASONS: &[(&str, &str)] = &[
     ("beta_header", "The upstream rejected an Anthropic beta header"),
     ("prefill", "The model does not accept an assistant prefill: the conversation must end with a user message"),
     ("image_dimensions", "An input image exceeds the upstream's size limit"),
+    (VERIFICATION_REQUIRED, "The upstream requires the account holder to complete verification"),
     (TOS_VIOLATION, "The upstream suspended this account's access to the service for a Terms of Service violation"),
     ("content_policy", "The upstream blocked the request under its content policy"),
     // A label only: the vendor's own words travel beside it, and a sentence
@@ -129,6 +131,8 @@ fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     Some(if reports_account_tos_suspension(message) {
         TOS_VIOLATION
+    } else if m.trim().trim_end_matches('.') == "verify your account to continue" {
+        VERIFICATION_REQUIRED
     } else if code == Some("claude_code_version_too_old") || (m.contains("claude code") && m.contains("or newer is required")) {
         "client_version"
     } else if code == Some("context_length_exceeded") || m.contains("prompt is too long") || m.contains("maximum context length") {
@@ -191,7 +195,13 @@ impl Diagnostic {
             // Anthropic often puts the field path before a colon, not in `param`.
             message.split_once(':').and_then(|(path, _)| param(path.trim()))
         });
-        let reason = if has_google_tos_reason(e) { Some(TOS_VIOLATION) } else { classify_message(message, code) };
+        let reason = if has_google_reason(e, "TOS_VIOLATION") || reports_account_tos_suspension(message) {
+            Some(TOS_VIOLATION)
+        } else if has_google_reason(e, "VALIDATION_REQUIRED") {
+            Some(VERIFICATION_REQUIRED)
+        } else {
+            classify_message(message, code)
+        };
         Self { kind: e["type"].as_str().and_then(kind), code, param: path, reason }
     }
 
@@ -478,6 +488,15 @@ mod tests {
         assert_eq!(diagnostic(400, &detail).reason, Some("not_classified"));
         assert_eq!(vendor_message(&detail), Some(text));
         assert!(vendor_message("400 invalid_request_error").is_none());
+    }
+
+    #[test]
+    fn recognizes_account_verification_from_google_and_older_publishers() {
+        let detail = "403 reason=not_classified\nVerify your account to continue.";
+        assert_eq!(diagnostic(403, detail).reason, Some(VERIFICATION_REQUIRED));
+        let body = json!({"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}});
+        assert_eq!(diagnostic(403, &body.to_string()).summary(403), "403 reason=verification_required");
+        assert_ne!(diagnostic(403, "403 reason=not_classified\nRequest forbidden").reason, Some(VERIFICATION_REQUIRED));
     }
 
     #[test]

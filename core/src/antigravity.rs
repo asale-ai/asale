@@ -398,6 +398,7 @@ impl Account {
     }
 }
 
+pub const VERIFICATION_DIAGNOSTIC: &str = "403 Verify your account to continue.";
 pub const TOS_DIAGNOSTIC: &str = "403 reason=tos_violation";
 
 #[derive(Debug)]

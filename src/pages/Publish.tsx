@@ -2076,7 +2076,7 @@ export function Publish() {
   }
 
   const statusPill = (s: AccountStatus["status"]) => {
-    const cls = s === "available" ? "on" : s === "cooldown" || s === "exhausted" ? "warn" : "off";
+    const cls = s === "available" ? "on" : s === "cooldown" || s === "exhausted" || s === "verification" ? "warn" : "off";
     return <span className={`pill ${cls}`}>{t(`publish.status${s.charAt(0).toUpperCase()}${s.slice(1)}`)}</span>;
   };
 
@@ -2584,6 +2584,10 @@ export function Publish() {
                       >
                         {t("publish.antigravityAppeal")}
                       </button>
+                    </div>
+                  ) : a.status === "verification" ? (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("publish.lanePause.verification_required")}</span>
                     </div>
                   ) : genericRefusal && (
                     <div className="callout warn compact">

@@ -190,6 +190,7 @@
     "reauth": "重新登录",
     "reconnect": "重新连接该账号",
     "blockedHint": "上游拒绝了请求（HTTP 403）。请查看服务商提示，确认问题解决后再恢复卖出。",
+    "statusVerification": "需要验证 Google 账号",
     "statusAntigravitySuspended": "Antigravity 访问已暂停",
     "antigravitySuspendedHint": "Google 提示该账号的 Antigravity 访问因违反服务条款而暂停。请在 Google 官方页面确认状态并申诉。",
     "antigravityAppeal": "前往 Google 申诉",
@@ -291,6 +292,7 @@
       "untradable": "平台未开放共享",
       "unsupported": "上游没有该模型",
       "credits": "需开启额外用量（检测到后自动恢复）",
+      "verification_required": "请完成 Google 账号验证后恢复出售",
       "client_unsupported": "上游已停止支持此客户端，请迁移账号",
       "price": "价格低于区间"
     },

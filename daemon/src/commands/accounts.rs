@@ -702,9 +702,12 @@ pub async fn resume_lane(
     // all of them — and the persisted rows and the gateway have to be told about
     // exactly the same set, or a restart (or the next re-declaration) puts the
     // lanes the pool has already forgiven back out of service.
-    if provider == "antigravity" && state.pool.lock().map_err(|_| "pool lock poisoned")?.antigravity_suspended(&account_id) {
+    let account_pause = if provider == "antigravity" {
+        state.pool.lock().map_err(|_| "pool lock poisoned")?.antigravity_pause(&account_id)
+    } else { None };
+    if let Some(reason) = account_pause {
         let cleared = state.store.clear_lane_pause_reason(
-            &provider, &account_id, asale_protocol::upstream_error::TOS_VIOLATION,
+            &provider, &account_id, reason.as_str(),
         ).await.map_err(err)?;
         if cleared.is_empty() {
             // The asynchronous lane writer has not yet recorded the rejection.
@@ -712,7 +715,7 @@ pub async fn resume_lane(
         }
         let models = {
             let mut pool = state.pool.lock().map_err(|_| "pool lock poisoned")?;
-            pool.set_antigravity_suspended(&account_id, false);
+            pool.clear_antigravity_pause(&account_id, reason);
             pool.lane_views(now_secs()).into_iter()
                 .filter(|v| v.provider == provider && v.account_id == account_id && v.status == "selling")
                 .map(|v| v.model).collect::<Vec<_>>()

@@ -190,6 +190,7 @@
     "reauth": "Sign in again",
     "reconnect": "Reconnect this account",
     "blockedHint": "The provider refused the request (HTTP 403). Check the provider’s notice and resume selling after the issue is resolved.",
+    "statusVerification": "Google account verification required",
     "statusAntigravitySuspended": "Antigravity access suspended",
     "antigravitySuspendedHint": "Google reports that this account’s Antigravity access is suspended for a Terms of Service violation. Check the status and submit an appeal on Google’s official page.",
     "antigravityAppeal": "Appeal with Google",
@@ -291,6 +292,7 @@
       "untradable": "not shared here",
       "unsupported": "upstream has no such model",
       "credits": "needs usage credits — resumes once enabled",
+      "verification_required": "Verify your Google account, then resume selling",
       "client_unsupported": "OAuth client no longer supported; migrate this account",
       "price": "held on price"
     },

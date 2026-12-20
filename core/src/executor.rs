@@ -200,6 +200,8 @@ pub enum TaskOutcome {
     Blocked,
     /// Antigravity explicitly reported a Terms of Service suspension.
     AntigravityTosViolation,
+    /// Google requires the account holder to complete verification.
+    AntigravityVerification,
     /// The upstream has never heard of this model id. See [`unsupported_model`].
     Unsupported,
     /// The OAuth client is rejected for the entire account.
@@ -1276,6 +1278,7 @@ pub async fn execute(
                 TaskOutcome::Unsupported
                 | TaskOutcome::CreditsRequired
                 | TaskOutcome::ClientUnsupported
+                | TaskOutcome::AntigravityVerification
                 | TaskOutcome::AntigravityTosViolation
                 | TaskOutcome::Blocked => (protocol::codes::LANE_UNUSABLE, true),
                 TaskOutcome::ServerError | TaskOutcome::HandedOff => (protocol::codes::UPSTREAM_5XX, true),
@@ -1302,6 +1305,7 @@ pub async fn execute(
                     // may well have room.
                     | TaskOutcome::ModelCapacity { .. }
                     | TaskOutcome::AuthFailed
+                    | TaskOutcome::AntigravityVerification
                     | TaskOutcome::Unsupported
                     | TaskOutcome::CreditsRequired
                     | TaskOutcome::ServerError
@@ -1946,8 +1950,14 @@ fn antigravity_outcome(
     use crate::antigravity_error as ag;
     let text = String::from_utf8_lossy(body);
     let generic_reset = reset_after(now, ag::max_retry_delay(Some(headers), body, now_sys));
-    if status == 403 && is_tos_suspension(&text) {
-        return (Some(TaskOutcome::AntigravityTosViolation), None);
+    if status == 403 {
+        use asale_protocol::upstream_error::{Diagnostic, TOS_VIOLATION, VERIFICATION_REQUIRED};
+        // RPC gateways sometimes strip ErrorInfo and retain only the message.
+        match Diagnostic::from_body(&text).reason {
+            Some(TOS_VIOLATION) => return (Some(TaskOutcome::AntigravityTosViolation), None),
+            Some(VERIFICATION_REQUIRED) => return (Some(TaskOutcome::AntigravityVerification), None),
+            _ => {}
+        }
     }
     if text.contains("UNSUPPORTED_CLIENT") {
         return (Some(TaskOutcome::ClientUnsupported), None);
@@ -3988,6 +3998,27 @@ mod antigravity_outcome_tests {
         match classify_with(429, &headers, json!({"error": {"code": 429, "message": "slow down"}})) {
             TaskOutcome::RateLimited { reset_at } => assert_eq!(reset_at, Some(NOW + 90)),
             other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verification_is_account_scoped_only_on_an_explicit_403() {
+        for body in [
+            json!({"error":{"message":"Verify your account to continue."}}),
+            json!([{"response":{"error":{"message":"Verify your account to continue."}}}]),
+            json!({"error":{"details":[info("VALIDATION_REQUIRED")]}}),
+        ] {
+            assert_eq!(classify(403, body.clone()), TaskOutcome::AntigravityVerification);
+            assert_ne!(antigravity_outcome(400, &HeaderMap::new(), body.to_string().as_bytes(),
+                NOW, std::time::SystemTime::now()).0, Some(TaskOutcome::AntigravityVerification));
+        }
+        for body in [
+            json!({"error":{"message":"Access denied"}}),
+            json!({"error":{"message":"Invalid input: Verify your account to continue."}}),
+            json!({"debug":"Verify your account to continue."}),
+        ] {
+            assert_eq!(antigravity_outcome(403, &HeaderMap::new(), &serde_json::to_vec(&body).unwrap(),
+                NOW, std::time::SystemTime::now()).0, None);
         }
     }
 

@@ -988,23 +988,25 @@ async fn invalid_input_is_rejected_before_touching_anything() {
 #[tokio::test(flavor = "current_thread")]
 async fn resuming_an_antigravity_suspension_preserves_independent_model_pauses() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    let _sb = Sandbox::new("antigravity-resume");
-    let state = signed_in_state().await;
-    let provider = "antigravity";
-    let account = "seller";
-    let model = "gemini-3.5-flash";
-    state.store.upsert_tool(provider, account, "unused", &["oauth"], "oauth").await.unwrap();
-    state.store.set_lane_pause(provider, account, model, "manual", "", 1).await.unwrap();
-    state.store.set_lane_pause(provider, account, "", "tos_violation", "403 reason=tos_violation", 1).await.unwrap();
-    asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
-    assert!(state.pool.lock().unwrap().antigravity_suspended(account));
+    for reason in ["verification_required", "tos_violation"] {
+        let _sb = Sandbox::new(reason);
+        let state = signed_in_state().await;
+        let provider = "antigravity";
+        let account = "seller";
+        let model = "gemini-3.5-flash";
+        state.store.upsert_tool(provider, account, "unused", &["oauth"], "oauth").await.unwrap();
+        state.store.set_lane_pause(provider, account, model, "manual", "", 1).await.unwrap();
+        state.store.set_lane_pause(provider, account, "", reason, "403", 1).await.unwrap();
+        asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
+        assert_eq!(state.pool.lock().unwrap().antigravity_pause(account).unwrap().as_str(), reason);
 
-    commands::resume_lane(&state, provider.into(), account.into(), model.into()).await.unwrap();
-    asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
-    assert!(!state.pool.lock().unwrap().antigravity_suspended(account));
-    let rows = state.store.list_lane_pauses().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].2.as_str(), rows[0].3.as_str()), (model, "manual"));
+        commands::resume_lane(&state, provider.into(), account.into(), model.into()).await.unwrap();
+        asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
+        assert!(state.pool.lock().unwrap().antigravity_pause(account).is_none());
+        let rows = state.store.list_lane_pauses().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].2.as_str(), rows[0].3.as_str()), (model, "manual"));
+    }
 }
 
 /// A model that keeps failing must stop being sold on its own, without taking

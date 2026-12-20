@@ -1999,6 +1999,10 @@ impl TokenProvider for PoolTokens {
                              plan window unaffected; this model retries shortly, other models keep selling";
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::ThirdPartyWall, d, now), d.to_string())
                 }
+                TaskOutcome::AntigravityVerification => {
+                    let d = asale_client_core::antigravity::VERIFICATION_DIAGNOSTIC;
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::AntigravityVerification, d, now), d.to_string())
+                }
                 TaskOutcome::AntigravityTosViolation => {
                     let d = asale_client_core::antigravity::TOS_DIAGNOSTIC;
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::AntigravityTosViolation, d, now), d.to_string())
@@ -2071,7 +2075,7 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         // cannot infer (a model the platform stopped trading is not a rate
         // limit), and `requires_user` alone would collapse them all into two.
         // The gateway identifies a device lane. Only the upstream identifies the suspended account.
-        if reason == PauseReason::TosViolation.as_str() { return; }
+        if matches!(PauseReason::parse(reason), Some(PauseReason::TosViolation | PauseReason::VerificationRequired)) { return; }
         let cause = PauseReason::parse(reason)
             .unwrap_or(if requires_user { PauseReason::Breaker } else { PauseReason::RateLimit });
         let mut touched: Vec<(String, String)> = Vec::new();
@@ -2309,11 +2313,11 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         }
     };
     for (provider, account_id, model, reason, _, _) in &persisted {
-        if provider == "antigravity" && model.is_empty() && reason == PauseReason::TosViolation.as_str() {
+        if provider == "antigravity" && model.is_empty() && matches!(PauseReason::parse(reason), Some(PauseReason::TosViolation | PauseReason::VerificationRequired)) {
             if let Some(account) = fresh.iter_mut().find(|a| &a.provider == provider && &a.account_id == account_id) {
                 // Seed a cold account. For a live account set_accounts preserves the latest
                 // decision, including an explicit resume while this snapshot was being read.
-                account.antigravity_suspended = true;
+                account.antigravity_pause = PauseReason::parse(reason);
             }
         }
     }
@@ -2369,7 +2373,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
                         }
                     }
                 }
-                Some(PauseReason::TosViolation) => {} // already applied to the account above
+                Some(PauseReason::TosViolation | PauseReason::VerificationRequired) => {} // already applied to the account above
                 Some(PauseReason::Blocked) => p.restore_blocked_lane(&provider, &account_id, &model, &err),
                 Some(r) => p.pause_lane(&provider, &account_id, &model, r, 0),
                 None => {}
@@ -2452,7 +2456,7 @@ pub fn spawn_lane_loop(
                         ev.last_error
                     );
                     // One account-wide row (empty model) also covers future models.
-                    let model = if r == PauseReason::TosViolation { "" } else { &ev.model };
+                    let model = if matches!(r, PauseReason::TosViolation | PauseReason::VerificationRequired) { "" } else { &ev.model };
                     if let Err(error) = store.set_lane_pause(&ev.provider, &ev.account_id, model, r.as_str(), &ev.last_error, now_secs()).await {
                         tracing::error!(provider = %ev.provider, account = %ev.account_id, %error, "could not persist pause");
                     }
@@ -3223,6 +3227,42 @@ mod tests {
         }
         reported.sort();
         assert_eq!(reported, ["claude-haiku-4-5", "claude-opus-5", "claude-sonnet-5"]);
+    }
+
+    #[tokio::test]
+    async fn antigravity_verification_hands_off_and_persists_only_the_affected_account() {
+        let provider = "antigravity";
+        let model = "gemini-3.5-flash-lite";
+        let mut pool = AccountPool::new(asale_client_core::Strategy::FillFirst);
+        pool.set_accounts(["one", "two"].map(|id| {
+            let mut account = AccountRuntime::new(provider, id, id).with_models([model, "gemini-helium"]);
+            account.sell_enabled = true;
+            account
+        }).into());
+        let store = Arc::new(LocalStore::open_memory().await.unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = spawn_lane_loop(store.clone(), Default::default(), rx);
+        let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx), store: None };
+        assert!(tokens.has_alternate(provider, model, "one"));
+        tokens.report(provider, "one", model, TaskOutcome::AntigravityVerification);
+        tokens.report(provider, "one", "gemini-helium", TaskOutcome::Success { tokens_used: 1 });
+        {
+            let mut pool = tokens.pool.lock().unwrap();
+            for m in [model, "gemini-helium"] {
+                let picked = pool.pick_for_sale(provider, m, None, now_secs()).unwrap();
+                assert_eq!(picked.account_id, "two");
+                pool.on_success(provider, "two", m, 1);
+            }
+            for lane in pool.lane_views(now_secs()).into_iter().filter(|l| l.account_id == "one") {
+                assert_eq!(lane.paused_reason.as_deref(), Some("verification_required"));
+                assert!(lane.requires_user);
+            }
+        }
+        drop(tokens);
+        writer.await.unwrap();
+        let rows = store.list_lane_pauses().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].0, &*rows[0].1, &*rows[0].2, &*rows[0].3), (provider, "one", "", "verification_required"));
     }
 
     #[tokio::test]

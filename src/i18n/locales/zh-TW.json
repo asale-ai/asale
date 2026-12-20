@@ -190,6 +190,7 @@
     "reauth": "重新登入",
     "reconnect": "重新連接該帳號",
     "blockedHint": "上游拒絕了請求（HTTP 403）。請查看服務商提示，確認問題解決後再恢復賣出。",
+    "statusVerification": "需要驗證 Google 帳號",
     "statusAntigravitySuspended": "Antigravity 存取已暫停",
     "antigravitySuspendedHint": "Google 提示此帳號的 Antigravity 存取因違反服務條款而暫停。請在 Google 官方頁面確認狀態並提出申訴。",
     "antigravityAppeal": "前往 Google 申訴",
@@ -291,6 +292,7 @@
       "untradable": "平台未開放共享",
       "unsupported": "上游沒有該模型",
       "credits": "需開啟額外用量（偵測到後自動恢復）",
+      "verification_required": "請完成 Google 帳號驗證後恢復出售",
       "client_unsupported": "上游已停止支援此用戶端，請遷移帳號",
       "price": "價格低於區間"
     },
