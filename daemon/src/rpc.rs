@@ -596,6 +596,7 @@ rpc_args! {
     ModeArgs       { mode: String }
     // `models` absent → leave the selection unchanged; `[]` → clear it.
     BuyToolArgs    { tool: String, enabled: bool, #[serde(default)] models: Option<Vec<String>> }
+    BuyMcpArgs     { tool: String, enabled: bool }
     PathArgs       { path: String }
     // The agent firewall. `mode` absent on a switch-on falls back to `audit`.
     FirewallToolArgs { tool: String, enabled: bool, #[serde(default)] mode: Option<String> }
@@ -964,6 +965,11 @@ async fn rpc(
         "set_buy_tool" => {
             let p: BuyToolArgs = args(&a)?;
             commands::set_buy_tool(st, p.tool, p.enabled, p.models).await?
+        },
+        // The optional asale MCP server (web search, page reading, images) for a bought tool.
+        "set_buy_mcp" => {
+            let p: BuyMcpArgs = args(&a)?;
+            commands::set_buy_mcp(st, p.tool, p.enabled).await?
         },
         // Agent firewall: the per-tool switch, everything else on the policy,
         // the decision log, and the page's scratchpad.

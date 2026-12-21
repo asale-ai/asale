@@ -486,6 +486,8 @@ pub async fn buy_tools(state: &AppState) -> R<Value> {
             "shadowed_by_desktop_app": shadowed_by_desktop_app,
             "models": buy.models,
             "since": buy.since_ts,
+            "mcp_supported": crate::agent_mcp::supported(tool),
+            "mcp": crate::agent_mcp::present(tool, &state.cfg.gateway_api_base),
         }));
     }
     Ok(json!({ "tools": out, "proxy_base": proxy_base, "repaired": repaired }))
@@ -798,6 +800,12 @@ pub async fn set_buy_tool(
         .await
         .map_err(err)?
         .map_err(err)?;
+        // Claude Code keeps MCP servers outside the files the backup covers, so the
+        // restore alone would leave ours behind. Best-effort: buying is already off.
+        let (t, g) = (tool.clone(), state.cfg.gateway_api_base.clone());
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::agent_mcp::remove(&t, &g)).await {
+            tracing::warn!("could not remove the asale MCP server from {tool}: {e:#}");
+        }
 
         // Switch off and drop the consumed backup in one write.
         state
@@ -816,6 +824,27 @@ pub async fn set_buy_tool(
 
         Ok(json!({ "tool": tool, "enabled": false, "restored": true }))
     }
+}
+
+/// Add or remove the asale MCP server (`web_search`, `web_fetch`, `generate_image`) for a
+/// tool that is buying. Offered when the switch goes on, and changeable while it stays on.
+pub async fn set_buy_mcp(state: &std::sync::Arc<AppState>, tool: String, enabled: bool) -> R<Value> {
+    if !crate::agent_mcp::supported(&tool) {
+        return Err(cmd_err!("errors.tool.mcpUnsupported", format!("{tool} cannot take the asale MCP server"), tool = tool_config::label(&tool)));
+    }
+    let gateway = state.cfg.gateway_api_base.clone();
+    if enabled {
+        if !state.store.buy_tool(&tool).await.map_err(err)?.enabled {
+            return Err(cmd_err!("errors.tool.mcpNeedsBuying", "turn buying on for this tool first", tool = tool_config::label(&tool)));
+        }
+        let key = ensure_consumer_key(state).await?;
+        let t = tool.clone();
+        tokio::task::spawn_blocking(move || crate::agent_mcp::add(&t, &gateway, &key)).await.map_err(err)?.map_err(err)?;
+    } else {
+        let t = tool.clone();
+        tokio::task::spawn_blocking(move || crate::agent_mcp::remove(&t, &gateway)).await.map_err(err)?.map_err(err)?;
+    }
+    Ok(json!({ "tool": tool, "mcp": enabled }))
 }
 
 /// Resolve (or mint) the consumer API key a bought-through tool presents to the
@@ -857,7 +886,7 @@ pub(crate) async fn mint_consumer_key(state: &AppState) -> R<String> {
 ///
 /// Minting a key does not only produce a new one — it invalidates the old one,
 /// and that old one is what is sitting in `~/.claude/settings.json`,
-/// `~/.codex/auth.json` and `~/.gemini/.env` right now. Left alone, every tool
+/// `~/.codex/config.toml` and `~/.gemini/.env` right now. Left alone, every tool
 /// pointed at the proxy would start answering `401 unknown api key` the moment
 /// the key is regenerated, which reads as "asale broke" rather than "the key
 /// you replaced is the key they were holding".
@@ -878,6 +907,12 @@ pub async fn refresh_buy_tool_keys(state: &AppState, key: &str) -> R<Vec<String>
             .await
             .map_err(err)?
             .map_err(err)?;
+        // The MCP server authenticates with the same key, so it moves with it.
+        let (t, g, k) = (tool.to_string(), state.cfg.gateway_api_base.clone(), key.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            if crate::agent_mcp::present(&t, &g) { crate::agent_mcp::add(&t, &g, &k) } else { Ok(()) }
+        })
+        .await;
         refreshed.push(tool.to_string());
     }
     if !refreshed.is_empty() {

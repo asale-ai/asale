@@ -463,7 +463,12 @@
     "maxPriceTitle": "買い入れ価格の上限",
     "maxPriceSave": "保存",
     "maxPriceHint": "市場価格が定価の {{pct}}% を超えるとリクエストを拒否します。このマシンのツールにのみ適用され、他所で使う API キーは「API キー」ページで設定する独自の上限に従います。",
-    "maxPriceHintOff": "空欄の場合は API キーの価格上限を使います。"
+    "maxPriceHintOff": "空欄の場合は API キーの価格上限を使います。",
+    "mcpTitle": "Asale MCP も追加する",
+    "mcpHint": "公式アカウントにサインインしなくても、Web 検索・ページ読み込み・画像生成を使えるようにします。利用ごとに Asale ウォレットから課金されます。不要ならチェックを外してください。",
+    "mcpOnDone": "{{tool}} に Asale MCP を追加しました。",
+    "mcpOffDone": "{{tool}} から Asale MCP を削除しました。",
+    "mcpAddFailed": "{{tool}} は Asale 経由になりましたが、MCP を追加できませんでした：{{reason}}"
   },
   "apikeys": {
     "title": "API キー",
@@ -1518,7 +1523,9 @@
       "configMissing": "{{path}} はまだ作成されておらず、そのフォルダも存在しません。",
       "defaultModelsUnavailable": "{{tool}} の初期モデルがマーケット一覧に見つかりません。一覧を更新するか、モデルを手動選択してから買入を開始してください。",
       "configUnparsable": "{{path}} は正しい YAML ではありません。{{tool}} は解析できない設定ファイルを丸ごと無視するため、購入設定を書き込んでも成功と表示されるだけで実際には何も変わりません。ファイルを修正してから（{{tool}} は起動時に問題の行を指摘します）、購入スイッチを入れ直してください。",
-      "openFailed": "ファイルを開けませんでした。このマシンには開けるアプリケーションが設定されていません。"
+      "openFailed": "ファイルを開けませんでした。このマシンには開けるアプリケーションが設定されていません。",
+      "mcpUnsupported": "{{tool}} には Asale MCP を追加できません。",
+      "mcpNeedsBuying": "先に {{tool}} の購入をオンにしてください。"
     },
     "cli": {
       "unknownProvider": "サポートされていない CLI です。Claude / Codex / Gemini から選んでください。",

@@ -11,6 +11,7 @@
 //!   - a headless Linux box can run `asaled --bind 0.0.0.0:9700` and be used
 //!     remotely from any browser (B/S), gated by the daemon token.
 
+pub mod agent_mcp;
 pub mod auth_store;
 mod claude_refresh;
 pub mod cli_scan;

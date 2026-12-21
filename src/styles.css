@@ -2816,6 +2816,8 @@ table.tbl .td-note { font-size: var(--fs-micro); color: var(--fg-3); font-weight
   gap: var(--s8); align-items: start; font-size: var(--fs-sub); cursor: pointer;
 }
 .cert-consent input { margin-top: var(--s2); }
+.mcp-option > span { display: flex; flex-direction: column; gap: var(--s2); }
+.mcp-option .acct-sub-label { margin: 0; }
 .check-head {
   display: flex; align-items: baseline; justify-content: space-between;
   gap: var(--s8);

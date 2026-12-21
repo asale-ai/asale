@@ -105,6 +105,9 @@ export function Consume() {
   const [scanning, setScanning] = useState(false);
   /** Config files with an open in flight, keyed by path. */
   const [opening, setOpening] = useState<Record<string, boolean>>({});
+  /** Whether to add the asale MCP server when a tool's switch goes on. Ticked
+   *  unless the user unticked it; once buying, the box shows the config instead. */
+  const [mcpWanted, setMcpWanted] = useState<Record<string, boolean>>({});
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -286,7 +289,15 @@ export function Consume() {
         enabled,
         ...(nextModels === undefined ? {} : { models: nextModels }),
       });
-      if (enabled !== tool.enabled) {
+      // Buying is on either way; an MCP server that could not be added is
+      // reported on its own, not as a failed switch.
+      let mcpFailed = "";
+      if (enabled && !tool.enabled && tool.mcp_supported && (mcpWanted[tool.id] ?? true)) {
+        await invoke("set_buy_mcp", { tool: tool.id, enabled: true }).catch((e) => { mcpFailed = errText(e); });
+      }
+      if (mcpFailed) {
+        setErr(t("consume.mcpAddFailed", { tool: tool.label, reason: mcpFailed }));
+      } else if (enabled !== tool.enabled) {
         setMsg(enabled ? t("consume.buyOnDone", { tool: tool.label }) : t("consume.buyOffDone", { tool: tool.label }));
       } else if (nextModels !== undefined) {
         setMsg(t("consume.modelsDone", { tool: tool.label }));
@@ -303,6 +314,29 @@ export function Consume() {
       if (isSignedOut(e)) gotoSignIn((e as DaemonError).key);
       await loadTools(); // roll the optimistic update back to server truth
     } finally {
+      setPending((p) => ({ ...p, [tool.id]: false }));
+    }
+  }
+
+  /** The MCP box. Before buying it only records the choice; while buying it
+   *  adds or removes the server right away. */
+  async function setMcp(tool: BuyTool, on: boolean) {
+    if (!tool.enabled) {
+      setMcpWanted((w) => ({ ...w, [tool.id]: on }));
+      return;
+    }
+    setErr(""); setMsg("");
+    setPending((p) => ({ ...p, [tool.id]: true }));
+    setTools((list) => list.map((x) => (x.id === tool.id ? { ...x, mcp: on } : x)));
+    try {
+      await invoke("set_buy_mcp", { tool: tool.id, enabled: on });
+      setMsg(t(on ? "consume.mcpOnDone" : "consume.mcpOffDone", { tool: tool.label }));
+      setRestart((r) => ({ ...r, [tool.id]: true }));
+      scanProcs();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      await loadTools();
       setPending((p) => ({ ...p, [tool.id]: false }));
     }
   }
@@ -446,6 +480,24 @@ export function Consume() {
                       <span className="track" />
                     </label>
                   </div>
+
+                  {/* Optional, and ticked unless the user says otherwise:
+                      bought through asale, these tools lose the web search and
+                      image generation that come with their vendor's sign-in. */}
+                  {tool.mcp_supported && tool.installed && (
+                    <label className="cert-consent mcp-option">
+                      <input
+                        type="checkbox"
+                        checked={tool.enabled ? tool.mcp : (mcpWanted[tool.id] ?? true)}
+                        onChange={(e) => setMcp(tool, e.target.checked)}
+                        disabled={!inTauri || busy}
+                      />
+                      <span>
+                        <b>{t("consume.mcpTitle")}</b>
+                        <span className="acct-sub-label after">{t("consume.mcpHint")}</span>
+                      </span>
+                    </label>
+                  )}
 
                   {drifted && (
                     <div className="callout warn compact">

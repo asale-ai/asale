@@ -463,7 +463,12 @@
     "maxPriceTitle": "Highest price to buy at",
     "maxPriceSave": "Save",
     "maxPriceHint": "Requests are refused when the market is asking more than {{pct}}% of list price. Applies to the tools on this machine; a key used from somewhere else carries its own ceiling, set on the API keys page.",
-    "maxPriceHintOff": "Follow the API key price limit when this field is empty."
+    "maxPriceHintOff": "Follow the API key price limit when this field is empty.",
+    "mcpTitle": "Also add the Asale MCP server",
+    "mcpHint": "Gives this tool web search, page reading and image generation without its vendor sign-in, billed per call to your Asale wallet. Untick if you do not want it.",
+    "mcpOnDone": "Added the Asale MCP server to {{tool}}.",
+    "mcpOffDone": "Removed the Asale MCP server from {{tool}}.",
+    "mcpAddFailed": "{{tool}} now routes through Asale, but the MCP server could not be added: {{reason}}"
   },
   "apikeys": {
     "title": "API keys",
@@ -1518,7 +1523,9 @@
       "configMissing": "There is no config at {{path}} yet, and its folder does not exist either.",
       "defaultModelsUnavailable": "Default models for {{tool}} could not be found in the market catalog. Refresh the catalog or select models manually before buying.",
       "configUnparsable": "{{path}} is not valid YAML. {{tool}} ignores a config file it cannot parse, so writing the buy settings into it would report success and change nothing. Fix the file ({{tool}} names the offending line on startup), then switch buying on again.",
-      "openFailed": "Could not open the file — this machine has no application set to open it."
+      "openFailed": "Could not open the file — this machine has no application set to open it.",
+      "mcpUnsupported": "{{tool}} cannot take the Asale MCP server.",
+      "mcpNeedsBuying": "Turn buying on for {{tool}} first."
     },
     "cli": {
       "unknownProvider": "Unsupported CLI. Choose Claude, Codex or Gemini.",

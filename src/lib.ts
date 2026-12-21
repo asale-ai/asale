@@ -860,6 +860,10 @@ export interface BuyTool {
   /** Models this tool may buy; empty = any model the market offers. */
   models: string[];
   since: number;
+  /** Can this tool take the asale MCP server (web search, page reading, images)? */
+  mcp_supported: boolean;
+  /** Is the asale MCP server in this tool's config right now? */
+  mcp: boolean;
 }
 export interface BuyTools {
   tools: BuyTool[];

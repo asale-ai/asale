@@ -463,7 +463,12 @@
     "maxPriceTitle": "最高買入價",
     "maxPriceSave": "儲存",
     "maxPriceHint": "市場要價高於官方價的 {{pct}}% 時拒絕成交。只對本機的工具生效；在別處使用的 Key 依它自己的上限，於「API Key」頁設定。",
-    "maxPriceHintOff": "留空時使用 API Key 的買入上限。"
+    "maxPriceHintOff": "留空時使用 API Key 的買入上限。",
+    "mcpTitle": "同時新增 Asale MCP",
+    "mcpHint": "讓工具不登入官方帳號也能聯網搜尋、讀取網頁和生成圖片，按次從 Asale 錢包扣費。不需要可取消勾選。",
+    "mcpOnDone": "已為 {{tool}} 新增 Asale MCP。",
+    "mcpOffDone": "已從 {{tool}} 移除 Asale MCP。",
+    "mcpAddFailed": "{{tool}} 已切換至 Asale，但 MCP 未能新增：{{reason}}"
   },
   "apikeys": {
     "title": "API 金鑰",
@@ -1518,7 +1523,9 @@
       "configMissing": "{{path}} 尚未產生，所在資料夾也不存在。",
       "defaultModelsUnavailable": "無法從市場目錄取得 {{tool}} 的預設模型。請重新整理模型目錄，或手動選取模型後再開始買入。",
       "configUnparsable": "{{path}} 不是合法的 YAML。{{tool}} 遇到讀不了的設定檔會整個忽略它，把買入設定寫進去只會顯示成功、實際什麼都不改。請先修好這個檔案（{{tool}} 啟動時會指出出錯的那一行），再打開買入開關。",
-      "openFailed": "無法開啟該檔案——這台機器沒有可以開啟它的程式。"
+      "openFailed": "無法開啟該檔案——這台機器沒有可以開啟它的程式。",
+      "mcpUnsupported": "{{tool}} 不支援新增 Asale MCP。",
+      "mcpNeedsBuying": "請先為 {{tool}} 開啟買入。"
     },
     "cli": {
       "unknownProvider": "不支援的 CLI，請選擇 Claude、Codex 或 Gemini。",
