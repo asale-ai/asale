@@ -2,7 +2,7 @@
 //!
 //! The server owns the keys; this module owns the one thing the server cannot
 //! see — **which key the tools on this machine are actually holding**. That is
-//! `~/.claude/settings.json`, `~/.codex/auth.json` and friends, written by the
+//! `~/.claude/settings.json`, `~/.codex/config.toml` and friends, written by the
 //! buy switch, and nothing on the web can reach it.
 //!
 //! So the interesting operation here is not "create a key" but *adopting* one:

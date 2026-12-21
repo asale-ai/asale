@@ -866,8 +866,8 @@ async fn a_tool_that_is_buying_is_not_a_source_of_sellable_accounts() {
 }
 
 /// The sharpest case: with the buy switch on and no ChatGPT login of its own,
-/// `~/.codex/auth.json` holds nothing but asale's *own* consumer key. Importing
-/// it would put that key up for sale — the market buying its own key back.
+/// the only credential Codex has is asale's *own* consumer key. Importing it
+/// would put that key up for sale — the market buying its own key back.
 #[tokio::test(flavor = "current_thread")]
 async fn the_consumer_key_a_buy_switch_writes_is_never_offered_for_sale() {
     let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -875,8 +875,14 @@ async fn the_consumer_key_a_buy_switch_writes_is_never_offered_for_sale() {
     let state = signed_in_state().await;
 
     commands::set_buy_tool(&state, "codex".into(), true, None).await.expect("buy on");
-    let auth = std::fs::read_to_string(format!("{}/.codex/auth.json", std::env::var("HOME").unwrap())).unwrap();
-    assert!(auth.contains("sk-asale-test"), "precondition: our key is the only credential there");
+    // The key now rides on the provider in config.toml; auth.json is left to
+    // the user's own login, so a signed-out Codex starts without one.
+    let home = std::env::var("HOME").unwrap();
+    let config = std::fs::read_to_string(format!("{home}/.codex/config.toml")).unwrap();
+    assert!(config.contains("sk-asale-test"), "precondition: our key is on the provider");
+    assert!(!config.contains("requires_openai_auth"), "no ChatGPT sign-in is demanded");
+    let auth = std::fs::read_to_string(format!("{home}/.codex/auth.json")).unwrap_or_default();
+    assert!(!auth.contains("sk-asale-test"), "our key is not written into auth.json");
 
     let all = commands::import_cli_all(&state).await.expect("scan");
     assert!(all["imported"].as_array().unwrap().is_empty());

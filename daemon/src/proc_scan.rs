@@ -135,6 +135,10 @@ pub fn scan() -> Option<Vec<(&'static str, Running)>> {
 /// Which tool, if any, this process is an instance of.
 fn tool_of(p: &Proc) -> Option<&'static str> {
     let hay = p.cmd.replace('\\', "/").to_lowercase();
+    // The bundled app-server follows its desktop host, never a CLI terminal.
+    if hay.contains("/chatgpt.app/contents/") || hay.contains("/codex.app/contents/") {
+        return None;
+    }
     let base = exe_name(&p.cmd).to_lowercase();
     // Markers before names, across the whole table: a path that names one
     // tool's package outranks an executable whose bare name happens to be
@@ -278,6 +282,14 @@ mod tests {
         };
         assert_eq!(exe_name(&p.cmd), "node");
         assert_eq!(tool_of(&p), Some("gemini"));
+    }
+
+    #[test]
+    fn desktop_codex_is_not_a_terminal_session() {
+        let mut p = Proc { pid: 2, parent: 1, cmd: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex app-server".into() };
+        assert_eq!(tool_of(&p), None);
+        p.cmd = "/usr/local/bin/codex".into();
+        assert_eq!(tool_of(&p), Some("codex"));
     }
 
     #[test]

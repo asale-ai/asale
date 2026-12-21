@@ -14,8 +14,7 @@
 //!              mode is the way in — a config profile under its own user-data
 //!              directory, four files, see `apply_claude_desktop`.
 //!   codex    → `~/.codex/config.toml` (`model_provider` + `[model_providers.asale]`
-//!              + `model` + `model_catalog_json`) and `~/.codex/auth.json`
-//!              (`OPENAI_API_KEY`)
+//!              + `model` + `model_catalog_json`). Login stays in auth.json.
 //!   gemini   → `~/.gemini/.env` (`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`)
 //!   openclaw → `~/.openclaw/openclaw.json`
 //!   hermes   → `<hermes_home()>/config.yaml` — the one tool not under a
@@ -210,7 +209,7 @@ const GEMINI_API_KEY: &str = "GEMINI_API_KEY";
 const GEMINI_MODEL: &str = "GEMINI_MODEL";
 
 // ── Codex keys ─────────────────────────────────────────────────────────────
-const CODEX_API_KEY: &str = "OPENAI_API_KEY";
+const CODEX_LOGIN: &str = "requires_openai_auth";
 /// The `[model_providers.<id>]` entry asale owns. Named distinctly so a restore
 /// can identify exactly what we added without guessing.
 const CODEX_PROVIDER_ID: &str = "asale";
@@ -434,7 +433,7 @@ pub fn config_paths(tool: &str) -> Vec<PathBuf> {
                 threep.join(CD_LIBRARY_DIR).join(format!("{CD_PROFILE_ID}.json")),
             ]
         }
-        "codex" => vec![d.join("config.toml"), d.join("auth.json")],
+        "codex" => vec![d.join("config.toml")],
         // `.env` carries the endpoint and key; `settings.json` carries the one
         // thing the CLI will not start without — see `apply_gemini`.
         "gemini" => vec![d.join(".env"), d.join("settings.json")],
@@ -467,6 +466,10 @@ pub fn installed(tool: &str) -> bool {
         // Shell startup files exist even when the CLI has never been installed.
         return binary_on_path("agy") || home().join(".local/bin/agy").is_file()
             || home().join("AppData/Local/agy/bin/agy.exe").is_file();
+    }
+    #[cfg(target_os = "macos")]
+    if tool == "codex" && (desktop_bundle("ChatGPT").is_some() || desktop_bundle("Codex").is_some()) {
+        return true;
     }
     if tool_dir(tool).is_dir() || config_paths(tool).iter().any(|p| p.exists()) {
         return true;
@@ -512,6 +515,17 @@ pub fn claude_desktop_installed() -> bool {
     .into_iter()
     .flatten()
     .any(|p| p.is_dir())
+}
+
+#[cfg(target_os = "macos")]
+pub fn desktop_bundle(name: &str) -> Option<PathBuf> {
+    [PathBuf::from("/Applications"), home().join("Applications")].into_iter()
+        .map(|dir| dir.join(format!("{name}.app")))
+        .find(|bundle| {
+            let resources = bundle.join("Contents/Resources");
+            bundle.join("Contents/MacOS").join(name).is_file()
+                && (name != "ChatGPT" || resources.join("codex-cli").exists() || resources.join("codex").exists())
+        })
 }
 
 fn binary_on_path(name: &str) -> bool {
@@ -695,7 +709,7 @@ pub fn points_at_proxy(tool: &str) -> bool {
 /// catalog is rebuilt (see `codex_catalog::matches_installed_codex`).
 pub fn needs_reapply(tool: &str) -> bool {
     !points_at_proxy(tool)
-        || (tool == "codex" && (!crate::codex_catalog::matches_installed_codex() || !codex_has_bearer()))
+        || (tool == "codex" && (!crate::codex_catalog::matches_installed_codex() || !codex_provider_current()))
 
 }
 
@@ -724,12 +738,28 @@ pub fn claude_desktop_models_match(models: &[String]) -> bool {
     profile.get("inferenceModels") == Some(&desktop_menu(models))
 }
 
+// Requiring sign-in with an expired token can block startup before the
+// provider gets a request. The provider bearer handles inference either way.
+fn codex_signed_in() -> bool {
+    let auth = read_json(&tool_dir("codex").join("auth.json"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs();
+    auth.pointer("/tokens/access_token").and_then(Value::as_str)
+        .and_then(asale_client_core::cli_import::jwt_claims)
+        .and_then(|claims| claims["exp"].as_u64())
+        .is_some_and(|exp| exp > now)
+}
+
 /// Configs written before the provider carried its own bearer 401 on Codex
 /// >= 0.153 while still pointing at the proxy; this makes them reapply.
-fn codex_has_bearer() -> bool {
+fn codex_provider_current() -> bool {
     read_raw(&primary_config_path("codex"))
         .and_then(|raw| raw.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|doc| doc.get("model_providers")?.get(CODEX_PROVIDER_ID)?.get(CODEX_BEARER)?.as_str().map(|s| !s.is_empty()))
+        .and_then(|doc| {
+            let provider = doc.get("model_providers")?.get(CODEX_PROVIDER_ID)?;
+            let login = provider.get(CODEX_LOGIN).and_then(|v| v.as_bool()).unwrap_or(false);
+            Some(!provider.get(CODEX_BEARER)?.as_str()?.is_empty() && login == codex_signed_in())
+        })
         .unwrap_or(false)
 }
 
@@ -905,6 +935,8 @@ pub fn restore(tool: &str, backup: &Backup) -> Result<()> {
     anyhow::ensure!(known(tool), "unknown tool: {tool}");
     for f in &backup.files {
         let path = PathBuf::from(&f.path);
+        // Older backups include auth.json. Never roll back a refreshed login.
+        if tool == "codex" && path.ends_with("auth.json") { continue; }
         if tool == "antigravity" && path != tool_dir(tool).join("asale-buy.json")
             && path != tool_dir(tool).join("asale-env.sh") {
             restore_antigravity_user_file(&path, f.raw.as_deref())?;
@@ -1075,8 +1107,7 @@ fn strip_cd_meta(raw: &str) -> Option<String> {
 // ── Codex ──────────────────────────────────────────────────────────────────
 
 fn apply_codex(base_url: &str, token: &str, models: &[String]) -> Result<()> {
-    let paths = config_paths("codex");
-    let (config_path, auth_path) = (&paths[0], &paths[1]);
+    let config_path = &primary_config_path("codex");
 
     // config.toml — format-preserving edit so the user's comments/layout survive.
     let raw = read_raw(config_path).unwrap_or_default();
@@ -1101,6 +1132,9 @@ fn apply_codex(base_url: &str, token: &str, models: &[String]) -> Result<()> {
         // provider and ignores OPENAI_API_KEY, so the proxy answers 401. A
         // provider-level bearer wins over both.
         entry[CODEX_BEARER] = toml_edit::value(token);
+        if codex_signed_in() {
+            entry[CODEX_LOGIN] = toml_edit::value(true);
+        }
         tbl.insert(CODEX_PROVIDER_ID, toml_edit::Item::Table(entry));
     }
 
@@ -1142,12 +1176,7 @@ fn apply_codex(base_url: &str, token: &str, models: &[String]) -> Result<()> {
             }
         }
     }
-    write_atomic(config_path, &doc.to_string())?;
-
-    // auth.json — Codex reads the bearer for the active provider from here.
-    let mut auth = read_json(auth_path).as_object().cloned().unwrap_or_default();
-    auth.insert(CODEX_API_KEY.to_string(), Value::String(token.to_string()));
-    write_atomic(auth_path, &serde_json::to_string_pretty(&Value::Object(auth))?)
+    write_atomic(config_path, &doc.to_string())
 }
 
 /// Remove the catalog we generated, and with `also_model` the `model` key that
@@ -2202,7 +2231,6 @@ fn strip_ours(tool: &str, path: &Path) -> Result<()> {
         // has run on, where `apply`'s snapshot restores it verbatim anyway.
         ("claude-desktop", _) => strip_json_keys(&raw, &[CD_MODE_KEY]),
         ("codex", "config.toml") => strip_codex_config(&raw),
-        ("codex", "auth.json") => strip_json_keys(&raw, &[CODEX_API_KEY]),
         ("openclaw", _) => strip_openclaw(&raw),
         ("hermes", _) => strip_hermes(&raw),
         ("opencode", _) => strip_opencode(&raw),
@@ -2727,6 +2755,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_keeps_login_across_apply_expiry_and_legacy_restore() {
+        with_temp_home(|| {
+            let auth = tool_dir("codex").join("auth.json");
+            let live = r#"{"tokens":{"access_token":"a.eyJleHAiOjQxMDI0NDQ4MDB9.b"},"OPENAI_API_KEY":"personal"}"#;
+            write_atomic(&auth, live).unwrap();
+            let mut backup = apply("codex", "http://localhost", "buyer", &[]).unwrap();
+            assert_eq!(backup.files.len(), 1);
+            assert_eq!(read_raw(&auth).unwrap(), live);
+            assert!(read_raw(&primary_config_path("codex")).unwrap().contains("requires_openai_auth = true"));
+            let expired = r#"{"tokens":{"access_token":"a.eyJleHAiOjF9.b"}}"#;
+            write_atomic(&auth, expired).unwrap();
+            assert!(!codex_provider_current());
+            apply("codex", "http://localhost", "rotated", &[]).unwrap();
+            assert!(!read_raw(&primary_config_path("codex")).unwrap().contains(CODEX_LOGIN));
+            backup.files.push(FileBackup { path: auth.display().to_string(), raw: Some(live.into()) });
+            restore("codex", &backup).unwrap();
+            assert_eq!(read_raw(&auth).unwrap(), expired);
+        });
+    }
+
+    #[test]
     fn codex_switches_active_provider_and_restores() {
         with_temp_home(|| {
             codex_stub(&["gpt-5.5", "gpt-5.2", "gpt-5.4"]);
@@ -2745,7 +2794,7 @@ mod tests {
             assert_eq!(current_base_url("codex").as_deref(), Some("http://127.0.0.1:9787/v1"));
             let cfg = read_raw(&paths[0]).unwrap();
             assert!(cfg.contains("[model_providers.openai]"), "user's provider preserved");
-            assert_eq!(read_json(&paths[1]).get(CODEX_API_KEY).unwrap(), "sk-asale-codex");
+            assert!(!cfg.contains(CODEX_LOGIN));
 
             let doc = cfg.parse::<toml_edit::DocumentMut>().unwrap();
             assert_eq!(
@@ -2758,7 +2807,7 @@ mod tests {
                 Some("sk-asale-codex"),
                 "a ChatGPT-signed-in Codex ignores OPENAI_API_KEY"
             );
-            assert!(codex_has_bearer(), "an old config without it gets reapplied");
+            assert!(codex_provider_current(), "an old config without it gets reapplied");
             assert_eq!(
                 doc[CODEX_MODEL].as_str(),
                 Some("gpt-5.5"),
@@ -2797,7 +2846,7 @@ mod tests {
 
             restore("codex", &backup).unwrap();
             assert_eq!(read_raw(&paths[0]).unwrap(), original, "restore is byte-exact");
-            assert!(read_raw(&paths[1]).is_none(), "auth.json we created is removed");
+            assert!(!tool_dir("codex").join("auth.json").exists());
             assert!(!crate::codex_catalog::path().exists(), "the generated catalog goes with it");
             assert!(!crate::codex_catalog::aliases_path().exists(), "and the alias table");
         });

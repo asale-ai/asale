@@ -18,6 +18,7 @@
 //!            view (`?view=panel`), so the numbers on it are the numbers on the
 //!            dashboard rather than a second implementation that can disagree.
 
+mod launch;
 mod tray;
 mod updater;
 static EMBEDDED_DAEMON: AtomicBool = AtomicBool::new(false);
@@ -132,6 +133,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .invoke_handler(tauri::generate_handler![
+            launch::buy_launch,
             show_main_window,
             hide_tray_panel,
             resize_panel,
