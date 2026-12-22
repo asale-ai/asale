@@ -9,7 +9,7 @@
 //! forwards model traffic). Removal only ever touches an `asale` entry whose URL is ours, so a
 //! server of the same name the user set up themselves is left alone.
 
-use crate::tool_config::{primary_config_path, write_atomic};
+use crate::tool_config::{config_paths, primary_config_path, tool_dir, write_atomic};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ const CODEX_TOOL_TIMEOUT_SECS: i64 = 300;
 
 /// The tools that can take the server.
 pub fn supported(tool: &str) -> bool {
-    matches!(tool, "claude" | "codex" | "opencode")
+    matches!(tool, "claude" | "claude-desktop" | "codex" | "opencode" | "antigravity-desktop" | "antigravity" | "openclaw" | "hermes")
 }
 
 pub fn url(gateway: &str) -> String {
@@ -29,9 +29,11 @@ pub fn url(gateway: &str) -> String {
 
 /// The file the entry lives in. Claude Code keeps user-scoped MCP servers in `~/.claude.json`,
 /// not in the `settings.json` the buy switch writes.
-fn path(tool: &str) -> PathBuf {
+pub(crate) fn path(tool: &str) -> PathBuf {
     match tool {
         "claude" => crate::state::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".claude.json"),
+        "claude-desktop" => config_paths(tool)[3].clone(),
+        "antigravity" | "antigravity-desktop" => tool_dir("gemini").join("config/mcp_config.json"),
         _ => primary_config_path(tool),
     }
 }
@@ -43,6 +45,7 @@ pub fn present(tool: &str, gateway: &str) -> bool {
     }
     let raw = std::fs::read_to_string(path(tool)).unwrap_or_default();
     match tool {
+        "hermes" => crate::tool_config::hermes_mcp_url(&raw).as_deref() == Some(url(gateway).as_str()),
         "codex" => codex_url(&raw).as_deref() == Some(url(gateway).as_str()),
         _ => json_url(tool, &raw).as_deref() == Some(url(gateway).as_str()),
     }
@@ -52,8 +55,13 @@ pub fn present(tool: &str, gateway: &str) -> bool {
 pub fn add(tool: &str, gateway: &str, key: &str) -> Result<()> {
     anyhow::ensure!(supported(tool), "{tool} does not take MCP servers from asale");
     let path = path(tool);
-    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let next = match tool {
+        "hermes" => crate::tool_config::hermes_mcp_put(&raw, &url(gateway), key)?,
         "codex" => codex_put(&raw, &url(gateway), key)?,
         _ => json_put(tool, &raw, &url(gateway), key)?,
     };
@@ -68,6 +76,7 @@ pub fn remove(tool: &str, gateway: &str) -> Result<()> {
     let path = path(tool);
     let Ok(raw) = std::fs::read_to_string(&path) else { return Ok(()) };
     let next = match tool {
+        "hermes" => crate::tool_config::hermes_mcp_drop(&raw, &url(gateway)),
         "codex" => codex_drop(&raw, &url(gateway)),
         _ => json_drop(tool, &raw, &url(gateway)),
     };
@@ -88,6 +97,7 @@ fn codex_put(raw: &str, url: &str, key: &str) -> Result<String> {
     let mut doc = raw.parse::<toml_edit::DocumentMut>().context("config.toml is not valid TOML")?;
     let servers = doc.entry("mcp_servers").or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
     let servers = servers.as_table_mut().context("mcp_servers in config.toml is not a table")?;
+    anyhow::ensure!(!servers.contains_key(NAME) || codex_url(raw).as_deref() == Some(url), "another MCP server is named asale");
     servers.set_implicit(true);
     let mut entry = toml_edit::Table::new();
     entry["url"] = toml_edit::value(url);
@@ -112,37 +122,70 @@ fn codex_drop(raw: &str, url: &str) -> Option<String> {
     Some(doc.to_string())
 }
 
-// ── Claude Code (`mcpServers` in ~/.claude.json) and opencode (`mcp`) ────────
+// Desktop uses an array in the active third-party profile. Other JSON clients
+// keep a map keyed by server name, sometimes nested under another section.
+fn json_path(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "opencode" => &["mcp"],
+        "openclaw" => &["mcp", "servers"],
+        "claude-desktop" => &["managedMcpServers"],
+        _ => &["mcpServers"],
+    }
+}
 
-fn json_key(tool: &str) -> &'static str {
-    if tool == "opencode" { "mcp" } else { "mcpServers" }
+fn url_field(tool: &str) -> &'static str {
+    match tool {
+        "antigravity" | "antigravity-desktop" => "serverUrl",
+        _ => "url",
+    }
 }
 
 fn json_url(tool: &str, raw: &str) -> Option<String> {
     let root: Value = serde_json::from_str(raw).ok()?;
-    root.get(json_key(tool))?.get(NAME)?.get("url")?.as_str().map(str::to_string)
+    let servers = json_path(tool).iter().try_fold(&root, |v, k| v.get(*k))?;
+    let entry = if tool == "claude-desktop" {
+        servers.as_array()?.iter().find(|v| v["name"] == NAME)?
+    } else {
+        servers.get(NAME)?
+    };
+    entry.get(url_field(tool))?.as_str().map(str::to_string)
 }
 
 fn json_put(tool: &str, raw: &str, url: &str, key: &str) -> Result<String> {
-    // Like the buy switch itself, never rewrite a file whose comments would be lost.
-    let mut root = if raw.trim().is_empty() {
+    let mut root: Map<String, Value> = if raw.trim().is_empty() {
         Map::new()
     } else {
-        serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .context("the config is not plain JSON; asale will not rewrite a config whose comments it would drop")?
+        serde_json::from_str(raw).context("the config is not a plain JSON object")?
     };
+    let headers = json!({"Authorization": format!("Bearer {key}")});
     let entry = match tool {
-        "opencode" => json!({ "type": "remote", "url": url, "headers": { "Authorization": format!("Bearer {key}") }, "enabled": true }),
-        _ => json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {key}") } }),
+        "claude-desktop" => json!({"name": NAME, "transport": "http", "url": url, "headers": headers}),
+        "opencode" => json!({"type": "remote", "url": url, "headers": headers, "enabled": true}),
+        "openclaw" => json!({"transport": "streamable-http", "url": url, "headers": headers}),
+        "antigravity-desktop" | "antigravity" => json!({(url_field(tool)): url, "headers": headers}),
+        "claude" => json!({"type": "http", "url": url, "headers": headers}),
+        _ => anyhow::bail!("unknown MCP configuration for {tool}"),
     };
-    let servers = root.entry(json_key(tool)).or_insert_with(|| Value::Object(Map::new()));
-    if !servers.is_object() {
-        *servers = Value::Object(Map::new());
+    if tool == "claude-desktop" {
+        let servers = root.entry("managedMcpServers").or_insert_with(|| json!([]))
+            .as_array_mut().context("managedMcpServers must be an array")?;
+        for existing in servers.iter().filter(|v| v["name"] == NAME) {
+            anyhow::ensure!(existing["url"] == url, "another MCP server is named asale");
+        }
+        servers.retain(|v| v["name"] != NAME);
+        servers.push(entry);
+    } else {
+        let mut servers = &mut root;
+        for field in json_path(tool) {
+            servers = servers.entry(*field).or_insert_with(|| json!({}))
+                .as_object_mut().context("invalid MCP server mapping")?;
+        }
+        if let Some(existing) = servers.get(NAME) {
+            anyhow::ensure!(existing[url_field(tool)] == url, "another MCP server is named asale");
+        }
+        servers.insert(NAME.into(), entry);
     }
-    servers.as_object_mut().unwrap().insert(NAME.into(), entry);
-    Ok(serde_json::to_string_pretty(&Value::Object(root))?)
+    Ok(serde_json::to_string_pretty(&root)?)
 }
 
 fn json_drop(tool: &str, raw: &str, url: &str) -> Option<String> {
@@ -151,10 +194,22 @@ fn json_drop(tool: &str, raw: &str, url: &str) -> Option<String> {
     }
     let mut root: Value = serde_json::from_str(raw).ok()?;
     let obj = root.as_object_mut()?;
-    let servers = obj.get_mut(json_key(tool))?.as_object_mut()?;
-    servers.remove(NAME);
-    if servers.is_empty() {
-        obj.remove(json_key(tool));
+    if tool == "claude-desktop" {
+        let servers = obj.get_mut("managedMcpServers")?.as_array_mut()?;
+        servers.retain(|v| v["name"] != NAME || v["url"] != url);
+        if servers.is_empty() { obj.remove("managedMcpServers"); }
+    } else {
+        fn prune(obj: &mut Map<String, Value>, path: &[&str]) -> Option<()> {
+            if let Some((field, rest)) = path.split_first() {
+                let child = obj.get_mut(*field)?.as_object_mut()?;
+                prune(child, rest)?;
+                if child.is_empty() { obj.remove(*field); }
+            } else {
+                obj.remove(NAME)?;
+            }
+            Some(())
+        }
+        prune(obj, json_path(tool))?;
     }
     serde_json::to_string_pretty(&root).ok()
 }
@@ -181,6 +236,29 @@ mod tests {
         let theirs = "[mcp_servers.asale]\nurl = \"http://localhost:1/mcp\"\n";
         assert!(codex_drop(theirs, &url(GW)).is_none());
         assert!(codex_drop("", &url(GW)).is_none());
+    }
+
+    #[test]
+    fn json_clients_keep_other_servers_and_rekey_in_place() {
+        for (tool, raw, pointer) in [
+            ("claude-desktop", json!({"managedMcpServers":[{"name":"docs"}]}), "/managedMcpServers/1"),
+            ("antigravity", json!({"mcpServers":{"docs":{}}}), "/mcpServers/asale"),
+            ("openclaw", json!({"mcp":{"servers":{"docs":{}}}}), "/mcp/servers/asale"),
+        ] {
+            let added = json_put(tool, &raw.to_string(), &url(GW), "old").unwrap();
+            assert!(json_put(tool, &added, "https://other", "key").is_err());
+            let updated = json_put(tool, &added, &url(GW), "new").unwrap();
+            let v: Value = serde_json::from_str(&updated).unwrap();
+            let entry = v.pointer(pointer).unwrap();
+            assert_eq!(entry["headers"]["Authorization"], "Bearer new");
+            match tool {
+                "claude-desktop" => assert_eq!(entry["transport"], "http"),
+                "antigravity" | "antigravity-desktop" => assert_eq!(entry["serverUrl"], url(GW)),
+                _ => assert_eq!(entry["transport"], "streamable-http"),
+            }
+            let dropped = json_drop(tool, &updated, &url(GW)).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&dropped).unwrap(), raw);
+        }
     }
 
     #[test]

@@ -62,6 +62,8 @@ pub(crate) async fn buying_tools(state: &AppState) -> R<Vec<Value>> {
             // The label travels with the id: these are product names the daemon
             // owns (`tool_config::label`), not strings the frontend translates.
             out.push(json!({ "id": tool, "label": tool_config::label(tool) }));
+        } else if *tool == "antigravity" && super::buy::desktop_mcp_enabled(state).await? {
+            out.push(json!({ "id": "antigravity-desktop", "label": "Antigravity Desktop MCP" }));
         }
     }
     Ok(out)

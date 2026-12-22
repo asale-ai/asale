@@ -147,7 +147,7 @@ async fn buying_without_a_manual_selection_uses_each_platforms_latest_families()
     for tool in tool_config::TOOLS {
         let expected = match *tool {
             "claude" | "claude-desktop" => vec!["claude-sonnet-6-2", "claude-opus-6-10", "claude-haiku-5", "claude-fable-6"],
-            "gemini" | "antigravity" => vec!["gemini-4-pro", "gemini-4-flash", "gemini-4-flash-lite"],
+            "antigravity" => vec!["gemini-4-pro", "gemini-4-flash", "gemini-4-flash-lite"],
             "dsh" => vec!["deepseek-v4", "deepseek-r2"],
             _ => vec!["gpt-6-astra", "gpt-6-sol", "gpt-6-terra", "gpt-6-luna"],
         };
@@ -159,8 +159,6 @@ async fn buying_without_a_manual_selection_uses_each_platforms_latest_families()
             let config: serde_json::Value = serde_json::from_str(&config).unwrap();
             assert_eq!(config["env"]["ANTHROPIC_MODEL"], expected[0]);
             assert_eq!(config["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], expected[1]);
-        } else if *tool == "gemini" {
-            assert!(config.contains("GEMINI_MODEL=gemini-4-pro"));
         }
         commands::set_buy_tool(&state, (*tool).into(), false, None).await.unwrap();
     }
@@ -182,6 +180,40 @@ async fn buying_without_a_manual_selection_uses_each_platforms_latest_families()
     commands::buy_tools(&state).await.unwrap();
     assert_eq!(state.store.buy_tool("codex").await.unwrap().models, ["kimi-k2-thinking"]);
     commands::set_buy_tool(&state, "codex".into(), false, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retired_gemini_is_restore_only_and_antigravity_shares_mcp() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let _sb = Sandbox::new("retire-gemini");
+    let state = signed_in_state().await;
+    let desktop = "antigravity-desktop";
+    let cli = "antigravity";
+    let listed = commands::buy_tools(&state).await.unwrap();
+    let tools = listed["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|t| t["id"] != "gemini"));
+    assert!(tools.iter().any(|t| t["id"] == desktop && t["mcp_only"] == true));
+    for id in ["gemini", desktop] {
+        assert!(commands::set_buy_tool(&state, id.into(), true, None).await.is_err());
+    }
+    let env = tool_config::primary_config_path("gemini");
+    std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+    std::fs::write(&env, "GEMINI_API_KEY=old\nOTHER=1\n").unwrap();
+    state.store.set_buy_tool("gemini", Some(true), None, None, None).await.unwrap();
+    assert_eq!(commands::buy_tools(&state).await.unwrap()["legacy_gemini"], true);
+    commands::set_buy_tool(&state, "gemini".into(), false, None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(env).unwrap(), "OTHER=1\n");
+    assert!(commands::set_buy_tool(&state, "gemini".into(), false, None).await.is_err());
+    commands::set_buy_mcp(&state, desktop.into(), true).await.unwrap();
+    commands::set_buy_tool(&state, cli.into(), true, None).await.unwrap();
+    commands::set_buy_tool(&state, cli.into(), false, None).await.unwrap();
+    assert!(asale_daemon::agent_mcp::present(cli, &state.cfg.gateway_api_base));
+    let touched = commands::refresh_buy_tool_keys(&state, "sk-rotated").await.unwrap();
+    assert_eq!(touched, [desktop]);
+    let path = tool_config::tool_dir("gemini").join("config/mcp_config.json");
+    assert!(std::fs::read_to_string(path).unwrap().contains("Bearer sk-rotated"));
+    commands::set_buy_mcp(&state, desktop.into(), false).await.unwrap();
+    assert!(!asale_daemon::agent_mcp::present(cli, &state.cfg.gateway_api_base));
 }
 
 #[tokio::test(flavor = "current_thread")]

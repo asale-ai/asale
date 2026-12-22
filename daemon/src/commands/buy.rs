@@ -55,7 +55,7 @@ fn latest_desktop_models(ids: &[String]) -> Vec<String> {
 fn default_platform(tool: &str) -> &'static str {
     match tool {
         "claude" | "claude-desktop" => "anthropic",
-        "gemini" | "antigravity" => "google",
+        "antigravity" => "google",
         "dsh" => "deepseek",
         _ => "openai",
     }
@@ -489,8 +489,21 @@ pub async fn buy_tools(state: &AppState) -> R<Value> {
             "mcp_supported": crate::agent_mcp::supported(tool),
             "mcp": crate::agent_mcp::present(tool, &state.cfg.gateway_api_base),
         }));
+        if *tool == "antigravity" {
+            let desktop = "antigravity-desktop";
+            let path = crate::agent_mcp::path(desktop);
+            let mcp = crate::agent_mcp::present(desktop, &state.cfg.gateway_api_base);
+            out.push(json!({
+                "id": desktop, "label": tool_config::label(desktop), "installed": tool_config::installed(desktop),
+                "mcp_only": true, "mcp_supported": true, "mcp": mcp,
+                "config_path": path, "config_paths": [path], "models": [], "since": 0,
+                "account": null, "plan": null, "current_base_url": null,
+                "enabled": false, "in_effect": false, "shadowed_by_desktop_app": false,
+            }));
+        }
     }
-    Ok(json!({ "tools": out, "proxy_base": proxy_base, "repaired": repaired }))
+    let legacy_gemini = state.store.buy_tool("gemini").await.map_err(err)?.enabled;
+    Ok(json!({ "tools": out, "proxy_base": proxy_base, "repaired": repaired, "legacy_gemini": legacy_gemini }))
 }
 
 /// Which buy-side CLIs are running right now, per tool.
@@ -589,6 +602,7 @@ fn buy_config(path: &str) -> Option<std::path::PathBuf> {
     tool_config::TOOLS
         .iter()
         .flat_map(|t| tool_config::config_paths(t))
+        .chain(std::iter::once(crate::agent_mcp::path("antigravity-desktop")))
         .find(|p| p.to_string_lossy() == path)
 }
 
@@ -670,7 +684,11 @@ pub async fn set_buy_tool(
     enabled: bool,
     models: Option<Vec<String>>,
 ) -> R<Value> {
-    if !tool_config::known(&tool) {
+    // An upgrade may still have Gemini CLI pointed at our proxy. Allow only
+    // restoring a previously enabled installation, never a new write.
+    let restoring_gemini = tool == "gemini" && !enabled && models.is_none()
+        && state.store.buy_tool(&tool).await.map_err(err)?.enabled;
+    if !tool_config::known(&tool) && !restoring_gemini {
         return Err(cmd_err!(
             "errors.tool.unknown",
             // Listed from `TOOLS` rather than spelled out: the hardcoded list
@@ -803,8 +821,10 @@ pub async fn set_buy_tool(
         // Claude Code keeps MCP servers outside the files the backup covers, so the
         // restore alone would leave ours behind. Best-effort: buying is already off.
         let (t, g) = (tool.clone(), state.cfg.gateway_api_base.clone());
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::agent_mcp::remove(&t, &g)).await {
-            tracing::warn!("could not remove the asale MCP server from {tool}: {e:#}");
+        if tool != "antigravity" || !desktop_mcp_enabled(state).await? {
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::agent_mcp::remove(&t, &g)).await {
+                tracing::warn!("could not remove the asale MCP server from {tool}: {e:#}");
+            }
         }
 
         // Switch off and drop the consumed backup in one write.
@@ -826,6 +846,15 @@ pub async fn set_buy_tool(
     }
 }
 
+// The desktop app and agy read the same file. Remember explicit desktop
+// opt-in across CLI switch changes, without treating it as model buying.
+const DESKTOP_MCP: &str = "antigravity_desktop_mcp";
+
+pub(crate) async fn desktop_mcp_enabled(state: &AppState) -> R<bool> {
+    Ok(state.store.get_setting(DESKTOP_MCP).await.map_err(err)?.as_deref() == Some("1")
+        && crate::agent_mcp::present("antigravity-desktop", &state.cfg.gateway_api_base))
+}
+
 /// Add or remove the asale MCP server (`web_search`, `web_fetch`, `generate_image`) for a
 /// tool that is buying. Offered when the switch goes on, and changeable while it stays on.
 pub async fn set_buy_mcp(state: &std::sync::Arc<AppState>, tool: String, enabled: bool) -> R<Value> {
@@ -834,7 +863,11 @@ pub async fn set_buy_mcp(state: &std::sync::Arc<AppState>, tool: String, enabled
     }
     let gateway = state.cfg.gateway_api_base.clone();
     if enabled {
-        if !state.store.buy_tool(&tool).await.map_err(err)?.enabled {
+        if tool == "antigravity-desktop" {
+            if keychain::get("access_token").map_err(err)?.is_none() {
+                return Err(cmd_err!("errors.session.signInToBuy", "sign in before buying"));
+            }
+        } else if !state.store.buy_tool(&tool).await.map_err(err)?.enabled {
             return Err(cmd_err!("errors.tool.mcpNeedsBuying", "turn buying on for this tool first", tool = tool_config::label(&tool)));
         }
         let key = ensure_consumer_key(state).await?;
@@ -843,6 +876,9 @@ pub async fn set_buy_mcp(state: &std::sync::Arc<AppState>, tool: String, enabled
     } else {
         let t = tool.clone();
         tokio::task::spawn_blocking(move || crate::agent_mcp::remove(&t, &gateway)).await.map_err(err)?.map_err(err)?;
+    }
+    if tool == "antigravity-desktop" || (tool == "antigravity" && !enabled) {
+        state.store.set_setting(DESKTOP_MCP, if enabled { "1" } else { "0" }).await.map_err(err)?;
     }
     Ok(json!({ "tool": tool, "mcp": enabled }))
 }
@@ -896,6 +932,10 @@ pub async fn refresh_buy_tool_keys(state: &AppState, key: &str) -> R<Vec<String>
     for tool in tool_config::TOOLS {
         let buy = state.store.buy_tool(tool).await.map_err(err)?;
         if !buy.enabled {
+            if *tool == "antigravity" && desktop_mcp_enabled(state).await? {
+                crate::agent_mcp::add("antigravity-desktop", &state.cfg.gateway_api_base, key).map_err(err)?;
+                refreshed.push("antigravity-desktop".to_string());
+            }
             continue;
         }
         let models = config_models(&state.store, tool, buy.models).await;

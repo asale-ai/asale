@@ -831,7 +831,7 @@ export type BuyToolId =
   | "claude"
   | "claude-desktop"
   | "codex"
-  | "gemini"
+  | "antigravity-desktop"
   | "antigravity"
   | "openclaw"
   | "hermes"
@@ -861,11 +861,13 @@ export interface BuyTool {
   models: string[];
   since: number;
   /** Can this tool take the asale MCP server (web search, page reading, images)? */
+  mcp_only?: boolean;
   mcp_supported: boolean;
   /** Is the asale MCP server in this tool's config right now? */
   mcp: boolean;
 }
 export interface BuyTools {
+  legacy_gemini?: boolean;
   tools: BuyTool[];
   proxy_base: string;
   /** Tools whose drifted config the daemon re-pointed at the proxy while

@@ -82,7 +82,6 @@ const SPECS: &[Spec] = &[
         markers: &["claude.app/contents/macos/claude", "anthropicclaude/"],
     },
     Spec { tool: "codex", bin: "codex", markers: &["@openai/codex"] },
-    Spec { tool: "gemini", bin: "gemini", markers: &["@google/gemini-cli"] },
     Spec { tool: "antigravity", bin: "agy", markers: &[] },
     // No markers for these two: their names are ordinary words (React Native
     // ships a `hermes` engine binary), so only an executable actually *called*
@@ -278,10 +277,10 @@ mod tests {
         let p = Proc {
             pid: 1,
             parent: 0,
-            cmd: "/usr/local/bin/node /usr/local/lib/node_modules/@google/gemini-cli/dist/index.js".into(),
+            cmd: "/usr/local/bin/node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
         };
         assert_eq!(exe_name(&p.cmd), "node");
-        assert_eq!(tool_of(&p), Some("gemini"));
+        assert_eq!(tool_of(&p), Some("claude"));
     }
 
     #[test]

@@ -85,6 +85,7 @@ function toOptions(
 export function Consume() {
   const { t } = useTranslation();
 
+  const [legacyGemini, setLegacyGemini] = useState(false);
   const [tools, setTools] = useState<BuyTool[]>([]);
   /** The market catalog, whole. The picker is what collapses it to one row per
    *  model family and hides what has no supply. */
@@ -129,6 +130,7 @@ export function Consume() {
     if (!inTauri) return Promise.resolve();
     return invoke<BuyTools>("buy_tools")
       .then((r) => {
+        setLegacyGemini(!!r.legacy_gemini);
         setTools(r.tools || []);
         // The daemon repairs a drifted config while answering this call. Say
         // so — the file did change under the user, and the CLI that is already
@@ -267,6 +269,19 @@ export function Consume() {
     }
   }
 
+  async function restoreGemini() {
+    setErr(""); setMsg("");
+    setPending((p) => ({ ...p, gemini: true }));
+    try {
+      await invoke("set_buy_tool", { tool: "gemini", enabled: false });
+      setLegacyGemini(false);
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setPending((p) => ({ ...p, gemini: false }));
+    }
+  }
+
   /** Flip a tool's buy switch, and/or replace its model selection. */
   async function setBuy(tool: BuyTool, enabled: boolean, nextModels?: string[]) {
     setErr(""); setMsg("");
@@ -321,7 +336,8 @@ export function Consume() {
   /** The MCP box. Before buying it only records the choice; while buying it
    *  adds or removes the server right away. */
   async function setMcp(tool: BuyTool, on: boolean) {
-    if (!tool.enabled) {
+    if (tool.mcp_only && on && !(await requireSignIn("errors.session.signInToBuy"))) return;
+    if (!tool.enabled && !tool.mcp_only) {
       setMcpWanted((w) => ({ ...w, [tool.id]: on }));
       return;
     }
@@ -330,9 +346,12 @@ export function Consume() {
     setTools((list) => list.map((x) => (x.id === tool.id ? { ...x, mcp: on } : x)));
     try {
       await invoke("set_buy_mcp", { tool: tool.id, enabled: on });
+      if (tool.mcp_only) setMcpWanted((w) => ({ ...w, antigravity: on }));
       setMsg(t(on ? "consume.mcpOnDone" : "consume.mcpOffDone", { tool: tool.label }));
-      setRestart((r) => ({ ...r, [tool.id]: true }));
-      scanProcs();
+      if (!tool.mcp_only) {
+        setRestart((r) => ({ ...r, [tool.id]: true }));
+        scanProcs();
+      }
     } catch (e) {
       setErr(errText(e));
     } finally {
@@ -442,8 +461,18 @@ export function Consume() {
           <SkeletonRows rows={3} />
         ) : (
           <div className="acct-list">
+            {legacyGemini && (
+              <div className="callout info compact">
+                <IconAlert /><span>{t("consume.geminiRetired")}</span>
+                <button type="button" className="btn ghost sm callout-act" disabled={pending.gemini} onClick={restoreGemini}>
+                  {t("consume.restoreGemini")}
+                </button>
+              </div>
+            )}
             {tools.map((tool) => {
-              const busy = !!pending[tool.id];
+              const busy = tool.id === "antigravity" || tool.id === "antigravity-desktop"
+                ? !!(pending.antigravity || pending["antigravity-desktop"]) : !!pending[tool.id];
+              const active = tool.mcp_only ? tool.mcp : tool.enabled;
               // The switch is on but the config no longer points at us, and the
               // daemon's automatic re-apply could not fix it either (no cached
               // key, or the file is not writable) — everything it *can* fix is
@@ -455,7 +484,7 @@ export function Consume() {
               // blaming another program for a config nothing has written yet.
               const drifted = tool.enabled && !tool.in_effect && !busy;
               return (
-                <div key={tool.id} className={`acct ${tool.enabled ? "selling" : ""} ${tool.installed ? "" : "muted-row"}`}>
+                <div key={tool.id} className={`acct ${active ? "selling" : ""} ${tool.installed ? "" : "muted-row"}`}>
                   <div className="acct-head">
                     <Mark id={tool.id} />
                     <div className="acct-id">
@@ -466,15 +495,16 @@ export function Consume() {
                           : <span className="pill off">{t("consume.notInstalled")}</span>}
                         {tool.account
                           ? <span className="mono muted">{tool.account}{tool.plan && ` · ${tool.plan}`}</span>
-                          : tool.installed && <span className="muted">{t("consume.noAccount")}</span>}
+                          : tool.installed && !tool.mcp_only && <span className="muted">{t("consume.noAccount")}</span>}
+                        {tool.mcp_only && <span className="muted">Asale MCP</span>}
                         {tool.enabled && tool.in_effect && <span className="pill on">{t("consume.inEffect")}</span>}
                       </div>
                     </div>
-                    <label className="switch" title={t("consume.buySwitch")}>
+                    <label className="switch" title={tool.mcp_only ? "Asale MCP" : t("consume.buySwitch")}>
                       <input
                         type="checkbox"
-                        checked={tool.enabled}
-                        onChange={(e) => setBuy(tool, e.target.checked)}
+                        checked={active}
+                        onChange={(e) => tool.mcp_only ? setMcp(tool, e.target.checked) : setBuy(tool, e.target.checked)}
                         disabled={!inTauri || busy || !tool.installed}
                       />
                       <span className="track" />
@@ -484,7 +514,8 @@ export function Consume() {
                   {/* Optional, and ticked unless the user says otherwise:
                       bought through asale, these tools lose the web search and
                       image generation that come with their vendor's sign-in. */}
-                  {tool.mcp_supported && tool.installed && (
+                  {tool.mcp_only && <div className="acct-sub-label after">{t("consume.antigravityDesktopMcp")}</div>}
+                  {tool.mcp_supported && !tool.mcp_only && tool.installed && (
                     <label className="cert-consent mcp-option">
                       <input
                         type="checkbox"

@@ -15,7 +15,7 @@
 //!              directory, four files, see `apply_claude_desktop`.
 //!   codex    → `~/.codex/config.toml` (`model_provider` + `[model_providers.asale]`
 //!              + `model` + `model_catalog_json`). Login stays in auth.json.
-//!   gemini   → `~/.gemini/.env` (`GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY`)
+//!   antigravity → CLI settings and shell integration
 //!   openclaw → `~/.openclaw/openclaw.json`
 //!   hermes   → `<hermes_home()>/config.yaml` — the one tool not under a
 //!              `~/.<tool>` dot-directory; see `hermes_home` for why.
@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 
 /// The tools a buy switch can be turned on for.
 pub const TOOLS: &[&str] =
-    &["claude", "claude-desktop", "codex", "gemini", "antigravity", "openclaw", "hermes", "opencode", "dsh"];
+    &["claude", "claude-desktop", "codex", "antigravity", "openclaw", "hermes", "opencode", "dsh"];
 
 /// Display name for a tool id. Lowercase where the tool's own name is — asale
 /// is not the one who decides how somebody else's product is spelled.
@@ -51,6 +51,7 @@ pub fn label(tool: &str) -> &'static str {
         "codex" => "Codex",
         "gemini" => "Gemini CLI",
         "antigravity" => "Antigravity CLI",
+        "antigravity-desktop" => "Antigravity Desktop",
         "openclaw" => "OpenClaw",
         "hermes" => "Hermes",
         "opencode" => "opencode",
@@ -434,8 +435,7 @@ pub fn config_paths(tool: &str) -> Vec<PathBuf> {
             ]
         }
         "codex" => vec![d.join("config.toml")],
-        // `.env` carries the endpoint and key; `settings.json` carries the one
-        // thing the CLI will not start without — see `apply_gemini`.
+        // Restore-only paths for installations enabled before retirement.
         "gemini" => vec![d.join(".env"), d.join("settings.json")],
         "antigravity" => antigravity_config_paths(),
         "openclaw" => vec![d.join("openclaw.json")],
@@ -459,6 +459,16 @@ pub fn primary_config_path(tool: &str) -> PathBuf {
 pub fn installed(tool: &str) -> bool {
     // The desktop app is a GUI application, not a CLI: no binary on PATH, and
     // its third-party directory does not exist until this switch creates it.
+    if tool == "antigravity-desktop" {
+        return [
+            Some(PathBuf::from("/Applications/Antigravity.app")),
+            Some(home().join("Applications/Antigravity.app")),
+            Some(home().join("Library/Application Support/Antigravity")),
+            Some(home().join(".config/Antigravity")),
+            std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Antigravity")),
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs/Antigravity")),
+        ].into_iter().flatten().any(|p| p.is_dir()) || binary_on_path("antigravity");
+    }
     if tool == "claude-desktop" {
         return claude_desktop_installed();
     }
@@ -477,7 +487,6 @@ pub fn installed(tool: &str) -> bool {
     binary_on_path(match tool {
         "claude" => "claude",
         "codex" => "codex",
-        "gemini" => "gemini",
         "antigravity" => "agy",
         "openclaw" => "openclaw",
         "hermes" => "hermes",
@@ -559,7 +568,6 @@ pub fn current_base_url(tool: &str) -> Option<String> {
             let raw = read_raw(&tool_dir(tool).join("asale-buy.json"))?;
             serde_json::from_str::<Value>(&raw).ok()?.get("base_url")?.as_str().map(str::to_owned)
         }
-        "gemini" => dotenv_get(&read_raw(&primary_config_path(tool)).unwrap_or_default(), GEMINI_BASE_URL),
         "codex" => {
             let raw = read_raw(&primary_config_path(tool))?;
             let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
@@ -884,7 +892,7 @@ fn snapshot(tool: &str) -> Backup {
 ///
 /// `models` is the tool's buy selection (market model ids, empty = any).
 /// Publish it to tools with model catalogs, and set the startup model and
-/// family aliases for Claude Code and Gemini so their defaults agree with it.
+/// family aliases for Claude Code so their defaults agree with it.
 pub fn apply(tool: &str, base_url: &str, token: &str, models: &[String]) -> Result<Backup> {
     anyhow::ensure!(known(tool), "unknown tool: {tool}");
     let backup = snapshot(tool);
@@ -904,7 +912,6 @@ pub fn apply(tool: &str, base_url: &str, token: &str, models: &[String]) -> Resu
         "claude" => apply_claude(base_url, token, models)?,
         "claude-desktop" => apply_claude_desktop(token, models)?,
         "codex" => apply_codex(base_url, token, models)?,
-        "gemini" => apply_gemini(base_url, token, models)?,
         "antigravity" => {
             if let Err(error) = apply_antigravity(token, models) {
                 // A failed profile write must not leave API-key mode half enabled.
@@ -932,7 +939,7 @@ pub fn apply(tool: &str, base_url: &str, token: &str, models: &[String]) -> Resu
 ///     (Stripping rather than deleting outright matters when the user added
 ///     their own settings while the switch was on.)
 pub fn restore(tool: &str, backup: &Backup) -> Result<()> {
-    anyhow::ensure!(known(tool), "unknown tool: {tool}");
+    anyhow::ensure!(known(tool) || tool == "gemini", "unknown tool: {tool}");
     for f in &backup.files {
         let path = PathBuf::from(&f.path);
         // Older backups include auth.json. Never roll back a refreshed login.
@@ -958,7 +965,7 @@ pub fn restore(tool: &str, backup: &Backup) -> Result<()> {
 /// Restore when no backup was recorded (e.g. the switch was applied by an older
 /// build, or the setting was lost): strip asale's keys from whatever is there.
 pub fn strip_all(tool: &str) -> Result<()> {
-    anyhow::ensure!(known(tool), "unknown tool: {tool}");
+    anyhow::ensure!(known(tool) || tool == "gemini", "unknown tool: {tool}");
     for path in config_paths(tool) {
         strip_ours(tool, &path)?;
     }
@@ -1032,6 +1039,10 @@ fn apply_claude_desktop(token: &str, models: &[String]) -> Result<()> {
     // turning it off restores the chooser with everything else.
     profile.insert("disableDeploymentModeChooser".into(), Value::Bool(true));
     profile.insert("inferenceModels".into(), desktop_menu(models));
+    // Model changes and proxy repairs rebuild this profile while buying stays on.
+    if let Some(servers) = read_json(&paths[3]).get("managedMcpServers") {
+        profile.insert("managedMcpServers".into(), servers.clone());
+    }
 
     // The two mode files and the index belong to the app, not to us: they carry
     // its own settings and anybody else's profiles. A file we cannot parse is
@@ -1854,6 +1865,40 @@ fn strip_hermes(raw: &str) -> Option<String> {
 // edit not confined to one top-level block would repoint a section nobody
 // asked about. Everything here works on one named block only.
 
+const HERMES_MCP: &[&str] = &["mcp_servers", "asale"];
+
+pub(crate) fn hermes_mcp_url(raw: &str) -> Option<String> {
+    yaml_block(raw, "mcp_servers")?;
+    yaml_path_get(raw, HERMES_MCP, "url")
+}
+
+pub(crate) fn hermes_mcp_put(raw: &str, url: &str, key: &str) -> Result<String> {
+    let lines: Vec<_> = raw.lines().collect();
+    let mut source = raw.to_owned();
+    if let Some((i, start, end, indent)) = yaml_path_span(&lines, &HERMES_MCP[..1]) {
+        let header = lines[i].split('#').next().unwrap().trim_end();
+        anyhow::ensure!(indent.is_empty() && matches!(header, "mcp_servers:" | "mcp_servers: {}"), "unsupported mcp_servers mapping");
+        if header.ends_with("{}") {
+            let mut normalized: Vec<_> = lines.iter().map(|line| line.to_string()).collect();
+            normalized[i] = lines[i].replacen(" {}", "", 1);
+            source = join_lines(&normalized, raw);
+        }
+        if let Some(first) = lines[start..end].iter().find(|l| !l.trim().is_empty() && !l.trim().starts_with('#')) {
+            anyhow::ensure!(first.len() - first.trim_start().len() == 2, "unsupported mcp_servers indentation");
+        }
+    }
+    anyhow::ensure!(yaml_path_span(&lines, HERMES_MCP).is_none() || hermes_mcp_url(raw).as_deref() == Some(url), "another MCP server is named asale");
+    Ok(yaml_path_set_block(&source, HERMES_MCP, &[
+        format!("url: {}", serde_json::to_string(url)?),
+        "headers:".into(),
+        format!("  Authorization: {}", serde_json::to_string(&format!("Bearer {key}"))?),
+    ]))
+}
+
+pub(crate) fn hermes_mcp_drop(raw: &str, url: &str) -> Option<String> {
+    (hermes_mcp_url(raw)? == url).then(|| yaml_path_remove(raw, HERMES_MCP))
+}
+
 /// A top-level `section:` block: its header line index, and the `[start, end)`
 /// range of its body. `None` when the section is not there.
 fn yaml_block(raw: &str, section: &str) -> Option<(usize, usize, usize)> {
@@ -2139,44 +2184,6 @@ fn apply_antigravity(token: &str, models: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn apply_gemini(base_url: &str, token: &str, models: &[String]) -> Result<()> {
-    let paths = config_paths("gemini");
-    let env_path = &paths[0];
-    let raw = read_raw(env_path).unwrap_or_default();
-    let raw = if models.is_empty() {
-        strip_dotenv(&raw, &[GEMINI_MODEL]).unwrap_or_default()
-    } else {
-        raw
-    };
-    let mut values = vec![(GEMINI_BASE_URL, base_url), (GEMINI_API_KEY, token)];
-    if let Some(model) = models.first() { values.push((GEMINI_MODEL, model.as_str())); }
-    let body = dotenv_set(&raw, &values);
-    write_atomic(env_path, &body)?;
-
-    // Only when the user has not chosen for themselves: someone signed in with
-    // Vertex or a Google account has an auth mode of their own, and buying
-    // through asale is not a reason to overwrite it.
-    let settings_path = &paths[1];
-    let mut settings = read_json(settings_path);
-    if gemini_auth_type(&settings).is_none() {
-        settings
-            .as_object_mut()
-            .expect("read_json yields an object")
-            .entry("security")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .map(|sec| {
-                sec.entry("auth")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .map(|auth| auth.insert("selectedType".into(), json!(GEMINI_AUTH_TYPE)))
-            });
-        write_atomic(settings_path, &format!("{}\n", serde_json::to_string_pretty(&settings)?))?;
-    }
-    Ok(())
-}
-
-/// The auth mode already recorded in a Gemini `settings.json`, if any.
 fn gemini_auth_type(settings: &Value) -> Option<&str> {
     settings.get("security")?.get("auth")?.get("selectedType")?.as_str().filter(|s| !s.is_empty())
 }
@@ -2331,41 +2338,6 @@ fn strip_dotenv(raw: &str, keys: &[&str]) -> Option<String> {
         body.push('\n');
     }
     Some(body)
-}
-
-// ── Minimal dotenv helpers (order- and comment-preserving) ─────────────────
-
-fn dotenv_get(raw: &str, key: &str) -> Option<String> {
-    raw.lines().find_map(|line| {
-        let t = line.trim();
-        if t.starts_with('#') {
-            return None;
-        }
-        let (k, v) = t.split_once('=')?;
-        (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
-    })
-}
-
-/// Upsert `pairs` into a dotenv document: existing keys are rewritten in place,
-/// new ones appended, and every other line (including comments) is untouched.
-fn dotenv_set(raw: &str, pairs: &[(&str, &str)]) -> String {
-    let mut lines: Vec<String> = raw.lines().map(String::from).collect();
-    for (key, value) in pairs {
-        let replacement = format!("{key}={value}");
-        let existing = lines.iter().position(|line| {
-            let t = line.trim();
-            !t.starts_with('#') && t.split_once('=').is_some_and(|(k, _)| k.trim() == *key)
-        });
-        match existing {
-            Some(i) => lines[i] = replacement,
-            None => lines.push(replacement),
-        }
-    }
-    let mut body = lines.join("\n");
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
-    body
 }
 
 #[cfg(test)]
@@ -2582,6 +2554,41 @@ mod tests {
             assert_eq!(current_base_url("claude").as_deref(), Some("http://127.0.0.1:9787"));
             restore("claude", &backup).unwrap();
             assert_eq!(read_raw(&path).unwrap(), original);
+        });
+    }
+
+    #[test]
+    fn hermes_mcp_preserves_comments_and_other_servers() {
+        let url = "https://gw.example/v1/mcp";
+        let empty = "# mcp_servers: {}\nmcp_servers: {}\n";
+        let added = hermes_mcp_put(empty, url, "secret").unwrap();
+        assert!(added.starts_with("# mcp_servers: {}\nmcp_servers:\n"));
+        assert!(added.contains("      Authorization: \"Bearer secret\""));
+        let raw = "mcp_servers:\n  docs:\n    url: https://docs.example\n";
+        let added = hermes_mcp_put(raw, url, "secret").unwrap();
+        assert!(hermes_mcp_put(&added, "https://other", "key").is_err());
+        assert_eq!(hermes_mcp_drop(&added, url).unwrap(), raw);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn mcp_survives_buy_model_changes_and_can_be_removed_independently() {
+        with_temp_home(|| {
+            use crate::agent_mcp::{add, present, remove, supported};
+            let gw = "https://gw.example";
+            for tool in ["claude", "claude-desktop", "codex", "opencode", "antigravity", "openclaw", "hermes"] {
+                assert!(supported(tool));
+                apply(tool, "http://localhost:1234", "token", &[]).unwrap();
+                add(tool, gw, "first").unwrap();
+                assert!(present(tool, gw), "{tool}");
+                apply(tool, "http://localhost:1234", "token", &["model-b".into()]).unwrap();
+                assert!(present(tool, gw), "{tool}");
+                add(tool, gw, "second").unwrap();
+                remove(tool, "https://other.example").unwrap();
+                assert!(present(tool, gw), "{tool}");
+                remove(tool, gw).unwrap();
+                assert!(!present(tool, gw), "{tool}");
+            }
         });
     }
 
@@ -3451,89 +3458,6 @@ auxiliary:
         assert_eq!(yaml_block_get(&out, "model", "api_key").as_deref(), Some("a\"b\\c#d"));
         // An unquoted value with a trailing comment reads as the value only.
         assert_eq!(yaml_block_get("model:\n  provider: auto # why\n", "model", "provider").as_deref(), Some("auto"));
-    }
-
-    #[test]
-    fn gemini_env_upsert_preserves_comments_and_restores() {
-        with_temp_home(|| {
-            let path = primary_config_path("gemini");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let original = "# my gemini env\nGEMINI_API_KEY=user-key\nOTHER=1\n";
-            std::fs::write(&path, original).unwrap();
-
-            let backup = apply("gemini", "http://127.0.0.1:9787", "sk-asale-gem", &[]).unwrap();
-            let body = read_raw(&path).unwrap();
-            assert!(body.starts_with("# my gemini env"), "comments preserved");
-            assert!(body.contains("OTHER=1"), "unrelated vars preserved");
-            assert_eq!(dotenv_get(&body, GEMINI_API_KEY).as_deref(), Some("sk-asale-gem"), "key replaced in place");
-            assert_eq!(current_base_url("gemini").as_deref(), Some("http://127.0.0.1:9787"));
-
-            restore("gemini", &backup).unwrap();
-            assert_eq!(read_raw(&path).unwrap(), original);
-        });
-    }
-
-    #[test]
-    fn clearing_gemini_models_removes_override_and_preserves_backup() {
-        with_temp_home(|| {
-            let path = primary_config_path("gemini");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let original = "# my settings\nGEMINI_MODEL=user-model\nOTHER=keep\n";
-            std::fs::write(&path, original).unwrap();
-            let backup = apply("gemini", "http://127.0.0.1:9787", "test-key", &models(&["gemini-4-pro"])).unwrap();
-            assert_eq!(dotenv_get(&read_raw(&path).unwrap(), GEMINI_MODEL).as_deref(), Some("gemini-4-pro"));
-
-            apply("gemini", "http://127.0.0.1:9787", "test-key", &[]).unwrap();
-            let body = read_raw(&path).unwrap();
-            assert!(dotenv_get(&body, GEMINI_MODEL).is_none());
-            assert!(body.starts_with("# my settings\n"));
-            assert_eq!(dotenv_get(&body, "OTHER").as_deref(), Some("keep"));
-            assert_eq!(dotenv_get(&body, GEMINI_API_KEY).as_deref(), Some("test-key"));
-            assert_eq!(current_base_url("gemini").as_deref(), Some("http://127.0.0.1:9787"));
-            restore("gemini", &backup).unwrap();
-            assert_eq!(read_raw(&path).unwrap(), original);
-        });
-    }
-
-    #[test]
-    fn gemini_gets_the_auth_mode_the_cli_refuses_to_start_without() {
-        with_temp_home(|| {
-            let paths = config_paths("gemini");
-            let (env_path, settings_path) = (&paths[0], &paths[1]);
-            std::fs::create_dir_all(env_path.parent().unwrap()).unwrap();
-
-            // Nothing on disk: the switch has to create both halves. A key
-            // without the auth mode leaves the CLI unable to make a single
-            // call — "Invalid auth method selected" — while the switch reports
-            // itself in effect.
-            let backup = apply("gemini", "http://127.0.0.1:9787", "sk-asale-gem", &[]).unwrap();
-            let settings: Value = serde_json::from_str(&read_raw(settings_path).unwrap()).unwrap();
-            assert_eq!(gemini_auth_type(&settings), Some(GEMINI_AUTH_TYPE));
-
-            // Off again takes both back, and removes a file that was ours.
-            restore("gemini", &backup).unwrap();
-            assert!(read_raw(settings_path).is_none(), "a settings.json we created goes with us");
-        });
-    }
-
-    #[test]
-    fn a_gemini_auth_mode_the_user_chose_is_never_overwritten() {
-        with_temp_home(|| {
-            let paths = config_paths("gemini");
-            let settings_path = &paths[1];
-            std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-            // Signed in with a Google account. Buying through asale is not a
-            // reason to sign them out of it.
-            let theirs = "{\n  \"security\": {\n    \"auth\": {\n      \"selectedType\": \"oauth-personal\"\n    }\n  },\n  \"theme\": \"dark\"\n}";
-            std::fs::write(settings_path, theirs).unwrap();
-
-            let backup = apply("gemini", "http://127.0.0.1:9787", "sk-asale-gem", &[]).unwrap();
-            let after: Value = serde_json::from_str(&read_raw(settings_path).unwrap()).unwrap();
-            assert_eq!(gemini_auth_type(&after), Some("oauth-personal"), "their choice stands");
-
-            restore("gemini", &backup).unwrap();
-            assert_eq!(read_raw(settings_path).unwrap(), theirs, "restore is byte-exact");
-        });
     }
 
     #[test]
