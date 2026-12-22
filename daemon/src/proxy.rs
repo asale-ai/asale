@@ -76,6 +76,7 @@ pub fn router(state: ProxyState) -> Router {
         .route("/:tool/v1/models", get(forward))
         .route("/:tool/v1beta/models", get(forward))
         .route("/:tool/v1beta/models/*rest", post(forward))
+        .layer(axum::middleware::map_response(sse_heartbeat))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -2025,5 +2026,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 401, "auto fell back to the market route");
+    }
+}
+
+/// Final HTTP hop, outside both direct metering and market forwarding. Allow
+/// the gateway's 10s comments to arrive first so the two timers do not race.
+async fn sse_heartbeat(response: Response) -> Response {
+    use asale_protocol::sse::{Boundary, HEARTBEAT};
+    use axum::http::header;
+    let headers = response.headers();
+    if response.status() != StatusCode::OK
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::CONTENT_LENGTH)
+        || !headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let stream = futures_util::stream::unfold((body.into_data_stream(), Boundary::default()), |(mut source, mut boundary)| async move {
+        let item = tokio::select! {
+            biased;
+            item = source.next() => item?,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(12)), if boundary.safe() => {
+                Ok(axum::body::Bytes::from_static(HEARTBEAT))
+            }
+        };
+        if let Ok(bytes) = &item { boundary.observe(bytes); }
+        Some((item, (source, boundary)))
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_sse_comments_do_not_change_usage_or_interleave_events() {
+    use asale_protocol::sse::HEARTBEAT;
+    let (tx, rx) = mpsc::channel::<std::io::Result<&'static str>>(2);
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let response = Response::builder().header("content-type", "text/event-stream; charset=utf-8").body(body).unwrap();
+    let mut stream = sse_heartbeat(response).await.into_body().into_data_stream();
+    let mut scan = UsageScanner::new();
+    for _ in 0..15 {
+        let bytes = stream.next().await.unwrap().unwrap();
+        assert_eq!(bytes.as_ref(), HEARTBEAT);
+        scan.push(&bytes);
+    }
+    let first = "data: {\"usage\":{\"prompt_tokens\":3,";
+    tx.send(Ok(first)).await.unwrap();
+    scan.push(&stream.next().await.unwrap().unwrap());
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(30), stream.next()).await.is_err());
+    tx.send(Ok("\"completion_tokens\":5}}\n\n")).await.unwrap();
+    scan.push(&stream.next().await.unwrap().unwrap());
+    let usage = scan.flush();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (3, 5));
+    drop(tx);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn gateway_comments_reset_local_timer_and_errors_pass_through() {
+    let source = futures_util::stream::iter(0..6).then(|_| async {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        Ok::<_, std::io::Error>(": keep-alive\n\n")
+    });
+    let response = Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(source)).unwrap();
+    let bytes = axum::body::to_bytes(sse_heartbeat(response).await.into_body(), 1024).await.unwrap();
+    assert_eq!(bytes, ": keep-alive\n\n".repeat(6));
+    for (status, ct) in [(429, "text/event-stream"), (200, "application/json")] {
+        let response = Response::builder().status(status).header("content-type", ct).body(Body::from("{}")).unwrap();
+        let response = sse_heartbeat(response).await;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(axum::body::to_bytes(response.into_body(), 16).await.unwrap(), "{}");
     }
 }

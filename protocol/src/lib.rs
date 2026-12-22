@@ -23,6 +23,7 @@ pub mod payload;
 pub mod providers;
 pub mod recovery;
 pub mod search;
+pub mod sse;
 pub mod upstream_error;
 
 pub use frame::{

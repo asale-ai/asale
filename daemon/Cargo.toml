@@ -46,6 +46,7 @@ toml_edit = "0.22"
 tower-http = { version = "0.5", features = ["cors"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Drives the router directly in tests, so the UI gate is exercised as real HTTP
 # without binding a port.
 tower = { version = "0.5", features = ["util"] }
