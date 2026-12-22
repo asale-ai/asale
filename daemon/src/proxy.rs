@@ -82,9 +82,9 @@ pub fn router(state: ProxyState) -> Router {
 
 /// Largest request body this proxy will buffer.
 ///
-/// Matches the gateway default (ASALE_MAX_REQUEST_BYTES, 128 MiB).
+/// Matches the gateway default (ASALE_MAX_REQUEST_BYTES, 200 MiB).
 /// Direct requests bypass the gateway and use this same ceiling.
-const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 200 * 1024 * 1024;
 
 fn now_secs() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
