@@ -415,6 +415,16 @@ pub fn is_retriable(code: &str) -> bool {
 mod credential_tests {
     use super::is_bad_credential;
 
+    #[test]
+    fn lane_marks_match_pre_upgrade_clients() {
+        let mut marks = std::collections::BTreeSet::new();
+        assert!(super::lane_credential_fp(&marks).is_empty());
+        marks.insert("fedcba9876543210".to_owned());
+        assert_eq!(super::lane_credential_fp(&marks), "49f23bbb6b7e290d");
+        marks.insert("0123456789abcdef".to_owned());
+        assert_eq!(super::lane_credential_fp(&marks), "40abf3aad7e34fa5");
+    }
+
     /// The exact bodies seen on 2026-09-03: xAI says a bad key with a 400, and
     /// only the wording tells it apart from a malformed request.
     #[test]
@@ -425,4 +435,18 @@ mod credential_tests {
         assert!(!is_bad_credential(400, r#"{"error":"messages: field required"}"#));
         assert!(!is_bad_credential(200, "[]"));
     }
+}
+
+/// Stable on-wire mark for a sorted set of opaque, install-salted account marks.
+pub fn lane_credential_fp(marks: &std::collections::BTreeSet<String>) -> String {
+    use sha2::{Digest, Sha256};
+    if marks.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    for m in marks {
+        h.update(m.as_bytes());
+        h.update(b"|");
+    }
+    h.finalize()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }

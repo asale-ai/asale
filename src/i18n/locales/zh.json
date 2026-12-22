@@ -269,7 +269,12 @@
     "laneResume": "恢复",
     "laneResumeHint": "问题处理完成后，把该模型重新投放到市场",
     "laneReauth": "重新登录",
-    "laneReauthHint": "该账号的凭证已失效，重新登录后这些模型会自动回到市场",
+    "reconnectedOff": "重新登录成功，卖出开关仍关闭。",
+    "reconnectedReady": "已开启卖出，当前有 {{n}} 个模型符合接单条件。",
+    "reconnectedCheck": "卖出已开启，暂未确认可接单的模型。请查看下方模型状态。",
+    "enableSelling": "开启卖出",
+    "dismissReturn": "关闭提示",
+    "laneReauthHint": "重新登录后请确认卖出开关和模型状态。",
     "laneStatus": {
       "selling": "在售",
       "cooldown": "冷却中",

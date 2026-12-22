@@ -269,7 +269,12 @@
     "laneResume": "Resume",
     "laneResumeHint": "Put this model back on the market once you have fixed the problem",
     "laneReauth": "Sign in again",
-    "laneReauthHint": "This account's credential is dead — signing in again puts these models back on the market on its own",
+    "reconnectedOff": "Signed in again. Selling is still off.",
+    "reconnectedReady": "Selling is on. {{n}} models meet the current selling requirements.",
+    "reconnectedCheck": "Selling is on. No models confirmed ready yet. Check their status below.",
+    "enableSelling": "Turn on selling",
+    "dismissReturn": "Dismiss",
+    "laneReauthHint": "Sign in again, then check the selling switch and model status.",
     "laneStatus": {
       "selling": "selling",
       "cooldown": "cooling down",

@@ -1628,7 +1628,7 @@ async fn build_supply(store: &LocalStore, pool: &StdMutex<AccountPool>, mut insp
             if let Some(ask) = o.ask_ratio {
                 item = item.asking(ask as i32);
             }
-            item.credential_fp = lane_credential_fp(&o.credentials);
+            item.credential_fp = asale_protocol::frame::lane_credential_fp(&o.credentials);
             // A mixed lane can lease any contributing account, so only report
             // native search when every account agrees on its owner.
             if o.search_adapters.len() == 1 {
@@ -1689,26 +1689,6 @@ fn credential_mark(provider: &str, account_id: &str, upstream_base: &Option<Stri
 /// The identity shared by test routing and transaction attribution.
 pub(crate) fn account_fingerprint(provider: &str, account_id: &str) -> String {
     credential_mark(provider, account_id, &None)
-}
-
-/// One lane's mark, over every account that contributes to it.
-///
-/// A lane can be served by several accounts, and the question the gateway asks
-/// is "is this the same set of credentials I verified", not "is this the same
-/// one". Adding a second subscription to a lane changes what a buyer may be
-/// served by, so it should cost a re-verification; the sorted set makes that
-/// the only thing that changes it.
-fn lane_credential_fp(marks: &std::collections::BTreeSet<String>) -> String {
-    use sha2::{Digest, Sha256};
-    if marks.is_empty() {
-        return String::new();
-    }
-    let mut h = Sha256::new();
-    for m in marks {
-        h.update(m.as_bytes());
-        h.update(b"|");
-    }
-    hex16(&h.finalize())
 }
 
 fn hex16(bytes: &[u8]) -> String {
@@ -1811,6 +1791,20 @@ impl PoolTokens {
 
 #[async_trait]
 impl TokenProvider for PoolTokens {
+    fn login_replaced(&self, provider: &str, lease: &LeasedToken) -> bool {
+        asale_protocol::ids::is_claude_family(provider)
+            && keychain::get(&keychain::token_ref(provider, &lease.account_id))
+                .is_ok_and(|current| current.is_some_and(|token| token != lease.token))
+    }
+
+    async fn hold_disabled_login(&self, provider: &str, lease: &LeasedToken) {
+        if let Some(store) = &self.store {
+            if let Err(error) = crate::claude_refresh::hold_rejected_login(store, provider, &lease.account_id, &lease.token).await {
+                tracing::warn!(provider, %error, "could not persist Claude account restriction");
+            }
+        }
+    }
+
     fn acquire_recovery(&self, provider: &str, model: &str) -> Option<LeasedToken> {
         let (picked, recovery) = self.pool.lock().ok()?.pick_for_recovery(provider, model, now_secs())?;
         let Some(token) = keychain::get(&picked.keychain_ref).ok().flatten() else {
@@ -1958,8 +1952,12 @@ impl TokenProvider for PoolTokens {
                     pool.on_handoff(provider, account_id, model, now);
                     (None, String::new())
                 }
-                TaskOutcome::AuthFailed => {
-                    let d = "authentication failed (401/403)";
+                TaskOutcome::AuthFailed | TaskOutcome::AccountDisabled => {
+                    let d = if matches!(outcome, TaskOutcome::AccountDisabled) {
+                        "account_disabled"
+                    } else {
+                        "authentication failed (401/403)"
+                    };
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::AuthFailed, d, now), d.to_string())
                 }
                 TaskOutcome::ClientUnsupported => {
@@ -2012,30 +2010,21 @@ impl TokenProvider for PoolTokens {
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::Blocked, d, now), d.to_string())
                 }
             };
-            // Persist every lane affected by an account-wide pause.
+            // Publish exactly the transitions the pool accepted. In particular,
+            // a manual pause set while a request was in flight must survive.
             if matches!(out.0, Some(PauseReason::Auth | PauseReason::ClientUnsupported)) {
                 let reason = out.0.map(|r| r.as_str());
-                touched.extend(
-                    pool.lane_views(now)
-                        .into_iter()
-                        .filter(|v| {
-                            v.provider == provider
-                                && v.account_id == account_id
-                                && v.model != model
-                                && v.paused_reason.as_deref() == reason
-                        })
-                        .map(|v| v.model),
-                );
+                touched.extend(pool.lane_views(now).into_iter()
+                    .filter(|v| v.provider == provider && v.account_id == account_id
+                        && v.paused_reason.as_deref() == reason)
+                    .map(|v| v.model));
+            } else {
+                touched.push(model.to_string());
             }
             out
         };
-        // A success is worth reporting too: it may have cleared a cooldown, and
-        // the market should hear about restored capacity as promptly as it
-        // hears about lost capacity.
-        self.emit(provider, account_id, model, paused, &detail);
-        // The account's other lanes, when this pause took them out too.
-        for m in &touched {
-            self.emit(provider, account_id, m, paused, &detail);
+        for m in touched {
+            self.emit(provider, account_id, &m, paused, &detail);
         }
     }
 }
@@ -2081,7 +2070,9 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         let mut touched: Vec<(String, String)> = Vec::new();
         if let Ok(mut pool) = self.pool.lock() {
             for v in pool.lane_views(now_secs()) {
-                if v.model == model && v.sell_enabled && provider.is_none_or(|p| v.provider == p) {
+                if v.model == model && v.sell_enabled
+                    && !matches!(v.paused_reason.as_deref(), Some("auth" | "manual"))
+                    && provider.is_none_or(|p| v.provider == p) {
                     touched.push((v.provider, v.account_id));
                 }
             }
@@ -3210,6 +3201,31 @@ mod tests {
     /// back on the market to collect the same 401 one buyer at a time.
     #[test]
     fn an_auth_failure_reports_every_lane_of_the_account() {
+        for outcome in [TaskOutcome::AuthFailed, TaskOutcome::AccountDisabled] {
+            check_account_pause(outcome);
+        }
+    }
+
+    #[test]
+    fn late_disabled_response_keeps_manual_pause_after_login() {
+        let mut a = AccountRuntime::new("claude", "a", "claude:a")
+            .with_models(["claude-opus-5", "claude-sonnet-5"]);
+        a.sell_enabled = true;
+        let mut pool = AccountPool::new(asale_client_core::Strategy::FillFirst);
+        pool.set_accounts(vec![a]);
+        pool.pause_lane("claude", "a", "claude-opus-5", PauseReason::Manual, 0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx), store: None };
+        tokens.report("claude", "a", "claude-opus-5", TaskOutcome::AccountDisabled);
+        assert_eq!(rx.try_recv().unwrap().model, "claude-sonnet-5");
+        assert!(rx.try_recv().is_err());
+        let mut pool = tokens.pool.lock().unwrap();
+        pool.clear_auth_failure("claude", "a");
+        assert!(!pool.any_sellable("claude", "claude-opus-5", now_secs()));
+        assert!(pool.any_sellable("claude", "claude-sonnet-5", now_secs()));
+    }
+
+    fn check_account_pause(outcome: TaskOutcome) {
         let mut a = AccountRuntime::new("claude", "me@x", "claude:me@x")
             .with_models(["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"]);
         a.sell_enabled = true;
@@ -3218,7 +3234,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx), store: None };
 
-        tokens.report("claude", "me@x", "claude-opus-5", TaskOutcome::AuthFailed);
+        tokens.report("claude", "me@x", "claude-opus-5", outcome);
 
         let mut reported = Vec::new();
         while let Ok(ev) = rx.try_recv() {

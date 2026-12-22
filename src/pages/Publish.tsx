@@ -212,6 +212,14 @@ const countdown = (until: number, now: number) => {
 };
 
 /** Stable per-account key — a provider can hold several accounts. */
+// Share the chart's verification gate with the post-login status. A local
+// selling lane still needs a pass or watch verdict when enforcement is on.
+function verificationBlock(l: Lane, verdicts: LaneVerdict[], gated: boolean): string {
+  if (!gated || l.status !== "selling") return "";
+  const st = recordedStatus(verdicts, l.provider, l.model);
+  return st === "pass" || st === "watch" ? "" : st || "pending";
+}
+
 const keyOf = (a: { provider: string; account_id: string }) => `${a.provider}:${a.account_id}`;
 
 /** Readable label for a credential store: `keychain:Claude Code-credentials` →
@@ -412,20 +420,7 @@ function DiscountRank({
   const visible = expanded ? view : view.slice(0, RANK_VISIBLE);
   const hidden = view.length - visible.length;
 
-  /** The verdict standing in the way of this lane selling, or "" when none is.
-   *
-   *  The lane's own `status` is what *this machine* is willing to do, and until
-   *  now that was the whole of what the chart drew. The gate is the other half
-   *  and it lives on the server: an unverified lane is kept out of every
-   *  buyer's reach while the client goes on declaring it, so the page said
-   *  "14 of 14 on sale" about an account the market would route exactly one
-   *  request to. `pass` and `watch` both sell — an inconclusive run is not a
-   *  finding against the seller — so only those two clear it. */
-  const blockedBy = (l: Lane): string => {
-    if (!gated || l.status !== "selling") return "";
-    const st = recordedStatus(verdicts, l.provider, l.model);
-    return st === "pass" || st === "watch" ? "" : st || "pending";
-  };
+  const blockedBy = (l: Lane) => verificationBlock(l, verdicts, gated);
 
   // Counted over every lane, not over what the fold left on screen: these are
   // the account's totals, and a number that changed when a family was collapsed
@@ -1358,6 +1353,7 @@ export function Publish() {
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
 
+  const [reconnected, setReconnected] = useState("");
   const [accounts, setAccounts] = useState<AccountStatus[]>([]);
   const [acctLoading, setAcctLoading] = useState(inTauri);
   const [acctErr, setAcctErr] = useState("");
@@ -1907,6 +1903,13 @@ export function Publish() {
         args,
         (flow) => setSignIn({ flow, proxy: initialProxy }),
       );
+      const connected = keyOf({ provider, account_id: r.account_id });
+      const returning = accounts.some((a) => keyOf(a) === connected);
+      setReconnected(returning ? connected : "");
+      if (returning) {
+        setOpenAcct((o) => ({ ...o, [connected]: true }));
+        void loadVerification();
+      }
       setMsg(t("publish.connected", { provider, account: r.account_id }));
       loadAccounts();
     } catch (e) {
@@ -2407,6 +2410,10 @@ export function Publish() {
               const cappedAt = [...new Set(capped.map((l) => effectiveFloor(floor, l.split_pct, false)))].sort((x, y) => x - y);
               const splits = [...new Set(own.flatMap((l) => (l.split_pct != null ? [l.split_pct] : [])))].sort((x, y) => x - y);
               const deadCred = a.login_expired || a.status === "expired" || own.some((l) => l.paused_reason === "auth");
+              const disabledByVendor = own.some((l) => l.paused_reason === "auth" && l.last_error === "account_disabled");
+              const showReturn = reconnected === k && !pending[k] && !deadCred && !a.claude_account_on_hold && !antigravitySuspended;
+              const ready = showReturn && verification ? own.filter((l) => l.status === "selling" &&
+                !verificationBlock(l, verification.lanes, verification.enabled && verification.enforced)).length : 0;
               const open = openAcct[k] ?? openByDefault;
               return (
                 <div key={k} className={`acct ${!legacyGemini && a.sell_enabled ? "selling" : ""}`}>
@@ -2554,6 +2561,18 @@ export function Publish() {
                     </div>
                   )}
                   {recovery && (recovery.good ? <Ok>{recovery.text}</Ok> : <Err>{recovery.text}</Err>)}
+                  {showReturn && (
+                    <div className={a.sell_enabled && ready > 0 ? "callout compact" : "callout warn compact"} role="status">
+                      <IconInfo />
+                      <span>{!a.sell_enabled ? t("publish.reconnectedOff") : ready > 0
+                        ? t("publish.reconnectedReady", { n: ready }) : t("publish.reconnectedCheck")}</span>
+                      {!a.sell_enabled && (
+                        <button type="button" className="btn ghost sm callout-act" disabled={!inTauri || busy}
+                          onClick={() => void setSell(a, true)}>{t("publish.enableSelling")}</button>
+                      )}
+                      <button type="button" className="btn ghost sm" onClick={() => setReconnected("")}>{t("publish.dismissReturn")}</button>
+                    </div>
+                  )}
                   {a.claude_account_on_hold && (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t("publish.claudeHoldHint")}</span>
@@ -2561,7 +2580,7 @@ export function Publish() {
                   )}
                   {!legacyGemini && deadCred && !antigravitySuspended && !a.claude_account_on_hold && (
                     <div className="callout warn compact">
-                      <IconInfo /><span>{t(a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
+                      <IconInfo /><span>{t(disabledByVendor ? "publish.claudeHoldHint" : a.login_expired ? "publish.codexLoginExpired" : "publish.expiredHint")}</span>
                       {canReauth(a) && (
                         <button
                           className="btn ghost sm callout-act"

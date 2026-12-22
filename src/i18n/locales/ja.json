@@ -269,7 +269,12 @@
     "laneResume": "再開",
     "laneResumeHint": "問題を解決したら、このモデルを市場に戻します",
     "laneReauth": "再ログイン",
-    "laneReauthHint": "このアカウントの資格情報が無効です。再ログインすると、これらのモデルは自動的に市場へ戻ります",
+    "reconnectedOff": "再ログインしました。販売はオフのままです。",
+    "reconnectedReady": "販売はオンです。現在 {{n}} 件のモデルが受注条件を満たしています。",
+    "reconnectedCheck": "販売はオンです。受注可能なモデルは未確認です。下の状態をご確認ください。",
+    "enableSelling": "販売をオンにする",
+    "dismissReturn": "閉じる",
+    "laneReauthHint": "再ログイン後、販売設定とモデルの状態を確認してください。",
     "laneStatus": {
       "selling": "販売中",
       "cooldown": "クールダウン中",

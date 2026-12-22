@@ -25,6 +25,27 @@ struct Retry {
     after: i64,
 }
 
+/// Inference and refresh report the same vendor restriction. Record it
+/// against the rejected grant so a new login cannot inherit the hold.
+async fn hold_grant(store: &LocalStore, tool: &ToolRow, grant: &str) -> Result<()> {
+    store.set_setting(&grant_key(grant), ACCOUNT_ON_HOLD).await?;
+    if on_hold(store, tool).await? {
+        store.disable_tool_sell(&tool.provider, &tool.account_id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn hold_rejected_login(store: &LocalStore, provider: &str, account: &str, access: &str) -> Result<()> {
+    let Some(tool) = store.list_tools().await?.into_iter().find(|t| {
+        t.provider == provider && t.account_id == account && t.origin.as_deref() == Some("oauth")
+    }) else { return Ok(()) };
+    let Some(grant) = keychain::get(&keychain::refresh_ref(provider, account))? else { return Ok(()) };
+    if !grant.is_empty() && keychain::get(&tool.keychain_ref)?.as_deref() == Some(access) {
+        hold_grant(store, &tool, &grant).await?;
+    }
+    Ok(())
+}
+
 /// Never replay after an interrupted write, crash or ambiguous network failure.
 /// Only the owner of a successful atomic claim gets to call the provider.
 pub(crate) async fn refresh(
@@ -82,12 +103,7 @@ pub(crate) async fn refresh(
         }
         Err(e) => {
             if matches!(e.downcast_ref(), Some(ClaudeRefreshError::AccountOnHold)) {
-                store.set_setting(&key, ACCOUNT_ON_HOLD).await?;
-                if on_hold(store, tool).await? {
-                    store
-                        .disable_tool_sell(&tool.provider, &tool.account_id)
-                        .await?;
-                }
+                hold_grant(store, tool, token).await?;
                 tracing::warn!(provider = %tool.provider, "Claude account restricted, credential disabled");
                 return Ok(None);
             }
@@ -218,6 +234,26 @@ mod tests {
             .await
             .unwrap();
         store.list_tools().await.unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn inference_hold_only_applies_to_the_rejected_login() {
+        crate::testenv::with_temp_data_dir("claude-inference-hold", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = LocalStore::open(&format!("{}/hold.db", crate::state::data_dir())).await.unwrap();
+                let tool = account(&store).await;
+                keychain::set(&tool.keychain_ref, "live").unwrap();
+                let reference = keychain::refresh_ref("claude", "test");
+                keychain::set(&reference, "grant").unwrap();
+                hold_rejected_login(&store, "claude", "test", "old").await.unwrap();
+                assert!(!on_hold(&store, &tool).await.unwrap());
+                hold_rejected_login(&store, "claude", "test", "live").await.unwrap();
+                assert!(on_hold(&store, &tool).await.unwrap());
+                keychain::set(&reference, "replacement").unwrap();
+                assert!(!on_hold(&store, &tool).await.unwrap());
+                assert!(!store.list_tools().await.unwrap()[0].sell_enabled);
+            });
+        });
     }
 
     #[test]

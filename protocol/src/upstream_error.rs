@@ -332,6 +332,26 @@ pub fn vendor_message(detail: &str) -> Option<String> {
     excerpt(detail)
 }
 
+/// Stronger than the general relay classification. Only a structured Claude
+/// refusal may disable sales or block the same account across other models.
+pub fn claude_account_disabled(status: u16, detail: &str) -> bool {
+    matches!(status, 400 | 403)
+        && matches!(diagnostic(status, detail).kind, Some("invalid_request_error" | "permission_error"))
+        && account_disabled(detail)
+}
+
+/// Inspect only the vendor message in the raw response or the redacted
+/// summary. A disabled tool or quoted input must not suspend an account.
+pub fn account_disabled(detail: &str) -> bool {
+    let Some(message) = vendor_message(detail) else { return false };
+    let text = message.trim().to_ascii_lowercase();
+    let subject = ["this ", "your ", "the "].iter().find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(&text);
+    ["organization", "account", "workspace"].iter().any(|noun| {
+        subject.strip_prefix(noun).and_then(|rest| rest.strip_prefix(" has been disabled"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ':', '!']))
+    })
+}
+
 /// Where a vendor puts the sentence that explains its error. Most nest it as
 /// `error.message`; xAI sends `error` as the sentence itself, and gateways in
 /// front of a vendor answer with a bare `message`, `detail` or `msg`.
@@ -478,6 +498,26 @@ pub fn redact_secrets(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_claude_refusals_can_disable_selling() {
+        let raw = r#"{"error":{"type":"invalid_request_error","message":"This organization has been disabled."}}"#;
+        assert!(claude_account_disabled(400, raw));
+        assert!(claude_account_disabled(400, "400 invalid_request_error reason=not_classified\nThis organization has been disabled. An organization admin can appeal."));
+        assert!(!claude_account_disabled(429, raw));
+        assert!(!claude_account_disabled(403, "This organization has been disabled."));
+        assert!(!claude_account_disabled(400, r#"{"error":{"type":"invalid_request_error","message":"This tool has been disabled for your organization."}}"#));
+        assert!(!claude_account_disabled(400, "400 rate_limit_error\nThis organization has been disabled."));
+    }
+
+    #[test]
+    fn disabled_account_matches_only_the_subject_of_the_vendor_error() {
+        assert!(account_disabled(r#"{"error":{"message":"This organization has been disabled. An admin can appeal."}}"#));
+        assert!(account_disabled("400 invalid_request_error reason=not_classified\nYour account has been disabled."));
+        assert!(!account_disabled(r#"{"error":{"message":"Invalid request"},"input":"This organization has been disabled."}"#));
+        assert!(!account_disabled("A tool in your organization has been disabled."));
+        assert!(!account_disabled("This organization has been disabled?"));
+    }
 
     #[test]
     fn vendor_excerpt_preserves_reason_without_credentials_or_extra_fields() {

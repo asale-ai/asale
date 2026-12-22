@@ -1044,6 +1044,8 @@ impl AccountPool {
     fn recovery_state(a: &AccountRuntime, model: &str, now: i64) -> Option<RecoveryState> {
         let lane = a.lanes.get(model)?;
         if !a.sell_enabled || !a.sells_model(model) || a.antigravity_pause.is_some()
+            || (asale_protocol::ids::is_claude_family(&a.provider)
+                && (a.auth_failed || a.lanes.values().any(|l| l.paused == Some(PauseReason::Auth))))
             || a.expires_at.is_some_and(|expiry| expiry <= now) || a.quota_remaining == 0
             || matches!(lane.pause_at(now), Some(PauseReason::Manual | PauseReason::Untradable | PauseReason::VerificationRequired | PauseReason::TosViolation))
         {
@@ -1452,6 +1454,8 @@ impl AccountPool {
                 a.auth_failed = true;
                 // Credentials are the account's, so every lane of it is out.
                 for lane in a.lanes.values_mut() {
+                    // An in-flight sibling can fail after the operator paused it.
+                    if lane.paused == Some(PauseReason::Manual) { continue; }
                     lane.paused = Some(PauseReason::Auth);
                     lane.resume_at = 0;
                 }
@@ -1967,6 +1971,30 @@ mod tests {
         let mut pool = AccountPool::new(Strategy::RoundRobin);
         pool.set_accounts(vec![banded("open", (40, 80))]);
         assert!(pool.pick_at_sale_price("claude", OPUS, None, 1, &price(3_900, 3_900)).is_some());
+    }
+
+    #[test]
+    fn existing_non_claude_auth_probe_is_still_available() {
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        let mut account = AccountRuntime::new("codex", "a", "codex:a").with_models(["gpt-5"]);
+        account.sell_enabled = true;
+        pool.set_accounts(vec![account]);
+        pool.on_error("codex", "a", "gpt-5", UpstreamErrorKind::AuthFailed, "401", 100);
+        assert!(pool.pick_for_recovery("codex", "gpt-5", 100).is_some());
+    }
+
+    #[test]
+    fn auth_blocks_recovery_even_after_restart_but_spares_other_accounts() {
+        let mut pool = AccountPool::new(Strategy::RoundRobin);
+        pool.set_accounts(vec![sellable("a")]);
+        pool.pause_lane("claude", "a", OPUS, PauseReason::Auth, 0);
+        assert!(pool.pick_for_recovery("claude", OPUS, 100).is_none());
+        pool.set_accounts(vec![sellable("a"), sellable("b")]);
+        pool.on_error("claude", "a", OPUS, UpstreamErrorKind::AuthFailed, "account_disabled", 100);
+        let (picked, _) = pool.pick_for_recovery("claude", OPUS, 100).unwrap();
+        assert_eq!(picked.account_id, "b");
+        pool.clear_auth_failure("claude", "a");
+        assert!(pool.any_sellable("claude", OPUS, 100));
     }
 
     #[test]

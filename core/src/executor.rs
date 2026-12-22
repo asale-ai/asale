@@ -196,6 +196,8 @@ pub enum TaskOutcome {
     HandedOff,
     /// Upstream 401/403 — token invalid.
     AuthFailed,
+    /// Explicit vendor suspension, scoped to the leased account.
+    AccountDisabled,
     /// Upstream refusal with no established credential failure.
     Blocked,
     /// Antigravity explicitly reported a Terms of Service suspension.
@@ -450,6 +452,12 @@ pub trait TokenProvider: Send + Sync {
     fn has_alternate(&self, _provider: &str, _model: &str, _except: &str) -> bool {
         false
     }
+
+    /// A delayed rejection for a previous login may only release its slot.
+    fn login_replaced(&self, _provider: &str, _lease: &LeasedToken) -> bool { false }
+
+    /// Persist the restriction against the specific login which was rejected.
+    async fn hold_disabled_login(&self, _provider: &str, _lease: &LeasedToken) {}
 
     /// Report the outcome of a leased call. Default: no-op.
     fn report(&self, _provider: &str, _account_id: &str, _model: &str, _outcome: TaskOutcome) {}
@@ -1202,6 +1210,7 @@ pub async fn execute(
             // Antigravity's own reading first (see [`antigravity_outcome`]);
             // anything it has no opinion on falls through to the generic arms.
             let outcome = if let Some(o) = antigravity { o } else { match status {
+                400 | 403 if is_claude(&provider) && asale_protocol::upstream_error::claude_account_disabled(status, &detail) => TaskOutcome::AccountDisabled,
                 403 if antigravity_subscription && is_tos_suspension(&detail) => TaskOutcome::AntigravityTosViolation,
                 _ if gemini_subscription && detail.contains("UNSUPPORTED_CLIENT") => TaskOutcome::ClientUnsupported,
                 // Ahead of *everything*: a model the upstream will not serve this
@@ -1275,7 +1284,8 @@ pub async fn execute(
                 | TaskOutcome::RateLimited { .. }
                 | TaskOutcome::ModelCapacity { .. } => (protocol::codes::UPSTREAM_RATE_LIMIT, true),
                 TaskOutcome::AuthFailed => (protocol::codes::TOKEN_EXPIRED, true),
-                TaskOutcome::Unsupported
+                TaskOutcome::AccountDisabled
+                | TaskOutcome::Unsupported
                 | TaskOutcome::CreditsRequired
                 | TaskOutcome::ClientUnsupported
                 | TaskOutcome::AntigravityVerification
@@ -1305,6 +1315,7 @@ pub async fn execute(
                     // may well have room.
                     | TaskOutcome::ModelCapacity { .. }
                     | TaskOutcome::AuthFailed
+                    | TaskOutcome::AccountDisabled
                     | TaskOutcome::AntigravityVerification
                     | TaskOutcome::Unsupported
                     | TaskOutcome::CreditsRequired
@@ -1318,7 +1329,16 @@ pub async fn execute(
                 TaskOutcome::ServerError if handoff => TaskOutcome::HandedOff,
                 o => o,
             };
-            report_outcome(tokens, recovery, &lease, &provider, &model, reported);
+            if matches!(reported, TaskOutcome::AuthFailed | TaskOutcome::AccountDisabled)
+                && tokens.login_replaced(&provider, &lease)
+            {
+                tokens.release_recovery(&provider, &lease, 0);
+            } else {
+                report_outcome(tokens, recovery, &lease, &provider, &model, reported);
+                if reported == TaskOutcome::AccountDisabled {
+                    tokens.hold_disabled_login(&provider, &lease).await;
+                }
+            }
             if antigravity_subscription {
                 tracing::warn!(task = %task_id, provider = %provider, model = %model, status,
                     kind = ?decision.as_ref().map(|d| d.kind),
@@ -1695,7 +1715,7 @@ fn report_outcome(
     model: &str,
     outcome: TaskOutcome,
 ) {
-    if recovery {
+    if recovery && outcome != TaskOutcome::AccountDisabled {
         let tokens_used = match outcome {
             TaskOutcome::Success { tokens_used } => tokens_used,
             _ => 0,

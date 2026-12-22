@@ -15,6 +15,7 @@ name = "asale_protocol"
 path = "src/lib.rs"
 
 [dependencies]
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
