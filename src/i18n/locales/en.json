@@ -629,6 +629,7 @@
     "payCredited": "Added to your balance",
     "payCreditedDesc": "The funds are available to spend now.",
     "payReceiptSplit": "Received on-chain: {{gross}} USDT · Transfer fee: {{fee}} USDT",
+    "payReceiptTax": "Tax: {{tax}} USDT",
     "payAgain": "Make another transfer",
     "availableHint": "Available: {{amount}} USDT",
     "tabDeposit": "Buy credits",

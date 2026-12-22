@@ -496,7 +496,9 @@ function PayReceipt({
   // as a negative number no ledger will ever show.
   const charged =
     received != null && applied != null ? Math.min(Math.max(applied, 0), received) : null;
-  const net = received != null && charged != null ? received - charged : received;
+  /** Held apart from the fee. Old servers do not send it. */
+  const tax = credited ? session.deposit?.tax ?? 0 : 0;
+  const net = received != null && charged != null ? Math.max(received - charged - tax, 0) : received;
   return (
     <div className="pay-done fade-in">
       <span className={`pay-done-mark${credited ? " ok" : ""}`}>
@@ -506,9 +508,10 @@ function PayReceipt({
       {net != null && <p className="pay-done-amount mono">{fmtUsdt(net)} USDT</p>}
       {/* Only worth a line when a fee was actually taken — on a rail that
           charges nothing, the breakdown would just repeat the figure above. */}
-      {received != null && charged != null && charged > 0 && (
+      {received != null && charged != null && charged + tax > 0 && (
         <p className="pay-done-split">
           {t("wallet.payReceiptSplit", { gross: fmtUsdt(received), fee: fmtUsdt(charged) })}
+          {tax > 0 && <> · {t("wallet.payReceiptTax", { tax: fmtUsdt(tax) })}</>}
         </p>
       )}
       <p className="pay-done-desc">

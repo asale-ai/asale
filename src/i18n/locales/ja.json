@@ -629,6 +629,7 @@
     "payCredited": "残高に反映されました",
     "payCreditedDesc": "資金は利用可能残高に入り、すぐに使えます。",
     "payReceiptSplit": "オンチェーン入金 {{gross}} USDT・入金手数料 {{fee}} USDT",
+    "payReceiptTax": "税額 {{tax}} USDT",
     "payAgain": "もう一度送金",
     "availableHint": "利用可能：{{amount}} USDT",
     "tabDeposit": "クレジットを購入",

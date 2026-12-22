@@ -304,6 +304,8 @@ export interface DepositSessionTx {
   /** What was actually charged, micro-USDT — meaningful once `credited`.
    *  Absent on servers older than 2026-09-08. */
   fee?: number | null;
+  /** Tax held apart from the fee. Absent on servers that predate it. */
+  tax?: number | null;
 }
 
 /** `POST /api/v1/wallet/deposit-session` and

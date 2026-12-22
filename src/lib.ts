@@ -333,9 +333,11 @@ export interface DepositRow {
   id: number;
   chain: string;
   tx_hash: string;
-  /** What landed on chain. The wallet was credited `amount - fee`. */
+  /** Everything that arrived. The wallet was credited `amount - fee - tax`. */
   amount: number;
   fee: number;
+  /** Absent on servers that predate it. */
+  tax?: number;
   confirmations: number | null;
   /** 1 seen · 2 confirmed · 3 credited. */
   status: number;

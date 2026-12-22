@@ -629,6 +629,7 @@
     "payCredited": "已计入余额",
     "payCreditedDesc": "资金已进入可用余额，现在就能使用。",
     "payReceiptSplit": "链上到账 {{gross}} USDT · 转入手续费 {{fee}} USDT",
+    "payReceiptTax": "税费 {{tax}} USDT",
     "payAgain": "再转入一笔",
     "availableHint": "可用余额：{{amount}} USDT",
     "tabDeposit": "购买余额",
