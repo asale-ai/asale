@@ -526,41 +526,14 @@ function PayReceipt({
 /* ── Card, as its own door ───────────────────────────────────────────────── */
 
 /**
- * The card rail: pick an amount here, see exactly what the card is charged and
- * what lands in the wallet, *then* go to the processor.
- *
- * It used to skip all of that. Opening the sheet started a checkout and threw a
- * browser window at the user — no amount, no total, no mention of a fee —
- * landing them on an unfamiliar foreign domain asking for a full billing
- * address. Almost nobody who started that flow finished it.
- *
- * The surcharge used to be deliberately unstated, on the reasoning that it came
- * out of whatever the user typed on the processor's page and so belonged on
- * that page. Two things were wrong with it. The processor's copy of the terms is
- * a hand-written product blurb that nothing keeps in step with
- * `ASALE_DODO_FEE_*`, and it meant paying $5 and being credited $4.35 with no
- * warning: correct arithmetic that reads, from the other side of the screen, as
- * being short-changed.
- *
- * Naming the amount here also flips which way the fee runs. `create_card_session`
- * takes an amount, quotes `charge = amount + fee`, and credits exactly the
- * amount — so the promise this sheet makes ("pay $5.65, receive $5.00") is the
- * arithmetic the server does, not a second copy of it. `limits` only powers the
- * live preview while the user is typing; the confirmed figures come back on the
- * session.
- *
- * Kept in sync with asale-web's `CardTopUpDialog`.
+ * PayGate selects the payment method and quotes fees at checkout.
+ * Direct card payments show a local estimate before handoff.
  */
 export function CardTopUpDialog({
   open, limits, paygate, onChainDeposit, onClose, onDone,
 }: {
   open: boolean;
   limits: CardLimits | null;
-  /** 走网关的收银台，还是直连 Dodo 的托管页。见 `WalletHistory.paygate`。
-   *
-   *  额度与费率两条路共用 `limits` —— 收的是同一笔钱、按同一条 `charge_for`
-   *  加附加费（服务端 `create_paygate_session` 直接读 dodo 那份配置），换的
-   *  只是谁来收。所以这一层之下只有 `start()` 一个分支。 */
   paygate: boolean;
   onChainDeposit: () => void;
   onClose: () => void;
@@ -611,17 +584,13 @@ function CardTopUpSheet({
     return amountInput.trim() && Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : null;
   }, [amountInput]);
 
-  /* The quote, live, while they type. Mirrors `DodoConfig::charge_for`: the
-     surcharge rides on top of the amount and the total is rounded up to whole
-     cents, because that is the granularity a card can actually be charged at.
-     The server re-derives all of this — this copy exists so the number is on
-     screen *before* the request, which is the entire point of the step. */
+  // PayGate quotes the selected payment method at checkout. Only direct cards use local pricing.
   const quote = useMemo(() => {
-    if (micros == null || !limits) return null;
+    if (paygate || micros == null || !limits) return null;
     const fee = Math.round((micros * limits.fee_bps) / 10_000) + limits.fee_flat;
     const charge = Math.ceil((micros + fee) / 10_000) * 10_000;
-    return { fee: charge - micros, charge, credited: micros };
-  }, [micros, limits]);
+    return { fee: charge - micros, charge };
+  }, [micros, limits, paygate]);
 
   const belowMin = limits != null && micros != null && micros < limits.deposit_min;
   const aboveMax = limits != null && micros != null && micros > limits.deposit_max;
@@ -720,7 +689,7 @@ function CardTopUpSheet({
                 <div className="pay-done fade-in">
                   <span className="pay-done-mark"><IconRefresh className="spin" /></span>
                   <p className="pay-done-title">{t("wallet.cardWaiting")}</p>
-                  {session.charge != null && (
+                  {!paygate && session.charge != null && (
                     <p className="pay-done-amount mono">{fmtUsdt(session.charge)} USDT</p>
                   )}
                   <p className="pay-done-desc">{t("wallet.cardWaitingHint")}</p>
@@ -755,20 +724,24 @@ function CardTopUpSheet({
               {/* The disclosure. Three lines, all concrete: what lands in the
                   balance, what the processor takes, and — set apart — what the
                   card is actually billed. */}
-              {quote && !belowMin && !aboveMax && (
+              {micros != null && limits && !belowMin && !aboveMax && (
                 <div className="card-quote">
                   <div className="cq-row">
                     <span>{t("wallet.cardQuoteCredited")}</span>
-                    <span className="mono tabular">{fmtUsdt(quote.credited)} USDT</span>
+                    <span className="mono tabular">{fmtUsdt(micros)} USDT</span>
                   </div>
-                  <div className="cq-row">
-                    <span>{t("wallet.cardQuoteFee")}</span>
-                    <span className="mono tabular">{fmtUsdt(quote.fee)} USDT</span>
-                  </div>
-                  <div className="cq-row total">
-                    <span>{t("wallet.cardQuoteCharge")}</span>
-                    <span className="mono tabular">{fmtUsdt(quote.charge)} USDT</span>
-                  </div>
+                  {quote && (
+                    <>
+                      <div className="cq-row">
+                        <span>{t("wallet.cardQuoteFee")}</span>
+                        <span className="mono tabular">{fmtUsdt(quote.fee)} USDT</span>
+                      </div>
+                      <div className="cq-row total">
+                        <span>{t("wallet.cardQuoteCharge")}</span>
+                        <span className="mono tabular">{fmtUsdt(quote.charge)} USDT</span>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -785,7 +758,7 @@ function CardTopUpSheet({
               <button type="button" className="btn lg card-pay-btn" disabled={!canPay} onClick={start}>
                 {opening
                   ? t("wallet.cardOpening")
-                  : quote
+                  : paygate ? t("wallet.chooseMethod") : quote
                     ? t("wallet.cardGoPay", { charge: fmtUsdt(quote.charge) })
                     : t("wallet.cardGoPayBare")}
               </button>
