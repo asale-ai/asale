@@ -578,9 +578,7 @@
     "period_month": "每月"
   },
   "wallet": {
-    "cardRefundNotice": "购买的余额无法提现。符合条件的购买可在购买记录中申请原路退款。",
     "withdrawable": "可提现金额",
-    "depositBills": "购买记录",
     "title": "余额",
     "sub": "由 Asale 服务端托管的链下 USDT 余额，通过 TRON 网络出入金。",
     "available": "可用",

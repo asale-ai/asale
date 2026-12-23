@@ -578,9 +578,7 @@
     "period_month": "Monthly"
   },
   "wallet": {
-    "cardRefundNotice": "Purchased credits cannot be withdrawn. For eligible purchases, request a refund to the original payment method in Purchase history.",
     "withdrawable": "Withdrawable",
-    "depositBills": "Purchase history",
     "title": "Credits",
     "sub": "Off-chain USDT custodied by the Asale server, settled on TRON.",
     "available": "Available",

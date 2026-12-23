@@ -24,7 +24,6 @@ import {
   type CardLimits, type CardSession, type DepositSession, type WalletHistory, type WithdrawLimits,
 } from "../lib";
 import { qrPayload, walletsFor, type WalletBrand } from "../lib/wallets";
-import { sitePage } from "../links";
 import { openExternal } from "../shell";
 import { PayQr } from "./PayQr";
 import { CopyChip, Err, FactGrid, Skeleton } from "../ui";
@@ -734,11 +733,6 @@ function CardTopUpSheet({
                of what it costs, before being handed to the processor. */
             <div className="card-pay">
               <div className="field amt-field">
-                <p className="muted">{t("wallet.cardRefundNotice")}{" "}
-                  <button type="button" className="btn ghost sm" onClick={() => openExternal(sitePage("deposit-bills", i18n.language))}>
-                    {t("wallet.depositBills")}
-                  </button>
-                </p>
                 <label>{t("wallet.cardAmountLabel")}</label>
                 <div className="amt-picker">
                   {CARD_AMOUNT_PRESETS.map((v) => (

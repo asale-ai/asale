@@ -578,9 +578,7 @@
     "period_month": "毎月"
   },
   "wallet": {
-    "cardRefundNotice": "購入したクレジットは出金できません。条件を満たす購入は、購入履歴から元の支払い方法への返金を申請できます。",
     "withdrawable": "出金可能額",
-    "depositBills": "購入履歴",
     "title": "クレジット",
     "sub": "Asale サーバーが管理するオフチェーン USDT 残高。入出金は TRON ネットワーク経由です。",
     "available": "利用可能",
