@@ -692,7 +692,7 @@ pub async fn execute(
     // Tools the fingerprint module renamed on the attempt that answered,
     // put back in the answer below.
     let mut tool_names: crate::tool_names::ToolNames;
-    let (lease, resp, status) = loop {
+    let (lease, resp, status, upload_bytes) = loop {
         let lease_result = if recovery {
             tokens.acquire_recovery(&provider, &model).ok_or(LeaseFailure::NoAccount)
         } else {
@@ -809,6 +809,7 @@ pub async fn execute(
             lease.sell_proxy.as_ref().map(crate::http::for_sale)
         };
         let http = sale_http.as_ref().unwrap_or(http);
+        let is_post = method == reqwest::Method::POST;
         let mut builder = http.request(method, &url);
         // A subscription request rebuilds Claude Code's own header identity below,
         // so the gateway's guesses at those names are dropped rather than sent
@@ -1020,7 +1021,13 @@ pub async fn execute(
         let builtin_search = crate::builtin_search::requested(&body);
         let search_request = if builtin_search { serde_json::from_slice::<serde_json::Value>(&body).ok() } else { None };
         let search_template = if builtin_search { builder.try_clone() } else { None };
-        builder = builder.body(body);
+        // Compress only the final payload. The search template above stays plain.
+        let native_codex = codex_identity && is_post && url == "https://chatgpt.com/backend-api/codex/responses"
+            && !req.upstream.headers.keys().any(|k| k.eq_ignore_ascii_case("content-encoding")
+                || k.eq_ignore_ascii_case("content-length"));
+        let plain_len = body.len();
+        let (request, mut plain_retry, mut upload_bytes) = codex_request(builder, body, native_codex, &task_id);
+        builder = request;
         // Antigravity retries some failures on the *same* account before
         // anyone else hears of them (CLIProxyAPI's TPU micro-retry: preempted
         // TPUs, a resource-exhausted queue, a 429 that says "retry in 300ms").
@@ -1064,6 +1071,16 @@ pub async fn execute(
                         break 'micro Answer::Transport(e);
                     }
                 };
+                // Transport errors and 5xx responses may already have incurred usage.
+                if resp.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    if let Some(original) = plain_retry.take() {
+                        tracing::warn!(task = %task_id, "Codex refused zstd (415), retrying once uncompressed");
+                        upload_bytes = plain_len;
+                        attempt = original;
+                        continue 'micro;
+                    }
+                }
+                drop(plain_retry.take());
                 if !antigravity_subscription {
                     break 'micro Answer::Live(resp);
                 }
@@ -1398,7 +1415,7 @@ pub async fn execute(
         // not to stream it.
         if pre_read.is_none() && streams_answer(&content_type) {
             if let Some(resp) = live.take() {
-                break (lease, resp, status);
+                break (lease, resp, status, upload_bytes);
             }
         }
 
@@ -1535,6 +1552,7 @@ pub async fn execute(
             &task_id,
             protocol::T_HTTP_RESPONSE,
             json!({
+                "upload_bytes": upload_bytes,
                 "task_id": task_id,
                 "status": status,
                 "body_b64": B64.encode(&body),
@@ -1655,6 +1673,7 @@ pub async fn execute(
         &task_id,
         protocol::T_STREAM_END,
         json!({
+            "upload_bytes": upload_bytes,
             "task_id": task_id,
             "finish_reason": if budget_hit { "budget" } else { "end_turn" },
             "usage": {
@@ -1907,6 +1926,22 @@ pub fn codex_cli_version() -> String {
 /// than it — a restart used to drop the newest slugs from a seller for that hour.
 pub async fn codex_cli_version_fresh() -> String {
     CODEX_CLI.get_fresh().await
+}
+
+fn codex_request(
+    builder: reqwest::RequestBuilder, body: Vec<u8>, native: bool, task: &str,
+) -> (reqwest::RequestBuilder, Option<reqwest::RequestBuilder>, usize) {
+    let plain_len = body.len();
+    if native && asale_protocol::compression::enabled() {
+        if let Some(wire) = asale_protocol::compression::encode(&body) {
+            if let Some(original) = builder.try_clone() {
+                tracing::info!(task, raw_bytes = body.len(), wire_bytes = wire.len(), "Codex zstd upload");
+                let size = wire.len();
+                return (builder.header(reqwest::header::CONTENT_ENCODING, "zstd").body(wire), Some(original.body(body)), size);
+            }
+        }
+    }
+    (builder.body(body), None, plain_len)
 }
 
 /// The user-agent a Codex call travels under. Same shape the gateway builds
@@ -2384,6 +2419,26 @@ fn send_error_detail(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zstd_codex_upload_preserves_plain_retry_and_skips_other_routes() {
+        let client = reqwest::Client::new();
+        let payload = serde_json::json!({"input": include_str!("executor.rs"), "stream": true}).to_string().into_bytes();
+        let make = || client.post("http://localhost/v1/responses");
+        let (request, retry, _) = super::codex_request(make(), payload.clone(), true, "test");
+        let req = request.build().unwrap();
+        let compressed = req.body().unwrap().as_bytes().unwrap();
+        assert_eq!(req.headers()["content-encoding"], "zstd");
+        assert_eq!(asale_protocol::compression::decode(compressed, payload.len()).unwrap(), payload);
+        eprintln!("Test JSON bytes {} -> {}", payload.len(), compressed.len());
+        let (other, fallback, _) = super::codex_request(make(), payload.clone(), false, "test");
+        assert!(fallback.is_none());
+        for plain in [retry.unwrap(), other] {
+            let req = plain.build().unwrap();
+            assert!(!req.headers().contains_key("content-encoding"));
+            assert_eq!(req.body().unwrap().as_bytes().unwrap(), payload);
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_connection_has_an_actionable_transport_category() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

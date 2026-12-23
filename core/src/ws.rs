@@ -551,7 +551,7 @@ async fn run_session(
     let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let _ = out_tx.send(Envelope::new(
         protocol::T_HELLO,
-        serde_json::json!({"device_id": cfg.device_id}),
+        serde_json::json!({"device_id": cfg.device_id, "request_zstd": asale_protocol::compression::enabled()}),
     ));
     let items = deps.supply.declare_items().await;
     let _ = out_tx.send(Envelope::new(
@@ -677,6 +677,21 @@ async fn run_session(
                         outcome = SessionOutcome::Closed { was_online };
                         break;
                     }
+                };
+                // Normalize negotiated binary requests before ordinary signature verification.
+                let msg = match msg {
+                    Some(Ok(Message::Binary(wire))) => {
+                        match asale_protocol::compression::decode(&wire, protocol::MAX_FRAME_BYTES)
+                            .and_then(|raw| String::from_utf8(raw).ok()) {
+                            Some(txt) => Some(Ok(Message::Text(txt))),
+                            None => {
+                                tracing::warn!("invalid compressed relay request");
+                                outcome = SessionOutcome::Closed { was_online };
+                                break;
+                            }
+                        }
+                    }
+                    other => other,
                 };
                 match msg {
                     Some(Ok(Message::Text(txt))) => {

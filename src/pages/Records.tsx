@@ -151,7 +151,10 @@ export function Records() {
                       </span>
                     </td>
                     <td className="mono tabular">{r.in_tokens}<span className="faint"> / </span>{r.out_tokens}</td>
-                    <td className="mono tabular">{fmtUsdt(role === "provider" ? r.provider_income : r.amount_usdt)}</td>
+                    <td className="mono tabular">{fmtUsdt(role === "provider" ? r.provider_income : r.amount_usdt)}
+                        {role !== "provider" && !!r.network_out_bytes && (
+                          <div className="faint text-xs">{t("records.networkFee")} {((r.network_fee_usdt ?? 0) / 1e6).toFixed(6)} USDT · {(r.network_out_bytes / 1024).toFixed(1)} KiB</div>
+                        )}</td>
                     <td className="mono tabular" title={t(role === "provider" ? "records.incomeRatioHint" : "records.discountHint")}>
                       {r.mkt_ratio == null ? <span className="faint">—</span> : `${Math.round(r.mkt_ratio * 100)}%`}
                     </td>

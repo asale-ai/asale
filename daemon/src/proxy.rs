@@ -46,6 +46,8 @@ pub struct ProxyState {
     pub app: Option<Arc<crate::state::AppState>>,
     /// Serializes those re-mints; see `remint_key`.
     pub remint_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Learned only from this gateway's successful Responses requests.
+    pub responses_zstd: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Build the proxy router.
@@ -733,7 +735,29 @@ async fn send_market(
     if let Some(scope) = crate::commands::buy::buy_segments(&st.store).await {
         req = req.header(asale_protocol::frame::H_SEGMENTS, scope);
     }
-    req.body(bytes.to_vec()).send().await
+    use asale_protocol::compression::{self, CAPABILITY};
+    use std::sync::atomic::Ordering::Relaxed;
+    let responses = *method == reqwest::Method::POST
+        && target.split('?').next().is_some_and(|url| url.ends_with("/v1/responses"));
+    if !responses {
+        return req.body(bytes.clone()).send().await;
+    }
+    // Never guess from server version. Only retry an explicit encoding refusal.
+    if st.responses_zstd.load(Relaxed) && compression::enabled() {
+        if let Some(wire) = compression::encode(bytes) {
+            if let Some(compressed) = req.try_clone() {
+                let response = compressed.header("content-encoding", "zstd").body(wire).send().await
+                    .inspect_err(|_| st.responses_zstd.store(false, Relaxed))?;
+                st.responses_zstd.store(response.headers().get(CAPABILITY).is_some_and(|v| v == "1"), Relaxed);
+                if response.status() != reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    return Ok(response);
+                }
+            }
+        }
+    }
+    let response = req.body(bytes.clone()).send().await?;
+    st.responses_zstd.store(response.headers().get(CAPABILITY).is_some_and(|v| v == "1"), Relaxed);
+    Ok(response)
 }
 
 /// The language the user picked in the app, if they picked one.
@@ -1185,7 +1209,38 @@ mod tests {
             pool: Arc::new(StdMutex::new(AccountPool::new(Strategy::RoundRobin))),
             app: None,
             remint_lock: Arc::new(tokio::sync::Mutex::new(())),
+            responses_zstd: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_buyer_negotiates_then_falls_back_once() {
+        use asale_protocol::compression::{self, CAPABILITY};
+        let st = state(Some("test")).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let attempts = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = attempts.clone();
+        let router = Router::new().route("/v1/responses", post(move |headers: HeaderMap, body: axum::body::Bytes| {
+            recorded.lock().unwrap().push(headers.contains_key("content-encoding"));
+            async move {
+                if headers.contains_key("content-encoding") {
+                    assert_eq!(compression::decode(&body, compression::MAX).unwrap(), vec![1; 8192]);
+                    return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                }
+                assert_eq!(body.as_ref(), &[1; 8192]);
+                [(CAPABILITY, "1")].into_response()
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let bytes = axum::body::Bytes::from(vec![1; 8192]);
+        for _ in 0..2 {
+            let res = send_market(&st, None, &url, &reqwest::Method::POST, &bytes, "test").await.unwrap();
+            assert!(res.status().is_success());
+            assert!(st.responses_zstd.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        assert_eq!(*attempts.lock().unwrap(), [false, true, false]);
+        server.abort();
     }
 
     async fn post_message(port: u16, model: &str) -> reqwest::Response {

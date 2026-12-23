@@ -188,6 +188,7 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
             pool: app_state.pool.clone(),
             app: Some(app_state.clone()),
             remint_lock: Default::default(),
+            responses_zstd: Default::default(),
         };
         let proxy_port = app_state.cfg.proxy_port;
         tokio::spawn(async move {

@@ -795,6 +795,7 @@
     "discount": "割引（定価比）",
     "discountHint": "このリクエストの請求額がベンダー定価に占める割合",
     "incomeRatio": "収益（定価比）",
+    "networkFee": "通信料込み",
     "incomeRatioHint": "このリクエストでのあなたの収益がベンダー定価に占める割合",
     "refresh": "更新",
     "emptyProviderDesc": "市場に提供したリクエストが、その収益とともにここに表示されます。",

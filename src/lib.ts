@@ -992,6 +992,8 @@ export interface ServerRecord {
   in_tokens: number;
   out_tokens: number;
   amount_usdt: number;
+  network_out_bytes?: number;
+  network_fee_usdt?: number;
   provider_income: number;
   /** Share of the vendor's list price (0.82 = 82% of list): what the buyer
    *  paid in the consumer role, what the seller earned in the provider role.

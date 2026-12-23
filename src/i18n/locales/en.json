@@ -795,6 +795,7 @@
     "discount": "Discount (of list)",
     "discountHint": "What this call was billed at, as a share of the vendor's list price",
     "incomeRatio": "Income (of list)",
+    "networkFee": "Incl. network fee",
     "incomeRatioHint": "What you earned on this call, as a share of the vendor's list price",
     "refresh": "Refresh",
     "emptyProviderDesc": "Requests you serve to the market will be listed here with their earnings.",

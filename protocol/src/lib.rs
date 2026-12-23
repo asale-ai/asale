@@ -17,6 +17,7 @@
 //! server and a Tauri desktop client link it, so it must not drag a runtime,
 //! an HTTP stack or a database driver behind it.
 
+pub mod compression;
 pub mod frame;
 pub mod ids;
 pub mod payload;
