@@ -180,39 +180,13 @@ export function WalletPage() {
             )}
           </div>
           <div className="wh-actions">
-            {/* Two rails, two buttons. The crypto one used to live in a dropdown
-                behind a chevron on the card button, which is the wrong shape for
-                this audience: the people who already hold USDT are the ones who
-                can pay in one step, and they were the ones being asked to go
-                looking. Neither rail is a sub-case of the other, so neither is
-                hidden inside the other.
-
-                The card stays the primary because it is the only rail someone
-                can finish without already holding USDT. Where no processor is
-                configured, the crypto button is the only one and takes the
-                primary styling itself. Kept in step with asale-web's wallet. */}
-            {hist?.card ? (
-              <>
-                <button className="btn" onClick={() => setCardOpen(true)} disabled={!inTauri}>
-                  <IconDownload />{t("wallet.depositCard")}
-                </button>
-                <button
-                  className="btn ghost"
-                  onClick={() => void openFunding("deposit")}
-                  disabled={!inTauri || panelBusy !== null}
-                >
-                  <IconWallet />{t("wallet.depositCrypto")}
-                </button>
-              </>
-            ) : (
-              <button
-                className="btn"
-                onClick={() => void openFunding("deposit")}
-                disabled={!inTauri || panelBusy !== null}
-              >
-                <IconDownload />{t("wallet.tabDeposit")}
-              </button>
-            )}
+            <button
+              className="btn"
+              onClick={() => hist?.card ? setCardOpen(true) : void openFunding("deposit")}
+              disabled={!inTauri || panelBusy !== null}
+            >
+              <IconDownload />{t("wallet.depositCard")}
+            </button>
             <button
               className="btn ghost"
               onClick={() => void openFunding("withdraw")}
@@ -242,7 +216,8 @@ export function WalletPage() {
             onDone={() => refresh()}
           />
           <CardTopUpDialog
-            open={cardOpen}
+            open={cardOpen && !!hist?.card}
+            onChainDeposit={() => { setCardOpen(false); setPane("deposit"); }}
             limits={hist?.card ?? null}
             paygate={hist?.paygate === true}
             onClose={() => setCardOpen(false)}

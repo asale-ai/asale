@@ -552,7 +552,7 @@ function PayReceipt({
  * Kept in sync with asale-web's `CardTopUpDialog`.
  */
 export function CardTopUpDialog({
-  open, limits, paygate, onClose, onDone,
+  open, limits, paygate, onChainDeposit, onClose, onDone,
 }: {
   open: boolean;
   limits: CardLimits | null;
@@ -562,6 +562,7 @@ export function CardTopUpDialog({
    *  加附加费（服务端 `create_paygate_session` 直接读 dodo 那份配置），换的
    *  只是谁来收。所以这一层之下只有 `start()` 一个分支。 */
   paygate: boolean;
+  onChainDeposit: () => void;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -579,16 +580,17 @@ export function CardTopUpDialog({
 
   if (!open) return null;
   return createPortal(
-    <CardTopUpSheet limits={limits} paygate={paygate} onClose={onClose} onDone={onDone} />,
+    <CardTopUpSheet onChainDeposit={onChainDeposit} limits={limits} paygate={paygate} onClose={onClose} onDone={onDone} />,
     document.body,
   );
 }
 
 function CardTopUpSheet({
-  limits, paygate, onClose, onDone,
+  limits, paygate, onChainDeposit, onClose, onDone,
 }: {
   limits: CardLimits | null;
   paygate: boolean;
+  onChainDeposit: () => void;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -787,6 +789,11 @@ function CardTopUpSheet({
                     ? t("wallet.cardGoPay", { charge: fmtUsdt(quote.charge) })
                     : t("wallet.cardGoPayBare")}
               </button>
+              {!paygate && (
+                <button type="button" className="btn ghost" disabled={opening} onClick={onChainDeposit}>
+                  {t("wallet.depositCrypto")}
+                </button>
+              )}
             </div>
           )}
         </div>
