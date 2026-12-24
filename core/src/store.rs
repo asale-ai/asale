@@ -283,6 +283,25 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE provider_records ADD COLUMN provider TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE provider_records ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS idx_provider_records_acct ON provider_records(provider, account_id, ts)",
+    // Older gateways broadcast a breaker for one model to every subscription.
+    // Require a simultaneous sibling row and a later successful generation on
+    // this exact model. Keep manual holds and any newer failure intact.
+    "DELETE FROM lane_state AS l
+      WHERE l.provider IN ('claude', 'claude_work', 'claude_extra') AND l.model <> ''
+        AND l.reason='breaker' AND l.last_error='gateway: repeated_failures'
+        AND EXISTS (SELECT 1 FROM lane_state AS peer
+                     WHERE peer.provider=l.provider AND peer.model=l.model
+                       AND peer.account_id<>l.account_id AND peer.paused_at=l.paused_at
+                       AND peer.reason=l.reason AND peer.last_error=l.last_error)
+        AND EXISTS (SELECT 1 FROM provider_records AS ok
+                     WHERE ok.provider=l.provider AND ok.account_id=l.account_id AND ok.model=l.model
+                       AND ok.ts>l.paused_at AND ok.status IN ('ok','budget') AND ok.out_tokens>0
+                       AND NOT EXISTS (SELECT 1 FROM provider_records AS fail
+                                        WHERE fail.provider=l.provider AND fail.account_id=l.account_id
+                                          AND fail.ts>=ok.ts AND fail.status NOT IN ('ok','budget')))
+        AND NOT EXISTS (SELECT 1 FROM lane_state AS held
+                         WHERE held.provider=l.provider AND held.account_id=l.account_id
+                           AND (held.model='' OR held.reason IN ('auth','proxy_error')))",
     // Fold the old composed-key `settings` rows into `buy_tools`, then drop
     // them. Self-clearing: once the DELETE has run there is nothing left to
     // select, so re-running this on every open is a no-op.
@@ -1605,6 +1624,28 @@ mod tests {
         // for it: the fold already happened when the call did.
         assert_eq!(s.agg_totals(&["sold"], None).await.unwrap().0, 0);
         assert_eq!(s.aggregate_usage().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscription_check_repair_only_proven_legacy_broadcasts() {
+        let s = LocalStore::open_memory().await.unwrap();
+        let old = "gateway: repeated_failures";
+        for name in ["healthy", "failed", "manual", "held", "isolated", "new", "other_model", "empty"] {
+            let reason = if name == "manual" { "manual" } else { "breaker" };
+            let detail = if name == "new" { "gateway account: repeated_failures" } else { old };
+            let at = if name == "isolated" { 201 } else { 200 };
+            s.set_lane_pause("claude", name, "opus", reason, detail, at).await.unwrap();
+            let model = if name == "other_model" { "sonnet" } else { "opus" };
+            let out = if name == "empty" { 0 } else { 1 };
+            s.insert_provider_record(name, "claude", name, model, 1, out, 0, 0, "ok").await.unwrap();
+        }
+        s.set_lane_pause("claude", "held", "", "verification_required", "", 202).await.unwrap();
+        s.insert_provider_record("rejected", "claude", "failed", "opus", 0, 0, 0, 0, "upstream_error").await.unwrap();
+        migrate(&s.pool).await;
+        migrate(&s.pool).await;
+        let rows = s.list_lane_pauses().await.unwrap();
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|r| r.1 != "healthy"));
     }
 
     #[tokio::test]

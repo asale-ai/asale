@@ -8,6 +8,7 @@ use crate::protocol::{self, ControlPayload, Envelope, HttpRequestPayload};
 use crate::security::{DeviceIdentity, QuotaVerifier};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -155,16 +156,28 @@ impl PublisherDeps {
     }
 }
 
-/// A pending "this lane is fixed" signal: a counter (so identical requests
-/// still register as changes) and the model, empty meaning every lane.
-type ResumeRequest = (u64, String, String, String);
+/// Watch notifications may coalesce. Keep the work itself separately, grouped
+/// by subscription. A reconnect consumes any pending work on the new session.
+type PendingResumes = Arc<std::sync::Mutex<BTreeMap<(String, String), BTreeSet<String>>>>;
+
+fn flush_resumes(pending: &PendingResumes, tx: &mpsc::UnboundedSender<Envelope>) -> bool {
+    let mut batches = pending.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(((provider, fingerprint), models)) = batches.first_key_value() {
+        let frame = Envelope::new(protocol::T_ACCOUNT_RESUME, serde_json::json!({
+            "provider": provider, "account_fingerprint": fingerprint, "models": models,
+        }));
+        if tx.send(frame).is_err() { return false; }
+        batches.pop_first();
+    }
+    true
+}
 
 /// A running publisher. Drop or call `stop` to disconnect gracefully.
 pub struct PublisherHandle {
     shutdown_tx: watch::Sender<bool>,
     state_rx: watch::Receiver<ConnState>,
     nudge_tx: watch::Sender<u64>,
-    resume_tx: watch::Sender<ResumeRequest>,
+    pending: PendingResumes,
 }
 
 impl PublisherHandle {
@@ -189,25 +202,15 @@ impl PublisherHandle {
         self.nudge_tx.send_modify(|n| *n += 1);
     }
 
-    /// Tell the gateway one of this device's lanes is serviceable again, then
-    /// re-declare.
-    ///
-    /// A lane the gateway quarantined after repeated failures does *not* come
-    /// back on a plain re-declaration — that is the point of a quarantine, or a
-    /// broken publisher would rejoin every minute and cost another consumer a
-    /// failover each time. This frame is the acknowledgement that a person
-    /// looked at it. An empty `model` resumes every lane of the device.
-    pub fn resume(&self, model: &str) { self.resume_account(model, "", ""); }
-
-    /// Resume only one provider/account fingerprint. Empty fields retain the
-    /// legacy model-wide operator action for non-account quarantines.
-    pub fn resume_account(&self, model: &str, provider: &str, fingerprint: &str) {
-        self.resume_tx.send_modify(|r| {
-            r.0 += 1;
-            r.1 = model.to_string();
-            r.2 = provider.to_string();
-            r.3 = fingerprint.to_string();
-        });
+    /// One operator action may restore many models. A missing account never
+    /// grants permission to clear a different subscription's failure state.
+    pub fn resume_account(&self, models: &[String], provider: &str, fingerprint: &str) {
+        if !provider.is_empty() && !fingerprint.is_empty() && !models.is_empty() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.entry((provider.to_owned(), fingerprint.to_owned())).or_default()
+                .extend(models.iter().filter(|m| !m.is_empty()).cloned());
+        }
+        self.nudge();
     }
 
     /// Signal a graceful shutdown; the loop closes the socket and stops.
@@ -296,11 +299,11 @@ pub fn spawn_publisher(cfg_src: Arc<dyn ConfigSource>, deps: PublisherDeps) -> P
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (state_tx, state_rx) = watch::channel(ConnState::Connecting);
     let (nudge_tx, nudge_rx) = watch::channel(0u64);
-    let (resume_tx, resume_rx) = watch::channel((0u64, String::new(), String::new(), String::new()));
-    let handle = PublisherHandle { shutdown_tx, state_rx, nudge_tx, resume_tx };
+    let pending = PendingResumes::default();
+    let handle = PublisherHandle { shutdown_tx, state_rx, nudge_tx, pending: pending.clone() };
 
     tokio::spawn(async move {
-        run_loop(cfg_src, deps, shutdown_rx, state_tx, nudge_rx, resume_rx).await;
+        run_loop(cfg_src, deps, shutdown_rx, state_tx, nudge_rx, pending).await;
     });
 
     handle
@@ -312,7 +315,7 @@ async fn run_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     state_tx: watch::Sender<ConnState>,
     nudge_rx: watch::Receiver<u64>,
-    resume_rx: watch::Receiver<ResumeRequest>,
+    pending: PendingResumes,
 ) {
     let mut backoff = BACKOFF_START;
     let mut first = true;
@@ -335,7 +338,7 @@ async fn run_loop(
             }
         };
 
-        match run_session(&cfg, &deps, &mut shutdown_rx, &state_tx, &nudge_rx, &resume_rx).await {
+        match run_session(&cfg, &deps, &mut shutdown_rx, &state_tx, &nudge_rx, &pending).await {
             SessionOutcome::Shutdown => break,
             SessionOutcome::Kicked => {
                 // Terminal: kick disables auto-reconnect and stays visible.
@@ -460,7 +463,7 @@ async fn run_session(
     shutdown_rx: &mut watch::Receiver<bool>,
     state_tx: &watch::Sender<ConnState>,
     nudge_rx: &watch::Receiver<u64>,
-    resume_rx: &watch::Receiver<ResumeRequest>,
+    pending: &PendingResumes,
 ) -> SessionOutcome {
     // One-shot challenge from the gateway we are about to open a socket to.
     // Signing it (and the gateway's own name) is what makes a captured
@@ -596,11 +599,11 @@ async fn run_session(
     let supply_seq = seq.clone();
     let mut nudge = nudge_rx.clone();
     nudge.borrow_and_update(); // a nudge from before this session is not ours
-    let mut resume = resume_rx.clone();
-    resume.borrow_and_update();
+    let pending = pending.clone();
     let supply_refresh = tokio::spawn(async move {
         let mut tick = tokio::time::interval(SUPPLY_REFRESH);
         tick.tick().await; // skip immediate tick (already declared above)
+        if !flush_resumes(&pending, &supply_tx) { return; }
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -609,24 +612,8 @@ async fn run_session(
                         break; // the handle is gone; the session is ending
                     }
                 }
-                changed = resume.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    // Lift the gateway's exclusion first, then re-declare: a
-                    // declaration that arrives while the lane is still
-                    // quarantined is recorded but not indexed, so doing it the
-                    // other way round would leave the lane out until the next
-                    // periodic tick.
-                    let request = resume.borrow_and_update().clone();
-                    let frame = Envelope::new(protocol::T_SUPPLY_RESUME, serde_json::json!({
-                        "model": request.1, "provider": request.2, "account_fingerprint": request.3,
-                    }));
-                    if supply_tx.send(frame).is_err() {
-                        break;
-                    }
-                }
             }
+            if !flush_resumes(&pending, &supply_tx) { break; }
             let items = supply.declare_items().await;
             let payload = serde_json::json!({"items": items, "seq": next_seq(&supply_seq)});
             if supply_tx.send(Envelope::new(protocol::T_SUPPLY_UPDATE, payload)).is_err() {
@@ -1167,6 +1154,42 @@ mod tests {
         handle.stop();
     }
 
+    #[tokio::test]
+    async fn subscription_check_coalesced_resumes_reach_the_gateway_separately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            serve_challenge(&listener).await;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let ack = Envelope::new(protocol::T_HELLO_ACK, serde_json::json!({}));
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap())).await.unwrap();
+            let mut resumes = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let frame: Envelope = serde_json::from_str(&text).unwrap();
+                assert_ne!(frame.msg_type, protocol::T_SUPPLY_RESUME);
+                if frame.msg_type == protocol::T_ACCOUNT_RESUME {
+                    resumes.push(frame.payload);
+                    if resumes.len() == 2 { break; }
+                }
+            }
+            resumes
+        });
+        let cfg = Arc::new(FixedConfig { url: format!("ws://127.0.0.1:{port}/v1/ws") });
+        let handle = spawn_publisher(cfg, deps());
+        // All actions precede the first connection and share a single nudge.
+        handle.resume_account(&["sonnet".into()], "claude", "1111111111111111");
+        handle.resume_account(&["opus".into(), "sonnet".into()], "claude", "1111111111111111");
+        handle.resume_account(&["opus".into()], "claude", "2222222222222222");
+        handle.resume_account(&["other".into()], "claude", "");
+        let resumes = tokio::time::timeout(Duration::from_secs(4), server).await.unwrap().unwrap();
+        assert_eq!(resumes, vec![
+            serde_json::json!({"provider":"claude", "account_fingerprint":"1111111111111111", "models":["opus","sonnet"]}),
+            serde_json::json!({"provider":"claude", "account_fingerprint":"2222222222222222", "models":["opus"]}),
+        ]);
+        handle.stop();
+    }
+
     /// A change to what this device sells has to reach the gateway now, not at
     /// the next periodic re-declaration — until it lands, the market keeps
     /// dispatching against capacity that has been withdrawn.
@@ -1308,7 +1331,12 @@ mod tests {
         // The contrast: a real pause still reaches it.
         let paused = ControlPayload { action: "lane.pause".into(), ..ctrl };
         let _ = handle_control(&paused, &state_tx, Some(&lanes), &in_flight);
+        let mut account = ControlPayload { action: "account.pause".into(), ..paused };
+        let _ = handle_control(&account, &state_tx, Some(&lanes), &in_flight);
         assert_eq!(lanes.0.lock().unwrap().len(), 1);
+        account.account_fingerprint = "1111111111111111".into();
+        let _ = handle_control(&account, &state_tx, Some(&lanes), &in_flight);
+        assert_eq!(lanes.0.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

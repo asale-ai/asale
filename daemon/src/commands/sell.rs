@@ -243,9 +243,9 @@ pub async fn credential_replaced(state: &AppState, provider: &str, account_id: &
         "a fresh credential cleared this account's authentication pause"
     );
     if let Some(h) = state.publisher.read().await.as_ref() {
-        for m in in_pool.iter().chain(cleared.iter().filter(|m| !in_pool.contains(m))) {
-            h.resume(m);
-        }
+        let mut models = in_pool;
+        models.extend(cleared);
+        h.resume_account(&models, provider, &crate::publisher::account_fingerprint(provider, account_id));
     }
 }
 

@@ -68,6 +68,9 @@ pub const T_SUPPLY_UPDATE: &str = "supply.update";
 /// Payload `{"model": "..."}`; an empty/absent model resumes every lane of the
 /// device. The only thing that clears a quarantine (§4.5).
 pub const T_SUPPLY_RESUME: &str = "supply.resume";
+/// A batch for exactly one subscription. Older gateways must ignore this
+/// frame rather than treat an absent model as a device-wide resume.
+pub const T_ACCOUNT_RESUME: &str = "account.resume";
 pub const T_HTTP_REQUEST: &str = "http_request";
 pub const T_LANE_RECOVERY: &str = "lane.recovery";
 /// Included in the signed quota grant's task id to bind its purpose.

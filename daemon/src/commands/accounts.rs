@@ -720,8 +720,7 @@ pub async fn resume_lane(
                 .map(|v| v.model).collect::<Vec<_>>()
         };
         if let Some(h) = state.publisher.read().await.as_ref() {
-            for model in models { h.resume_account(&model, &provider, &crate::publisher::account_fingerprint(&provider, &account_id)); }
-            h.nudge();
+            h.resume_account(&models, &provider, &crate::publisher::account_fingerprint(&provider, &account_id));
         }
         return Ok(json!({"resumed": true, "provider": provider, "account_id": account_id, "model": model}));
     }
@@ -743,12 +742,10 @@ pub async fn resume_lane(
         }
     }
     if let Some(h) = state.publisher.read().await.as_ref() {
-        if cleared.len() > 1 {
-            for m in &cleared {
-                h.resume(m);
-            }
+        if !provider.is_empty() && !account_id.is_empty() && !cleared.is_empty() {
+            h.resume_account(&cleared, &provider, &crate::publisher::account_fingerprint(&provider, &account_id));
         } else {
-            h.resume(&model);
+            h.nudge();
         }
     }
     Ok(json!({"resumed": true, "provider": provider, "account_id": account_id, "model": model}))
