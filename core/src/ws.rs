@@ -111,7 +111,7 @@ pub trait SupplySource: Send + Sync {
 pub trait LaneControl: Send + Sync {
     /// `lane` is the gateway's own name for it (`{device}|{provider}`), empty
     /// when the gateway predates the field.
-    fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str);
+    fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str, account_fingerprint: &str);
     /// The server has an executable challenge open for this device (an
     /// administrator re-challenged its certification). A hint to go and look
     /// now rather than on the next poll — the frame carries nothing to act on.
@@ -888,7 +888,7 @@ fn handle_control(
         "lane.pause" => {
             tracing::warn!(model = %ctrl.model, "gateway paused a lane: {}", ctrl.reason);
             if let Some(l) = lanes {
-                l.on_lane_pause(&ctrl.model, &ctrl.reason, ctrl.resume_requires_user, &ctrl.lane);
+                l.on_lane_pause(&ctrl.model, &ctrl.reason, ctrl.resume_requires_user, &ctrl.lane, &ctrl.account_fingerprint);
             }
             ControlResult::Continue
         }
@@ -1251,7 +1251,7 @@ mod tests {
     /// Records whether the gateway's control frames reached the lane board.
     struct SpyLanes(std::sync::Mutex<Vec<String>>);
     impl LaneControl for SpyLanes {
-        fn on_lane_pause(&self, model: &str, reason: &str, _requires_user: bool, _lane: &str) {
+        fn on_lane_pause(&self, model: &str, reason: &str, _requires_user: bool, _lane: &str, _account_fingerprint: &str) {
             self.0.lock().unwrap().push(format!("{model}:{reason}"));
         }
     }

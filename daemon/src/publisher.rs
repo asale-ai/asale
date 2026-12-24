@@ -2046,7 +2046,7 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         }
     }
 
-    fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str) {
+    fn on_lane_pause(&self, model: &str, reason: &str, requires_user: bool, lane: &str, account_fingerprint: &str) {
         if model.is_empty() {
             return;
         }
@@ -2071,6 +2071,7 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         if let Ok(mut pool) = self.pool.lock() {
             for v in pool.lane_views(now_secs()) {
                 if v.model == model && v.sell_enabled
+                    && (account_fingerprint.is_empty() || account_fingerprint == crate::publisher::account_fingerprint(&v.provider, &v.account_id))
                     && !matches!(v.paused_reason.as_deref(), Some("auth" | "manual"))
                     && provider.is_none_or(|p| v.provider == p) {
                     touched.push((v.provider, v.account_id));
@@ -3177,14 +3178,14 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctl = GatewayLaneControl { pool: pool.clone(), lanes: Some(tx), certification_wakeup: None };
 
-        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "dev-1|codex");
+        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "dev-1|codex", "");
         let mut paused = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             paused.push(ev.provider);
         }
         assert_eq!(paused, ["codex"], "only the named provider's lane is paused");
 
-        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "");
+        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "", "");
         let mut paused = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             paused.push(ev.provider);

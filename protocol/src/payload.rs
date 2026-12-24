@@ -236,6 +236,8 @@ pub struct ControlPayload {
     /// older gateway, which pauses every provider's lane for the model.
     #[serde(default)]
     pub lane: String,
+    #[serde(default)]
+    pub account_fingerprint: String,
     /// For `lane.pause`: whether it stays out until the operator acts.
     #[serde(default)]
     pub resume_requires_user: bool,
