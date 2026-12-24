@@ -5,6 +5,7 @@ import {
   type ProxyStatus, type Wallet, type UsageSummary,
   type AccountStatus, type BuyTool, type BuyTools,
 } from "../lib";
+import { accountStatusKey, canSell } from "../accountStatus";
 import { StatTile, PageHead, Mark } from "../ui";
 import { FeaturedPrices } from "../components/FeaturedPrices";
 import { SelfCheck } from "../components/SelfCheck";
@@ -14,7 +15,6 @@ import { IconWallet, IconPublish, IconConsume, IconArrowRight, IconServer } from
 
 type Tab = "dashboard" | "publish" | "consume" | "usage" | "limits" | "wallet" | "records" | "account" | "settings";
 
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const keyOf = (a: { provider: string; account_id: string }) => `${a.provider}:${a.account_id}`;
 
 /** `region` is the signed-in user's declared country ("" when signed out or
@@ -73,7 +73,7 @@ export function Dashboard({ onNavigate, region = "" }: { onNavigate: (t: Tab) =>
   const connecting = ps === "connecting" || ps === "reconnecting";
   const sellLabel = t(`dashboard.${ps}`, { defaultValue: online ? t("dashboard.online") : t("dashboard.offline") });
 
-  const selling = accounts.filter((a) => a.sell_enabled);
+  const selling = accounts.filter(canSell);
   const buying = tools.filter((x) => x.enabled);
 
   const goto = (tab: Tab, label: string) => (
@@ -148,10 +148,11 @@ export function Dashboard({ onNavigate, region = "" }: { onNavigate: (t: Tab) =>
                   !a.sell_enabled,
                   // An account that is selling still has a state of its own —
                   // cooling down or out of quota is not the same as serving.
-                  a.sell_enabled ? (a.status === "available" ? "on" : "warn") : "off",
+                  a.sell_enabled ? (canSell(a) && a.status === "available" ? "on" : "warn") : "off",
                   [
                     a.account_id + (a.plan ? ` · ${a.plan}` : ""),
-                    a.sell_enabled ? t(a.status === "suspended" ? "publish.statusAntigravitySuspended" : `publish.status${cap(a.status)}`) : t("dashboard.sellOff"),
+                    a.claude_account_on_hold ? t("publish.claudeHold")
+                      : a.sell_enabled ? t(accountStatusKey(a.login_expired ? "expired" : a.status)) : t("dashboard.sellOff"),
                     `${t("dashboard.usedToday")} ${fmtTokens(a.used_today)}`,
                   ].join(" — "),
                 )

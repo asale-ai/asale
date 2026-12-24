@@ -702,9 +702,8 @@ pub async fn resume_lane(
     // all of them — and the persisted rows and the gateway have to be told about
     // exactly the same set, or a restart (or the next re-declaration) puts the
     // lanes the pool has already forgiven back out of service.
-    let account_pause = if provider == "antigravity" {
-        state.pool.lock().map_err(|_| "pool lock poisoned")?.antigravity_pause(&account_id)
-    } else { None };
+    let account_pause = state.pool.lock().map_err(|_| "pool lock poisoned")?
+        .account_pause(&provider, &account_id);
     if let Some(reason) = account_pause {
         let cleared = state.store.clear_lane_pause_reason(
             &provider, &account_id, reason.as_str(),
@@ -715,13 +714,13 @@ pub async fn resume_lane(
         }
         let models = {
             let mut pool = state.pool.lock().map_err(|_| "pool lock poisoned")?;
-            pool.clear_antigravity_pause(&account_id, reason);
+            pool.clear_account_pause(&provider, &account_id, reason);
             pool.lane_views(now_secs()).into_iter()
                 .filter(|v| v.provider == provider && v.account_id == account_id && v.status == "selling")
                 .map(|v| v.model).collect::<Vec<_>>()
         };
         if let Some(h) = state.publisher.read().await.as_ref() {
-            for model in models { h.resume(&model); }
+            for model in models { h.resume_account(&model, &provider, &crate::publisher::account_fingerprint(&provider, &account_id)); }
             h.nudge();
         }
         return Ok(json!({"resumed": true, "provider": provider, "account_id": account_id, "model": model}));
@@ -729,17 +728,19 @@ pub async fn resume_lane(
     let cleared = {
         let mut pool = state.pool.lock().map_err(|_| "pool lock poisoned".to_string())?;
         if provider.is_empty() || account_id.is_empty() || model.is_empty() {
-            pool.resume_all();
+            pool.resume_matching(&provider, &account_id);
             Vec::new()
         } else {
             pool.resume_lane(&provider, &account_id, &model)
         }
     };
-    if cleared.len() > 1 {
-        // Wildcard on the model column: the whole account came back at once.
-        state.store.clear_lane_pause(&provider, &account_id, "").await.map_err(err)?;
+    if cleared.is_empty() {
+        // Bulk lane actions never release an explicit account restriction.
+        state.store.clear_model_pauses(&provider, &account_id, &model).await.map_err(err)?;
     } else {
-        state.store.clear_lane_pause(&provider, &account_id, &model).await.map_err(err)?;
+        for name in &cleared {
+            state.store.clear_lane_pause(&provider, &account_id, name).await.map_err(err)?;
+        }
     }
     if let Some(h) = state.publisher.read().await.as_ref() {
         if cleared.len() > 1 {

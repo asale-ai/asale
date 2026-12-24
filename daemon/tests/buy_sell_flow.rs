@@ -1036,11 +1036,11 @@ async fn resuming_an_antigravity_suspension_preserves_independent_model_pauses()
         state.store.set_lane_pause(provider, account, model, "manual", "", 1).await.unwrap();
         state.store.set_lane_pause(provider, account, "", reason, "403", 1).await.unwrap();
         asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
-        assert_eq!(state.pool.lock().unwrap().antigravity_pause(account).unwrap().as_str(), reason);
+        assert_eq!(state.pool.lock().unwrap().account_pause("antigravity", account).unwrap().as_str(), reason);
 
         commands::resume_lane(&state, provider.into(), account.into(), model.into()).await.unwrap();
         asale_daemon::publisher::rebuild_pool(&state.store, &state.pool).await;
-        assert!(state.pool.lock().unwrap().antigravity_pause(account).is_none());
+        assert!(state.pool.lock().unwrap().account_pause("antigravity", account).is_none());
         let rows = state.store.list_lane_pauses().await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].2.as_str(), rows[0].3.as_str()), (model, "manual"));

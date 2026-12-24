@@ -157,7 +157,7 @@ impl PublisherDeps {
 
 /// A pending "this lane is fixed" signal: a counter (so identical requests
 /// still register as changes) and the model, empty meaning every lane.
-type ResumeRequest = (u64, String);
+type ResumeRequest = (u64, String, String, String);
 
 /// A running publisher. Drop or call `stop` to disconnect gracefully.
 pub struct PublisherHandle {
@@ -197,10 +197,16 @@ impl PublisherHandle {
     /// broken publisher would rejoin every minute and cost another consumer a
     /// failover each time. This frame is the acknowledgement that a person
     /// looked at it. An empty `model` resumes every lane of the device.
-    pub fn resume(&self, model: &str) {
+    pub fn resume(&self, model: &str) { self.resume_account(model, "", ""); }
+
+    /// Resume only one provider/account fingerprint. Empty fields retain the
+    /// legacy model-wide operator action for non-account quarantines.
+    pub fn resume_account(&self, model: &str, provider: &str, fingerprint: &str) {
         self.resume_tx.send_modify(|r| {
             r.0 += 1;
             r.1 = model.to_string();
+            r.2 = provider.to_string();
+            r.3 = fingerprint.to_string();
         });
     }
 
@@ -290,7 +296,7 @@ pub fn spawn_publisher(cfg_src: Arc<dyn ConfigSource>, deps: PublisherDeps) -> P
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (state_tx, state_rx) = watch::channel(ConnState::Connecting);
     let (nudge_tx, nudge_rx) = watch::channel(0u64);
-    let (resume_tx, resume_rx) = watch::channel((0u64, String::new()));
+    let (resume_tx, resume_rx) = watch::channel((0u64, String::new(), String::new(), String::new()));
     let handle = PublisherHandle { shutdown_tx, state_rx, nudge_tx, resume_tx };
 
     tokio::spawn(async move {
@@ -612,8 +618,10 @@ async fn run_session(
                     // quarantined is recorded but not indexed, so doing it the
                     // other way round would leave the lane out until the next
                     // periodic tick.
-                    let model = resume.borrow_and_update().1.clone();
-                    let frame = Envelope::new(protocol::T_SUPPLY_RESUME, serde_json::json!({"model": model}));
+                    let request = resume.borrow_and_update().clone();
+                    let frame = Envelope::new(protocol::T_SUPPLY_RESUME, serde_json::json!({
+                        "model": request.1, "provider": request.2, "account_fingerprint": request.3,
+                    }));
                     if supply_tx.send(frame).is_err() {
                         break;
                     }
@@ -885,7 +893,10 @@ fn handle_control(
             }
             ControlResult::Continue
         }
-        "lane.pause" => {
+        // Older clients ignore account.pause instead of treating it as a
+        // legacy device-wide lane.pause and suspending their whole pool.
+        "account.pause" if ctrl.account_fingerprint.is_empty() => ControlResult::Continue,
+        "lane.pause" | "account.pause" => {
             tracing::warn!(model = %ctrl.model, "gateway paused a lane: {}", ctrl.reason);
             if let Some(l) = lanes {
                 l.on_lane_pause(&ctrl.model, &ctrl.reason, ctrl.resume_requires_user, &ctrl.lane, &ctrl.account_fingerprint);

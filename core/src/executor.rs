@@ -198,12 +198,12 @@ pub enum TaskOutcome {
     AuthFailed,
     /// Explicit vendor suspension, scoped to the leased account.
     AccountDisabled,
+    /// The vendor requires the account holder to complete verification.
+    VerificationRequired,
     /// Upstream refusal with no established credential failure.
     Blocked,
     /// Antigravity explicitly reported a Terms of Service suspension.
     AntigravityTosViolation,
-    /// Google requires the account holder to complete verification.
-    AntigravityVerification,
     /// The upstream has never heard of this model id. See [`unsupported_model`].
     Unsupported,
     /// The OAuth client is rejected for the entire account.
@@ -1165,8 +1165,7 @@ pub async fn execute(
                 // another account on this device is free to try. Decided before
                 // the report: a handed-off failure steps the lane aside without
                 // charging its streak (C4).
-                let chain = error_chain(&e).to_ascii_lowercase();
-                let proxy_failed = chain.contains("socks") && chain.contains("proxy");
+                let proxy_failed = socks_proxy_failure(&e);
                 let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
                 report_outcome(tokens, recovery, &lease,
                     &provider,
@@ -1230,6 +1229,7 @@ pub async fn execute(
             // Antigravity's own reading first (see [`antigravity_outcome`]);
             // anything it has no opinion on falls through to the generic arms.
             let outcome = if let Some(o) = antigravity { o } else { match status {
+                400 | 403 if is_claude(&provider) && asale_protocol::upstream_error::claude_verification_required(status, &detail) => TaskOutcome::VerificationRequired,
                 400 | 403 if is_claude(&provider) && asale_protocol::upstream_error::claude_account_disabled(status, &detail) => TaskOutcome::AccountDisabled,
                 403 if antigravity_subscription && is_tos_suspension(&detail) => TaskOutcome::AntigravityTosViolation,
                 _ if gemini_subscription && detail.contains("UNSUPPORTED_CLIENT") => TaskOutcome::ClientUnsupported,
@@ -1305,10 +1305,10 @@ pub async fn execute(
                 | TaskOutcome::ModelCapacity { .. } => (protocol::codes::UPSTREAM_RATE_LIMIT, true),
                 TaskOutcome::AuthFailed => (protocol::codes::TOKEN_EXPIRED, true),
                 TaskOutcome::AccountDisabled
+                | TaskOutcome::VerificationRequired
                 | TaskOutcome::Unsupported
                 | TaskOutcome::CreditsRequired
                 | TaskOutcome::ClientUnsupported
-                | TaskOutcome::AntigravityVerification
                 | TaskOutcome::AntigravityTosViolation
                 | TaskOutcome::Blocked => (protocol::codes::LANE_UNUSABLE, true),
                 TaskOutcome::ServerError | TaskOutcome::HandedOff => (protocol::codes::UPSTREAM_5XX, true),
@@ -1337,7 +1337,7 @@ pub async fn execute(
                     | TaskOutcome::ModelCapacity { .. }
                     | TaskOutcome::AuthFailed
                     | TaskOutcome::AccountDisabled
-                    | TaskOutcome::AntigravityVerification
+                    | TaskOutcome::VerificationRequired
                     | TaskOutcome::Unsupported
                     | TaskOutcome::CreditsRequired
                     | TaskOutcome::ServerError
@@ -1350,7 +1350,7 @@ pub async fn execute(
                 TaskOutcome::ServerError if handoff => TaskOutcome::HandedOff,
                 o => o,
             };
-            if matches!(reported, TaskOutcome::AuthFailed | TaskOutcome::AccountDisabled)
+            if matches!(reported, TaskOutcome::AuthFailed | TaskOutcome::AccountDisabled | TaskOutcome::VerificationRequired)
                 && tokens.login_replaced(&provider, &lease)
             {
                 tokens.release_recovery(&provider, &lease, 0);
@@ -1738,7 +1738,7 @@ fn report_outcome(
     model: &str,
     outcome: TaskOutcome,
 ) {
-    if recovery && outcome != TaskOutcome::AccountDisabled {
+    if recovery && !matches!(outcome, TaskOutcome::AccountDisabled | TaskOutcome::VerificationRequired | TaskOutcome::ProxyFailed) {
         let tokens_used = match outcome {
             TaskOutcome::Success { tokens_used } => tokens_used,
             _ => 0,
@@ -2014,7 +2014,7 @@ fn antigravity_outcome(
         // RPC gateways sometimes strip ErrorInfo and retain only the message.
         match Diagnostic::from_body(&text).reason {
             Some(TOS_VIOLATION) => return (Some(TaskOutcome::AntigravityTosViolation), None),
-            Some(VERIFICATION_REQUIRED) => return (Some(TaskOutcome::AntigravityVerification), None),
+            Some(VERIFICATION_REQUIRED) => return (Some(TaskOutcome::VerificationRequired), None),
             _ => {}
         }
     }
@@ -2278,6 +2278,18 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
         source = cause.source();
     }
     asale_protocol::upstream_error::excerpt(&text).unwrap_or_default()
+}
+
+/// Inspect transport causes only. URLs or vendor responses are not evidence.
+pub fn socks_proxy_failure(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string().to_ascii_lowercase();
+        if message.contains("socks proxy") || message.contains("socks5 proxy") { return true; }
+        source = cause.source();
+    }
+    false
 }
 
 /// The category of a transport failure, for the message's first words.
@@ -3429,6 +3441,59 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     }
 
     #[tokio::test]
+    async fn subscription_check_socks_handshake_rejected() {
+        // A real SOCKS5 server rejects every offered authentication method.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 2];
+            conn.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello[0], 5);
+            conn.read_exact(&mut vec![0; hello[1] as usize]).await.unwrap();
+            conn.write_all(&[5, 255]).await.unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy()
+            .proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).unwrap())
+            .timeout(std::time::Duration::from_secs(3)).build().unwrap();
+        let error = http.get("http://test.invalid/").send().await.unwrap_err();
+        assert!(socks_proxy_failure(&error), "{error:?}");
+        server.await.unwrap();
+        let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = direct.get(format!("http://{addr}/socks-proxy")).send().await.unwrap_err();
+        assert!(!socks_proxy_failure(&error));
+    }
+
+    #[tokio::test]
+    async fn subscription_check_verification_falls_through_to_a_healthy_subscription() {
+        let url = spawn_http_seq(vec![
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"type\":\"permission_error\",\"message\":\"Identity verification is required to continue.\"}}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"content\":[]}",
+        ]).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tok = TwoAccounts { failed: Default::default() };
+        execute(&crate::http::plain(), &tok, req(&url, "claude", 0), &tx, None, &test_verifier(), never_canceled()).await;
+        assert_eq!(tok.failed.lock().unwrap().as_slice(), ["acc-broke"]);
+        let frames = drain(&mut rx);
+        assert!(frames.iter().all(|frame| frame.msg_type != protocol::T_ERROR));
+        assert_eq!(frames.last().unwrap().msg_type, protocol::T_STREAM_END);
+    }
+
+    #[tokio::test]
+    async fn subscription_check_identity_verification_is_not_counted_as_success() {
+        let url = spawn_http("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Identity verification is required to continue.\"}}").await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tok = ReportingToken { outcomes: outcomes.clone() };
+        execute(&crate::http::plain(), &tok, req(&url, "claude", 0), &tx, None, &test_verifier(), never_canceled()).await;
+        let got = outcomes.lock().unwrap().clone();
+        let frames = drain(&mut rx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], TaskOutcome::VerificationRequired);
+        assert_eq!(frames.last().unwrap().payload["code"], protocol::codes::LANE_UNUSABLE);
+    }
+
+    #[tokio::test]
     async fn rate_limit_reports_pool_outcome_with_reset() {
         let url = spawn_http(
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -4087,9 +4152,9 @@ mod antigravity_outcome_tests {
             json!([{"response":{"error":{"message":"Verify your account to continue."}}}]),
             json!({"error":{"details":[info("VALIDATION_REQUIRED")]}}),
         ] {
-            assert_eq!(classify(403, body.clone()), TaskOutcome::AntigravityVerification);
+            assert_eq!(classify(403, body.clone()), TaskOutcome::VerificationRequired);
             assert_ne!(antigravity_outcome(400, &HeaderMap::new(), body.to_string().as_bytes(),
-                NOW, std::time::SystemTime::now()).0, Some(TaskOutcome::AntigravityVerification));
+                NOW, std::time::SystemTime::now()).0, Some(TaskOutcome::VerificationRequired));
         }
         for body in [
             json!({"error":{"message":"Access denied"}}),

@@ -139,7 +139,7 @@ pub enum PauseReason {
     Untradable,
     /// Antigravity suspended the account under its Terms of Service.
     TosViolation,
-    /// Operator must verify this Antigravity account before resuming.
+    /// Operator must verify this account before resuming.
     VerificationRequired,
     ProxyError,
     /// The *upstream* does not serve this model to this account: the vendor
@@ -381,7 +381,7 @@ pub enum UpstreamErrorKind {
     /// lane's cooldown ladder before pausing for operator attention.
     Blocked,
     AntigravityTosViolation,
-    AntigravityVerification,
+    VerificationRequired,
     ProxyFailed,
     /// The upstream does not know this model id (`404 not_found_error`, or the
     /// Codex backend's `400 … is not supported when using Codex`). Not a
@@ -497,7 +497,7 @@ pub struct AccountRuntime {
     /// Set on 401/403; cleared when a rebuild sees a newer expiry (refreshed).
     pub auth_failed: bool,
     /// Account-wide, independent of the model catalog and each lane’s own pause.
-    pub antigravity_pause: Option<PauseReason>,
+    pub account_pause: Option<PauseReason>,
     throttle_revision: u64,
     pub last_used: i64,
     pub in_use: u32,
@@ -588,7 +588,7 @@ impl AccountRuntime {
             sell_max_ratio: crate::store::RATIO_BAND_FULL.1,
             cooldown_until: None,
             auth_failed: false,
-            antigravity_pause: None,
+            account_pause: None,
             throttle_revision: 0,
             last_used: 0,
             in_use: 0,
@@ -635,9 +635,11 @@ impl AccountRuntime {
     }
 
     fn local_status(&self, now: i64) -> &'static str {
-        if self.antigravity_pause == Some(PauseReason::VerificationRequired) {
+        if self.account_pause == Some(PauseReason::VerificationRequired) {
             "verification"
-        } else if self.antigravity_pause.is_some() {
+        } else if self.account_pause == Some(PauseReason::ProxyError) {
+            "proxy_error"
+        } else if self.account_pause.is_some() {
             "suspended"
         } else if self.auth_failed || self.lanes.values().any(|l| l.paused == Some(PauseReason::ClientUnsupported)) || self.expires_at.is_some_and(|e| e <= now) {
             "expired"
@@ -649,6 +651,28 @@ impl AccountRuntime {
         } else {
             "available"
         }
+    }
+
+    // Aggregate sale lanes for the UI only. A partial account can still
+    // serve its healthy models. Price holds never imply an upstream fault.
+    fn sale_summary(&self, now: i64) -> &'static str {
+        let status = self.status(now);
+        if status != "available" || !self.sell_enabled { return status; }
+        let (mut ready, mut paused, mut priced_out) = (0, 0, 0);
+        for (model, lane) in &self.lanes {
+            if !self.sells_model(model) { continue; }
+            if lane.pause_at(now).is_some() || lane.cooldown_until.is_some_and(|t| t > now)
+                || self.model_quota_pause(model, now).is_some() {
+                paused += 1;
+            } else if lane.price_withheld {
+                priced_out += 1;
+            } else {
+                ready += 1;
+            }
+        }
+        if ready == 0 {
+            if paused == 0 && priced_out > 0 { "withheld" } else { "unavailable" }
+        } else if paused > 0 { "partial" } else { "available" }
     }
 
     fn available(&self, now: i64) -> bool {
@@ -885,7 +909,7 @@ impl AccountPool {
                 {
                     a.cooldown_until = prev.cooldown_until;
                     a.throttle_revision = prev.throttle_revision;
-                    a.antigravity_pause = prev.antigravity_pause;
+                    a.account_pause = prev.account_pause;
                     a.last_used = prev.last_used;
                     a.in_use = prev.in_use;
                     let refreshed = prev.expires_at != a.expires_at;
@@ -1047,7 +1071,7 @@ impl AccountPool {
 
     fn recovery_state(a: &AccountRuntime, model: &str, now: i64) -> Option<RecoveryState> {
         let lane = a.lanes.get(model)?;
-        if !a.sell_enabled || !a.sells_model(model) || a.antigravity_pause.is_some()
+        if !a.sell_enabled || !a.sells_model(model) || a.account_pause.is_some()
             || (asale_protocol::ids::is_claude_family(&a.provider)
                 && (a.auth_failed || a.lanes.values().any(|l| l.paused == Some(PauseReason::Auth))))
             || a.expires_at.is_some_and(|expiry| expiry <= now) || a.quota_remaining == 0
@@ -1323,19 +1347,18 @@ impl AccountPool {
         let a = self.find(provider, account_id)?;
         a.in_use = a.in_use.saturating_sub(1);
         match kind {
-            UpstreamErrorKind::AntigravityTosViolation | UpstreamErrorKind::AntigravityVerification => {
-                if provider != "antigravity" {
-                    return None;
-                }
-                // A late verification error cannot downgrade an explicit suspension.
-                let reason = if matches!(kind, UpstreamErrorKind::AntigravityTosViolation) {
-                    PauseReason::TosViolation
-                } else if a.antigravity_pause.is_some() {
-                    return None;
-                } else {
-                    PauseReason::VerificationRequired
+            UpstreamErrorKind::AntigravityTosViolation | UpstreamErrorKind::VerificationRequired
+            | UpstreamErrorKind::ProxyFailed => {
+                // Account holds survive catalog changes. A late network error
+                // cannot downgrade an explicit upstream restriction.
+                let reason = match kind {
+                    UpstreamErrorKind::AntigravityTosViolation if provider == "antigravity" => PauseReason::TosViolation,
+                    UpstreamErrorKind::VerificationRequired if (provider == "antigravity" || asale_protocol::ids::is_claude_family(provider))
+                        && a.account_pause != Some(PauseReason::TosViolation) => PauseReason::VerificationRequired,
+                    UpstreamErrorKind::ProxyFailed if a.account_pause.is_none() => PauseReason::ProxyError,
+                    _ => return None,
                 };
-                a.antigravity_pause = Some(reason);
+                a.account_pause = Some(reason);
                 Some(reason)
             }
             UpstreamErrorKind::RateLimited { reset_at } | UpstreamErrorKind::ModelCapacity { reset_at } => {
@@ -1468,15 +1491,6 @@ impl AccountPool {
                 }
                 Some(PauseReason::Auth)
             }
-            UpstreamErrorKind::ProxyFailed => {
-                for lane in a.lanes.values_mut() {
-                    if lane.paused == Some(PauseReason::Manual) { continue; }
-                    lane.paused = Some(PauseReason::ProxyError);
-                    lane.resume_at = 0;
-                    lane.last_error = detail.to_string();
-                }
-                Some(PauseReason::ProxyError)
-            }
         }
     }
 
@@ -1521,17 +1535,26 @@ impl AccountPool {
         }
     }
 
-    pub fn clear_antigravity_pause(&mut self, account_id: &str, expected: PauseReason) {
-        if let Some(account) = self.find("antigravity", account_id) {
-            if account.antigravity_pause == Some(expected) {
-                account.antigravity_pause = None;
+    /// Apply historical evidence without releasing any in-flight lease.
+    pub fn restore_verification(&mut self, provider: &str, account_id: &str) {
+        if let Some(account) = self.find(provider, account_id) {
+            if asale_protocol::ids::is_claude_family(provider) && account.account_pause.is_none() {
+                account.account_pause = Some(PauseReason::VerificationRequired);
             }
         }
     }
 
-    pub fn antigravity_pause(&self, account_id: &str) -> Option<PauseReason> {
-        self.accounts.iter().find(|a| a.provider == "antigravity" && a.account_id == account_id)
-            .and_then(|a| a.antigravity_pause)
+    pub fn clear_account_pause(&mut self, provider: &str, account_id: &str, expected: PauseReason) {
+        if let Some(account) = self.find(provider, account_id) {
+            if account.account_pause == Some(expected) {
+                account.account_pause = None;
+            }
+        }
+    }
+
+    pub fn account_pause(&self, provider: &str, account_id: &str) -> Option<PauseReason> {
+        self.accounts.iter().find(|a| a.provider == provider && a.account_id == account_id)
+            .and_then(|a| a.account_pause)
     }
 
     /// Restore a stored refusal and its diagnostic after a restart.
@@ -1567,7 +1590,7 @@ impl AccountPool {
     /// A recovery check targets the exact lane that reported a limit.
     pub fn antigravity_recovery(&mut self, account_id: &str, model: &str, now: i64) -> Option<AntigravityRecovery> {
         let account = self.find("antigravity", account_id)?;
-        if account.antigravity_pause.is_some() || !account.sell_enabled || !account.sells_model(model) || account.auth_failed
+        if account.account_pause.is_some() || !account.sell_enabled || !account.sells_model(model) || account.auth_failed
             || account.expires_at.is_some_and(|at| at <= now)
             || account.quota_remaining == 0 || account.sell_window_pause_until.is_some()
         {
@@ -1684,7 +1707,12 @@ impl AccountPool {
     /// Resume every lane of every account that is out for a reason the operator
     /// can clear. Used by the "resume selling" action when no lane is named.
     pub fn resume_all(&mut self) {
+        self.resume_matching("", "");
+    }
+
+    pub fn resume_matching(&mut self, provider: &str, account_id: &str) {
         for a in &mut self.accounts {
+            if (!provider.is_empty() && a.provider != provider) || (!account_id.is_empty() && a.account_id != account_id) { continue; }
             a.auth_failed = false;
             a.cooldown_until = None;
             for lane in a.lanes.values_mut() {
@@ -1733,7 +1761,7 @@ impl AccountPool {
                     continue;
                 }
                 let quota_pause = a.model_quota_pause(model, now);
-                let (status, reason) = if let Some(reason) = a.antigravity_pause {
+                let (status, reason) = if let Some(reason) = a.account_pause {
                     ("paused", Some(reason))
                 } else if let Some(r) = lane.pause_at(now) {
                     ("paused", Some(r))
@@ -1779,7 +1807,7 @@ impl AccountPool {
                     // countdown both the sell page and the gateway's paused-lane
                     // record should carry.
                     resume_at: match (lane.resume_at > now, status) {
-                        _ if a.antigravity_pause.is_some() => 0,
+                        _ if a.account_pause.is_some() => 0,
                         (true, _) => lane.resume_at,
                         (false, "exhausted") => match (a.quota_reset_at, a.sell_window_pause_until) {
                             (_, Some(0)) => 0,
@@ -1789,14 +1817,15 @@ impl AccountPool {
                         _ => 0,
                     },
                     cooldown_until: lane.cooldown_until.into_iter()
-                        .chain(a.cooldown_until).filter(|c| a.antigravity_pause.is_none() && *c > now).max(),
+                        .chain(a.cooldown_until).filter(|c| a.account_pause.is_none() && *c > now).max(),
                     fail_streak: lane.fail_streak,
-                    last_error: if a.antigravity_pause == Some(PauseReason::VerificationRequired) {
-                        crate::antigravity::VERIFICATION_DIAGNOSTIC.to_owned()
-                    } else if a.antigravity_pause.is_some() {
-                        crate::antigravity::TOS_DIAGNOSTIC.to_owned()
-                    } else {
-                        lane.last_error.clone()
+                    last_error: match a.account_pause {
+                        Some(PauseReason::ProxyError) => "SOCKS proxy connection failed".into(),
+                        Some(PauseReason::VerificationRequired) if a.provider == "antigravity" =>
+                            crate::antigravity::VERIFICATION_DIAGNOSTIC.to_owned(),
+                        Some(PauseReason::VerificationRequired) => "verification_required".into(),
+                        Some(PauseReason::TosViolation) => crate::antigravity::TOS_DIAGNOSTIC.to_owned(),
+                        _ => lane.last_error.clone(),
                     },
                     // The lane's own switch, not the account's: a model the
                     // operator has left out of the selection is not for sale,
@@ -1875,7 +1904,7 @@ impl AccountPool {
                 provider: a.provider.clone(),
                 account_id: a.account_id.clone(),
                 plan: a.plan.clone(),
-                status: a.status(now).to_string(),
+                status: a.sale_summary(now).to_string(),
                 expires_at: a.expires_at,
                 cooldown_until: a.cooldown_until.filter(|c| *c > now),
                 sell_enabled: a.sell_enabled,
@@ -1917,6 +1946,22 @@ mod tests {
 
     const OPUS: &str = "claude-opus-5";
     const HAIKU: &str = "claude-haiku-4-5";
+
+    #[test]
+    fn subscription_check_zero_selling_and_partial_do_not_change_dispatch() {
+        let mut pool = AccountPool::new(Strategy::FillFirst);
+        let mut account = acct("one", 100);
+        account.sell_enabled = true;
+        pool.set_accounts(vec![account]);
+        pool.pause_lane("claude", "one", OPUS, PauseReason::Breaker, 0);
+        assert_eq!(pool.statuses(100)[0].status, "partial");
+        assert!(pool.any_sellable("claude", HAIKU, 100));
+        pool.find("claude", "one").unwrap().lanes.get_mut(HAIKU).unwrap().price_withheld = true;
+        assert_eq!(pool.statuses(100)[0].status, "unavailable");
+        assert!(!pool.any_sellable("claude", HAIKU, 100));
+        pool.find("claude", "one").unwrap().sell_models = vec![HAIKU.into()];
+        assert_eq!(pool.statuses(100)[0].status, "withheld");
+    }
 
     fn acct(id: &str, quota: u64) -> AccountRuntime {
         let mut a = AccountRuntime::new("claude", id, &format!("claude:{id}")).with_models([OPUS, HAIKU]);
@@ -2668,7 +2713,8 @@ mod tests {
             pool.on_success(provider, "a", opus, 5);
             pool.set_accounts(vec![account]);
 
-            assert_eq!(pool.statuses(now)[0].status, "available");
+            assert_eq!(pool.statuses(now)[0].status, "partial");
+            assert_eq!(pool.statuses(deadline)[0].status, "available");
             assert!(pool.pick_for_sale(provider, opus, None, deadline - 1).is_none());
             assert!(pool.pick_for_sale(provider, neon, None, now).is_some());
             assert_eq!(pool.next_auto_resume(now), Some(deadline));

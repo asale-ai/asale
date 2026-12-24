@@ -456,6 +456,26 @@ impl LocalStore {
         Ok(())
     }
 
+    /// A newer local success or an existing account hold takes precedence.
+    pub async fn import_verification_hold(&self, provider: &str, account: &str, at: i64) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO lane_state(provider,account_id,model,reason,last_error,paused_at)
+             SELECT ?1,?2,'','verification_required','verification_required',?3
+              WHERE NOT EXISTS (SELECT 1 FROM provider_records WHERE provider=?1 AND account_id=?2
+                                     AND ts>=?3 AND status IN ('ok','budget'))"
+        ).bind(provider).bind(account).bind(at).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// A bulk resume is only for model holds. Account holds require a
+    /// deliberate action on the affected subscription.
+    pub async fn clear_model_pauses(&self, provider: &str, account_id: &str, model: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM lane_state WHERE (?1='' OR provider=?1) AND (?2='' OR account_id=?2)
+                     AND (?3='' OR model=?3) AND model<>'' AND reason<>'proxy_error'")
+            .bind(provider).bind(account_id).bind(model).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn clear_lane_pause_if_reason(&self, provider: &str, account_id: &str, model: &str, reason: &str) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM lane_state WHERE provider = ? AND account_id = ? AND model = ? AND reason = ?")
             .bind(provider).bind(account_id).bind(model).bind(reason)

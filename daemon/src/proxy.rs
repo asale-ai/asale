@@ -19,7 +19,7 @@
 use asale_client_core::executor::UsageScanner;
 use asale_client_core::protocol::Usage;
 use asale_client_core::store::LocalStore;
-use asale_client_core::{AccountPool, UpstreamErrorKind};
+use asale_client_core::{AccountPool, TaskOutcome, TokenProvider, UpstreamErrorKind};
 use axum::{
     body::Body,
     extract::State,
@@ -567,48 +567,45 @@ async fn forward_direct(
             req = req.header(k, v);
         }
     }
+    // Direct calls and relayed sales use the same account holds and writer.
+    let tokens = crate::publisher::PoolTokens {
+        pool: st.pool.clone(),
+        store: Some(st.store.clone()),
+        lanes: st.app.as_ref().map(|app| app.lane_tx.clone()),
+    };
     let resp = match req.body(out_body).send().await {
         Ok(r) => r,
         Err(e) => {
-            if let Ok(mut pool) = st.pool.lock() {
-                pool.on_error(provider, &picked.account_id, &model, UpstreamErrorKind::ServerError, &e.to_string(), now_secs());
-            }
+            let outcome = if asale_client_core::executor::socks_proxy_failure(&e) {
+                TaskOutcome::ProxyFailed
+            } else { TaskOutcome::ServerError };
+            tokens.report(provider, &picked.account_id, &model, outcome);
             return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
         }
     };
 
     let status = resp.status();
-    // Pool feedback mirrors the executor's policy (spec §4).
     if !status.is_success() {
-        // A 403 is the one refusal whose meaning is in the body rather than in
-        // the code — the credential, or the machine. Buffered only for that
-        // case: an error body is small, and every other status is decided from
-        // the code alone, where streaming the answer straight through is
-        // cheaper and keeps the caller's bytes byte-identical.
-        let (kind, out) = if status.as_u16() == 403 {
+        let code = status.as_u16();
+        let (outcome, out) = if code == 403 || (code == 400 && asale_protocol::ids::is_claude_family(provider)) {
             let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            let kind = match asale_client_core::executor::refusal_outcome(403, &text) {
-                asale_client_core::executor::TaskOutcome::Blocked => UpstreamErrorKind::Blocked,
-                _ => UpstreamErrorKind::AuthFailed,
-            };
-            (Some(kind), replay(status, &headers, text))
+            let outcome = direct_refusal(provider, code, &text);
+            (outcome, replay(status, &headers, text))
         } else {
-            let kind = match status.as_u16() {
-                429 => Some(UpstreamErrorKind::RateLimited { reset_at: None }),
-                401 => Some(UpstreamErrorKind::AuthFailed),
-                s if s >= 500 => Some(UpstreamErrorKind::ServerError),
+            let outcome = match code {
+                429 => Some(TaskOutcome::RateLimited { reset_at: None }),
+                401 => Some(TaskOutcome::AuthFailed),
+                s if s >= 500 => Some(TaskOutcome::ServerError),
                 _ => None,
             };
-            (kind, passthrough(resp, None))
+            (outcome, passthrough(resp, None))
         };
-        if let Ok(mut pool) = st.pool.lock() {
-            match kind {
-                Some(k) => {
-                    pool.on_error(provider, &picked.account_id, &model, k, &format!("upstream {status}"), now_secs());
-                }
-                None => pool.on_success(provider, &picked.account_id, &model, 0),
-            }
+        if let Some(outcome) = outcome {
+            tokens.report(provider, &picked.account_id, &model, outcome);
+        } else if let Ok(mut pool) = st.pool.lock() {
+            // An ordinary invalid request releases its slot without clearing errors.
+            pool.release_recovery(provider, &picked.account_id, 0);
         }
         // Nothing was served, so there is no subscription usage to count. The
         // failure itself is the account pool's to remember, and it just did.
@@ -650,6 +647,27 @@ async fn forward_direct(
     })
     .await;
     tag_direct(served, provider, &tag)
+}
+
+fn direct_refusal(provider: &str, status: u16, detail: &str) -> Option<TaskOutcome> {
+    if asale_protocol::ids::is_claude_family(provider) {
+        if asale_protocol::upstream_error::claude_verification_required(status, detail) {
+            return Some(TaskOutcome::VerificationRequired);
+        }
+        if asale_protocol::upstream_error::claude_account_disabled(status, detail) {
+            return Some(TaskOutcome::AccountDisabled);
+        }
+    }
+    (status == 403).then(|| asale_client_core::executor::refusal_outcome(status, detail))
+}
+
+#[test]
+fn subscription_check_direct_verification_is_provider_scoped() {
+    let error = r#"{"error":{"type":"invalid_request_error","message":"Identity verification is required to continue."}}"#;
+    assert_eq!(direct_refusal("claude", 400, error), Some(TaskOutcome::VerificationRequired));
+    assert_eq!(direct_refusal("claude_work", 403, error), Some(TaskOutcome::VerificationRequired));
+    assert_eq!(direct_refusal("claude", 400, "bad messages"), None);
+    assert_eq!(direct_refusal("custom", 400, error), None);
 }
 
 /// Tag a direct-route answer the same way the gateway tags a market one.

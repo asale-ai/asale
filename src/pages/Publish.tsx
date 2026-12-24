@@ -8,6 +8,7 @@ import {
   type AccountStatus, type ClientStatus, type ImportAllResult, type Lane, type MarketModel,
   type OAuthFlowStart, type SellProxy, type SupplyTest,
 } from "../lib";
+import { accountStatusKey, canSell, providerWindows } from "../accountStatus";
 import { Card, Ok, Err, SkeletonRows, PageHead, IconAction, Empty, Mark, CopyChip, FoldToggle } from "../ui";
 import {
   IconTrash, IconShield, IconChip, IconRefresh, IconPlus, IconPencil, IconInfo,
@@ -2079,8 +2080,8 @@ export function Publish() {
   }
 
   const statusPill = (s: AccountStatus["status"]) => {
-    const cls = s === "available" ? "on" : s === "cooldown" || s === "exhausted" || s === "verification" ? "warn" : "off";
-    return <span className={`pill ${cls}`}>{t(`publish.status${s.charAt(0).toUpperCase()}${s.slice(1)}`)}</span>;
+    const cls = s === "available" ? "on" : s === "expired" || s === "withheld" ? "off" : "warn";
+    return <span className={`pill ${cls}`}>{t(accountStatusKey(s))}</span>;
   };
 
   const open = KEY_PROVIDERS.find((p) => p.id === keyProvider);
@@ -2321,14 +2322,7 @@ export function Publish() {
               const windowLimit = a.sell_window_limit ?? 0;
               const windowLimitValue = Number(windowLimitEdit?.value || NaN);
               const validWindowLimit = Number.isInteger(windowLimitValue) && windowLimitValue >= 0 && windowLimitValue <= 100;
-              // Older daemons expose a single account window.
-              const legacyWindow = a.window_used_percent == null ? [] : [{
-                key: a.window_key ?? "",
-                label: a.window_key ?? "",
-                used_percent: a.window_used_percent,
-                reset_at: a.window_reset_at,
-              }];
-              const accountWindows = a.key_based ? [] : (a.account_windows ?? legacyWindow);
+              const accountWindows = providerWindows(a);
               const modelAverage = !a.key_based && accountWindows.length === 0 ? a.model_window_average_used_percent : undefined;
               const hasUpstreamUsage = accountWindows.length > 0 || modelAverage != null;
               const modelWindows = modelAverage != null ? a.model_windows ?? [] : [];
@@ -2347,7 +2341,7 @@ export function Publish() {
                 label: t("publish.windowUpstream", { window: window.label }),
                 conciseLabel: window.label,
                 percent: window.used_percent,
-                resetLabel: resetLabelFor(window.reset_at),
+                resetLabel: resetLabelFor(window.reset_at) ?? t("publish.windowResetUnknown"),
                 fromProvider: true,
               })) : [{
                 key: "summary",
@@ -2411,9 +2405,13 @@ export function Publish() {
               const splits = [...new Set(own.flatMap((l) => (l.split_pct != null ? [l.split_pct] : [])))].sort((x, y) => x - y);
               const deadCred = a.login_expired || a.status === "expired" || own.some((l) => l.paused_reason === "auth");
               const disabledByVendor = own.some((l) => l.paused_reason === "auth" && l.last_error === "account_disabled");
-              const showReturn = reconnected === k && !pending[k] && !deadCred && !a.claude_account_on_hold && !antigravitySuspended;
-              const ready = showReturn && verification ? own.filter((l) => l.status === "selling" &&
-                !verificationBlock(l, verification.lanes, verification.enabled && verification.enforced)).length : 0;
+              const showReturn = reconnected === k && !pending[k] && !deadCred && canSell(a) && !antigravitySuspended;
+              const ready = own.filter((l) => l.status === "selling" &&
+                !verificationBlock(l, verification?.lanes ?? [], !!verification?.enabled && verification.enforced)).length;
+              const noApprovedModels = canSell(a) && ready === 0 && own.some((l) => l.status === "selling");
+              const displayStatus = a.login_expired ? "expired" : noApprovedModels ? "unavailable" : a.status;
+              const accountHold = a.status === "verification" || a.status === "proxy_error";
+              const heldLane = accountHold && own.find((l) => l.paused_reason === (a.status === "verification" ? "verification_required" : "proxy_error"));
               const open = openAcct[k] ?? openByDefault;
               return (
                 <div key={k} className={`acct ${!legacyGemini && a.sell_enabled ? "selling" : ""}`}>
@@ -2432,7 +2430,7 @@ export function Publish() {
                         {a.claude_account_on_hold && <span className="pill warn">{t("publish.claudeHold")}</span>}
                         {!legacyGemini && !a.claude_account_on_hold && (antigravitySuspended
                           ? <span className="pill warn">{t("publish.statusAntigravitySuspended")}</span>
-                          : statusPill(a.login_expired ? "expired" : a.status))}
+                          : statusPill(displayStatus))}
                         {a.shared_with_local_cli
                           ? <span className="pill warn" title={t("publish.sharedHint")}>{t("publish.sharedBadge")}</span>
                           : <span className="pill on" title={t("publish.ownedHint")}>{t("publish.ownedBadge")}</span>}
@@ -2604,13 +2602,29 @@ export function Publish() {
                         {t("publish.antigravityAppeal")}
                       </button>
                     </div>
-                  ) : a.status === "verification" ? (
+                  ) : accountHold ? (
                     <div className="callout warn compact">
-                      <IconInfo /><span>{t("publish.lanePause.verification_required")}</span>
+                      <IconInfo /><span>{t(a.status === "verification" ? "publish.verificationHint" : "publish.proxyErrorHint")}</span>
+                      {heldLane && (
+                        <button type="button" className="btn ghost sm callout-act"
+                          onClick={() => resume(heldLane)} disabled={!inTauri || !!resuming[`${k}:${heldLane.model}`]}>
+                          {t("publish.resumeAccount")}
+                        </button>
+                      )}
                     </div>
-                  ) : genericRefusal && (
+                  ) : genericRefusal ? (
                     <div className="callout warn compact">
                       <IconInfo /><span>{t("publish.blockedHint")}</span>
+                    </div>
+                  ) : displayStatus === "unavailable" && (
+                    <div className="callout warn compact">
+                      <IconInfo /><span>{t("publish.unavailableHint")}</span>
+                    </div>
+                  )}
+
+                  {!a.key_based && !hasUpstreamUsage && (a.provider === "claude" || a.provider === "claude_work") && (
+                    <div className="callout compact">
+                      <IconInfo /><span>{t("publish.quotaUnknown")}</span>
                     </div>
                   )}
 
@@ -2634,6 +2648,7 @@ export function Publish() {
                       dead credential is not a detail. */}
                   {!open && (
                     <div className="acct-sum">
+                      {a.sell_enabled && <span>{t("publish.rank.onSaleOfTotal", { n: ready, total: own.length })}</span>}
                       {usageRows.map((row) => (
                         <span key={row.key} className="mono tabular">
                           {row.fromProvider || denom > 0 ? `${Math.round(Math.min(100, row.percent))}%` : fmtTokens(used)}

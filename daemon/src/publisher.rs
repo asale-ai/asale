@@ -1275,6 +1275,7 @@ pub fn adapter_for(provider: &str) -> Option<Box<dyn ToolAdapter>> {
 // ── ConfigSource: register device → device_token for the WS handshake ───────
 
 struct RestConfigSource {
+    pool: Arc<StdMutex<AccountPool>>,
     server_api_base: String,
     gateway_ws_url: String,
     device_id: String,
@@ -1300,6 +1301,27 @@ fn rebind_proof(identity: &asale_client_core::DeviceIdentity, device_id: &str) -
     json!({"sig": sig, "ts": ts, "nonce": nonce})
 }
 
+/// Older clients recorded an identity challenge as an ordinary HTTP 400.
+/// Import only evidence belonging to a current account on this installation,
+/// before declaring supply. A manual resume must survive a reconnect.
+async fn sync_verification_holds(
+    store: &LocalStore, pool: &StdMutex<AccountPool>, checkpoint: &str,
+    holds: Vec<(String, String, i64)>,
+) -> anyhow::Result<()> {
+    if store.get_setting(checkpoint).await?.is_some() { return Ok(()); }
+    let tools = store.list_tools().await?;
+    for (provider, fingerprint, at) in holds {
+        if !asale_protocol::ids::is_claude_family(&provider) || fingerprint.is_empty() { continue; }
+        let Some(tool) = tools.iter().find(|t| t.provider == provider
+            && account_fingerprint(&provider, &t.account_id) == fingerprint) else { continue; };
+        if store.import_verification_hold(&provider, &tool.account_id, at).await? {
+            pool.lock().map_err(|_| anyhow::anyhow!("account pool unavailable"))?
+                .restore_verification(&provider, &tool.account_id);
+        }
+    }
+    store.set_setting(checkpoint, "1").await
+}
+
 #[async_trait]
 impl ConfigSource for RestConfigSource {
     async fn ws_config(&self) -> anyhow::Result<WsConfig> {
@@ -1314,7 +1336,10 @@ impl ConfigSource for RestConfigSource {
             let user = asale_client_core::cli_import::jwt_claims(&access)
                 .and_then(|c| c["sub"].as_str().map(String::from))
                 .unwrap_or_default();
+            let checkpoint = format!("verification_sync_v1:{}:{user}", self.device_id);
+            let sync = self.store.get_setting(&checkpoint).await?.is_none();
             let body = json!({
+                "sync_verification_holds": sync,
                 "device_id": self.device_id,
                 "device_pubkey": self.device_pubkey,
                 "client_name": crate::commands::client_name(&self.store).await?,
@@ -1338,6 +1363,10 @@ impl ConfigSource for RestConfigSource {
                 .and_then(|t| t.as_str())
                 .ok_or_else(|| anyhow::anyhow!("device registration failed: {v}"))?
                 .to_string();
+            if sync && v["verification_holds"].is_array() {
+                let holds = serde_json::from_value(v["verification_holds"].clone())?;
+                sync_verification_holds(&self.store, &self.pool, &checkpoint, holds).await?;
+            }
             if !user.is_empty() && user != owner {
                 let _ = self.store.record_device_owner(&self.device_id, &user).await;
             }
@@ -2001,9 +2030,13 @@ impl TokenProvider for PoolTokens {
                              plan window unaffected; this model retries shortly, other models keep selling";
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::ThirdPartyWall, d, now), d.to_string())
                 }
-                TaskOutcome::AntigravityVerification => {
-                    let d = asale_client_core::antigravity::VERIFICATION_DIAGNOSTIC;
-                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::AntigravityVerification, d, now), d.to_string())
+                TaskOutcome::VerificationRequired => {
+                    let d = if provider == "antigravity" {
+                        asale_client_core::antigravity::VERIFICATION_DIAGNOSTIC
+                    } else {
+                        asale_protocol::upstream_error::VERIFICATION_REQUIRED
+                    };
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::VerificationRequired, d, now), d.to_string())
                 }
                 TaskOutcome::AntigravityTosViolation => {
                     let d = asale_client_core::antigravity::TOS_DIAGNOSTIC;
@@ -2054,29 +2087,21 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
         if model.is_empty() {
             return;
         }
-        // Which account served it is not in the frame — the gateway only knows
-        // the device — so every account that sells this model is paused. They
-        // share one device and one operator; a resume clears them together.
-        //
-        // C3: the *provider* is in the frame, as the tail of the lane name. A
-        // codex account and a custom endpoint may both sell one model, and a
-        // breaker on the codex lane must not take the endpoint down with it.
-        // An empty lane (older gateway) keeps the old provider-blind behaviour.
-        let provider = lane.rsplit('|').next().filter(|p| !p.is_empty() && !lane.is_empty());
-        //
-        // Prefer the gateway's own reason: it distinguishes cases the client
-        // cannot infer (a model the platform stopped trading is not a rate
-        // limit), and `requires_user` alone would collapse them all into two.
-        // The gateway identifies a device lane. Only the upstream identifies the suspended account.
-        if matches!(PauseReason::parse(reason), Some(PauseReason::TosViolation | PauseReason::VerificationRequired)) { return; }
+        // An upstream failure with no attribution must never fan out. Only
+        // catalog retirement is a legitimate model-wide control message.
+        let provider = lane.rsplit_once('|').map(|(_, p)| p).filter(|p| !p.is_empty());
         let cause = PauseReason::parse(reason)
             .unwrap_or(if requires_user { PauseReason::Breaker } else { PauseReason::RateLimit });
+        if matches!(cause, PauseReason::TosViolation | PauseReason::VerificationRequired | PauseReason::ProxyError)
+            || (cause != PauseReason::Untradable && (provider.is_none() || account_fingerprint.is_empty())) {
+            return;
+        }
         let mut touched: Vec<(String, String)> = Vec::new();
         if let Ok(mut pool) = self.pool.lock() {
             for v in pool.lane_views(now_secs()) {
                 if v.model == model && v.sell_enabled
                     && (account_fingerprint.is_empty() || account_fingerprint == crate::publisher::account_fingerprint(&v.provider, &v.account_id))
-                    && !matches!(v.paused_reason.as_deref(), Some("auth" | "manual"))
+                    && !v.requires_user
                     && provider.is_none_or(|p| v.provider == p) {
                     touched.push((v.provider, v.account_id));
                 }
@@ -2092,7 +2117,7 @@ impl asale_client_core::LaneControl for GatewayLaneControl {
                     account_id,
                     model: model.to_string(),
                     paused: Some(cause.as_str().to_string()),
-                    last_error: format!("gateway: {reason}"),
+                    last_error: format!("gateway account: {reason}"),
                 });
             }
         }
@@ -2309,11 +2334,20 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
         }
     };
     for (provider, account_id, model, reason, _, _) in &persisted {
-        if provider == "antigravity" && model.is_empty() && matches!(PauseReason::parse(reason), Some(PauseReason::TosViolation | PauseReason::VerificationRequired)) {
+        // 1.8.3 stored a proxy failure on only the first failed model.
+        // Read that legacy row as an account hold, including new models.
+        let reason = PauseReason::parse(reason);
+        if reason == Some(PauseReason::ProxyError) || (model.is_empty() && match reason {
+            Some(PauseReason::TosViolation) => provider == "antigravity",
+            Some(PauseReason::VerificationRequired) => provider == "antigravity" || asale_protocol::ids::is_claude_family(provider),
+            _ => false,
+        }) {
             if let Some(account) = fresh.iter_mut().find(|a| &a.provider == provider && &a.account_id == account_id) {
                 // Seed a cold account. For a live account set_accounts preserves the latest
                 // decision, including an explicit resume while this snapshot was being read.
-                account.antigravity_pause = PauseReason::parse(reason);
+                if account.account_pause.is_none() || model.is_empty() {
+                    account.account_pause = reason;
+                }
             }
         }
     }
@@ -2369,7 +2403,7 @@ pub async fn rebuild_pool(store: &LocalStore, pool: &StdMutex<AccountPool>) {
                         }
                     }
                 }
-                Some(PauseReason::TosViolation | PauseReason::VerificationRequired) => {} // already applied to the account above
+                Some(PauseReason::TosViolation | PauseReason::VerificationRequired | PauseReason::ProxyError) => {} // already applied to the account above
                 Some(PauseReason::Blocked) => p.restore_blocked_lane(&provider, &account_id, &model, &err),
                 Some(r) => p.pause_lane(&provider, &account_id, &model, r, 0),
                 None => {}
@@ -2452,7 +2486,7 @@ pub fn spawn_lane_loop(
                         ev.last_error
                     );
                     // One account-wide row (empty model) also covers future models.
-                    let model = if matches!(r, PauseReason::TosViolation | PauseReason::VerificationRequired) { "" } else { &ev.model };
+                    let model = if matches!(r, PauseReason::TosViolation | PauseReason::VerificationRequired | PauseReason::ProxyError) { "" } else { &ev.model };
                     if let Err(error) = store.set_lane_pause(&ev.provider, &ev.account_id, model, r.as_str(), &ev.last_error, now_secs()).await {
                         tracing::error!(provider = %ev.provider, account = %ev.account_id, %error, "could not persist pause");
                     }
@@ -2630,6 +2664,7 @@ pub async fn start(state: &AppState) -> anyhow::Result<PublisherHandle> {
     }
     let lane_tx = state.lane_tx.clone();
     let cfg_src: Arc<dyn ConfigSource> = Arc::new(RestConfigSource {
+        pool: state.pool.clone(),
         server_api_base: state.cfg.server_api_base.clone(),
         gateway_ws_url: state.cfg.gateway_ws_url.clone(),
         device_id: state.device_id(),
@@ -3166,10 +3201,7 @@ mod tests {
         Some(SellableCatalog { fetched_at: 1, by_provider, ..Default::default() })
     }
 
-    /// C3: a gateway `lane.pause` names its lane as `{device}|{provider}`, and
-    /// only that provider's accounts are paused — a custom endpoint selling the
-    /// same model beside a codex account stays up. An empty lane (older
-    /// gateway) pauses both, as before.
+    /// Account failures require a fingerprint, even from legacy gateways.
     #[test]
     fn a_gateway_pause_names_a_provider_and_spares_the_others() {
         let mut codex = AccountRuntime::new("codex", "me@x", "codex:me@x").with_models(["gpt-5.6-luna"]);
@@ -3182,7 +3214,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let ctl = GatewayLaneControl { pool: pool.clone(), lanes: Some(tx), certification_wakeup: None };
 
-        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "dev-1|codex", "");
+        asale_client_core::LaneControl::on_lane_pause(&ctl, "gpt-5.6-luna", "repeated_failures", true, "dev-1|codex", &account_fingerprint("codex", "me@x"));
         let mut paused = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             paused.push(ev.provider);
@@ -3194,8 +3226,7 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             paused.push(ev.provider);
         }
-        paused.sort();
-        assert_eq!(paused, ["codex", "custom"], "an old gateway's frame still pauses every provider");
+        assert!(paused.is_empty(), "unattributed failures cannot pause a seller");
     }
 
     /// An auth failure is the *account's*, and `on_error` takes every lane it
@@ -3251,6 +3282,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscription_check_sync_matches_only_unresolved_holds_once() {
+        let store = LocalStore::open_memory().await.unwrap();
+        for id in ["one", "two"] {
+            store.upsert_tool("claude", id, "ref", &["oauth"], "oauth").await.unwrap();
+        }
+        let pool = StdMutex::new(subscription_check_pool());
+        store.insert_provider_record("later", "claude", "two", "opus", 1, 1, 0, 0, "ok").await.unwrap();
+        let holds = ["one", "two", "unknown"].map(|id| ("claude".into(), account_fingerprint("claude", id), now_secs() - 3600));
+        sync_verification_holds(&store, &pool, "checkpoint", holds.clone().into()).await.unwrap();
+        let rows = store.list_lane_pauses().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].1, &*rows[0].2, &*rows[0].3), ("one", "", "verification_required"));
+        assert_eq!(pool.lock().unwrap().account_pause("claude", "one"), Some(PauseReason::VerificationRequired));
+        assert_eq!(pool.lock().unwrap().account_pause("claude", "two"), None);
+        store.clear_lane_pause_reason("claude", "one", "verification_required").await.unwrap();
+        pool.lock().unwrap().clear_account_pause("claude", "one", PauseReason::VerificationRequired);
+        sync_verification_holds(&store, &pool, "checkpoint", holds.into()).await.unwrap();
+        assert!(store.list_lane_pauses().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscription_check_legacy_proxy_row_blocks_new_catalog_but_keeps_manual_pause() {
+        let store = LocalStore::open_memory().await.unwrap();
+        store.upsert_tool("claude", "one", "ref", &["oauth"], "oauth").await.unwrap();
+        store.set_tool_sell("claude", "one", true, 0).await.unwrap();
+        store.set_lane_pause("claude", "one", "retired", "proxy_error", "", 1).await.unwrap();
+        store.set_lane_pause("claude", "one", "claude-opus-5", "manual", "", 1).await.unwrap();
+        store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog().unwrap()).unwrap()).await.unwrap();
+        let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(status_of(&pool), "proxy_error");
+        store.clear_lane_pause_reason("claude", "one", "proxy_error").await.unwrap();
+        pool.lock().unwrap().clear_account_pause("claude", "one", PauseReason::ProxyError);
+        rebuild_pool(&store, &pool).await;
+        assert_eq!(pool.lock().unwrap().lane_views(now_secs())[0].paused_reason.as_deref(), Some("manual"));
+    }
+
+    fn subscription_check_pool() -> AccountPool {
+        let mut pool = AccountPool::new(asale_client_core::Strategy::FillFirst);
+        pool.set_accounts(["one", "two"].map(|id| {
+            let mut account = AccountRuntime::new("claude", id, id).with_models(["claude-opus-5", "claude-haiku-4-5"]);
+            account.sell_enabled = true;
+            account
+        }).into());
+        pool
+    }
+
+    #[test]
+    fn subscription_check_isolated_breaker() {
+        let pool = Arc::new(StdMutex::new(subscription_check_pool()));
+        let ctl = GatewayLaneControl { pool: pool.clone(), lanes: None, certification_wakeup: None };
+        asale_client_core::LaneControl::on_lane_pause(&ctl, "claude-opus-5", "repeated_failures", true, "dev|claude", &account_fingerprint("claude", "one"));
+        let pool = pool.lock().unwrap();
+        let paused: Vec<_> = pool.lane_views(now_secs()).into_iter().filter(|l| l.paused_reason.is_some()).map(|l| (l.account_id,l.model)).collect();
+        assert_eq!(paused, [("one".to_string(), "claude-opus-5".to_string())]);
+    }
+
+    #[test]
+    fn subscription_check_unknown_account_does_not_break_siblings() {
+        let pool = Arc::new(StdMutex::new(subscription_check_pool()));
+        let ctl = GatewayLaneControl { pool: pool.clone(), lanes: None, certification_wakeup: None };
+        asale_client_core::LaneControl::on_lane_pause(&ctl, "claude-opus-5", "repeated_failures", true, "dev|claude", "");
+        let pool = pool.lock().unwrap();
+        let paused: Vec<_> = pool.lane_views(now_secs()).into_iter().filter(|l| l.paused_reason.is_some()).map(|l| l.account_id).collect();
+        assert!(paused.is_empty(), "unattributed failure paused {paused:?}");
+    }
+
+    #[test]
+    fn subscription_check_proxy_blocks_only_affected_account() {
+        let pool = Arc::new(StdMutex::new(subscription_check_pool()));
+        let tokens = PoolTokens { pool: pool.clone(), lanes: None, store: None };
+        tokens.report("claude", "one", "claude-opus-5", TaskOutcome::ProxyFailed);
+        let mut pool = pool.lock().unwrap();
+        for model in ["claude-opus-5", "claude-haiku-4-5"] {
+            assert_eq!(pool.pick_for_sale("claude", model, None, now_secs()).unwrap().account_id, "two");
+            pool.on_success("claude", "two", model, 1);
+        }
+    }
+
+    #[test]
+    fn subscription_check_proxy_state_is_visible() {
+        let pool = Arc::new(StdMutex::new(subscription_check_pool()));
+        let tokens = PoolTokens { pool: pool.clone(), lanes: None, store: None };
+        tokens.report("claude", "one", "claude-opus-5", TaskOutcome::ProxyFailed);
+        let statuses = pool.lock().unwrap().statuses(now_secs());
+        assert_eq!(statuses.iter().find(|a| a.account_id=="two").unwrap().status, "available");
+        assert_eq!(statuses.iter().find(|a| a.account_id=="one").unwrap().status, "proxy_error");
+    }
+
+    #[tokio::test]
+    async fn subscription_check_proxy_and_verification_survive_restart_and_new_models() {
+        let model = "claude-opus-5";
+        let next = "claude-sonnet-5";
+        for (outcome, label, reason) in [
+            (TaskOutcome::ProxyFailed, "proxy_error", PauseReason::ProxyError),
+            (TaskOutcome::VerificationRequired, "verification", PauseReason::VerificationRequired),
+        ] {
+            let store = Arc::new(LocalStore::open_memory().await.unwrap());
+            for id in ["one", "two"] {
+                store.upsert_tool("claude", id, "ref", &["oauth"], "oauth").await.unwrap();
+                store.set_tool_sell("claude", id, true, 0).await.unwrap();
+            }
+            let catalog = SellableCatalog {
+                fetched_at: now_secs(),
+                by_provider: [("claude".into(), vec![model.into(), next.into()])].into(),
+                ..Default::default()
+            };
+            store.set_setting(CATALOG_KEY, &serde_json::to_string(&catalog).unwrap()).await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let writer = spawn_lane_loop(store.clone(), Default::default(), rx);
+            let tokens = PoolTokens { pool: Arc::new(StdMutex::new(subscription_check_pool())), lanes: Some(tx), store: None };
+            tokens.report("claude", "one", model, outcome);
+            tokens.report("claude", "one", model, TaskOutcome::Success { tokens_used: 1 });
+            drop(tokens);
+            writer.await.unwrap();
+            let rows = store.list_lane_pauses().await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((&*rows[0].1, &*rows[0].2, &*rows[0].3), ("one", "", reason.as_str()));
+            // Replace the pool entirely. A newly listed model must also be protected.
+            let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
+            rebuild_pool(&store, &pool).await;
+            let mut pool = pool.lock().unwrap();
+            assert_eq!(pool.statuses(now_secs()).iter().find(|a| a.account_id == "one").unwrap().status, label);
+            for m in [model, next] {
+                assert_eq!(pool.pick_for_sale("claude", m, None, now_secs()).unwrap().account_id, "two");
+                pool.on_success("claude", "two", m, 1);
+            }
+            pool.clear_account_pause("claude", "one", reason);
+            assert_eq!(pool.account_pause("claude", "one"), None);
+        }
+    }
+
+    #[tokio::test]
     async fn antigravity_verification_hands_off_and_persists_only_the_affected_account() {
         let provider = "antigravity";
         let model = "gemini-3.5-flash-lite";
@@ -3265,7 +3429,7 @@ mod tests {
         let writer = spawn_lane_loop(store.clone(), Default::default(), rx);
         let tokens = PoolTokens { pool: Arc::new(StdMutex::new(pool)), lanes: Some(tx), store: None };
         assert!(tokens.has_alternate(provider, model, "one"));
-        tokens.report(provider, "one", model, TaskOutcome::AntigravityVerification);
+        tokens.report(provider, "one", model, TaskOutcome::VerificationRequired);
         tokens.report(provider, "one", "gemini-helium", TaskOutcome::Success { tokens_used: 1 });
         {
             let mut pool = tokens.pool.lock().unwrap();
@@ -4064,7 +4228,7 @@ mod tests {
         .await;
         let pool = StdMutex::new(AccountPool::new(asale_client_core::Strategy::FillFirst));
         rebuild_pool(&store, &pool).await;
-        assert_eq!(status_of(&pool), "available", "the account itself is fine");
+        assert_eq!(status_of(&pool), "partial", "only the Opus window is spent");
         let views = pool.lock().unwrap().lane_views(now);
         let lane = |m: &str| views.iter().find(|v| v.model == m).unwrap().clone();
         assert_eq!(lane("claude-opus-5").status, "paused");
@@ -4140,7 +4304,7 @@ mod tests {
 
         store.set_setting(&quota_key, &json!({"at":now, "windows":windows(90.0, reset)}).to_string()).await.unwrap();
         rebuild_pool(&store, &pool).await;
-        assert_eq!(status_of(&pool), "available");
+        assert_eq!(status_of(&pool), "partial");
         assert_lanes("paused", "selling");
         let items = build_supply_items(&store, &pool).await;
         let availability = |model| items.as_array().unwrap().iter().find(|x| x["model"] == model).unwrap()["available"].as_bool();

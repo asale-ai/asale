@@ -340,6 +340,23 @@ pub fn claude_account_disabled(status: u16, detail: &str) -> bool {
         && account_disabled(detail)
 }
 
+/// A structured Claude refusal that requires the account holder to verify.
+/// Bare text is deliberately rejected so request content cannot pause an account.
+pub fn claude_verification_required(status: u16, detail: &str) -> bool {
+    if !matches!(status, 400 | 403) { return false; }
+    let d = diagnostic(status, detail);
+    matches!(d.kind, Some("invalid_request_error" | "permission_error"))
+        && d.reason == Some(VERIFICATION_REQUIRED)
+}
+
+#[test]
+fn claude_verification_requires_structured_refusal() {
+    let raw = r#"{"error":{"type":"invalid_request_error","message":"Identity verification is required to continue."}}"#;
+    assert!(claude_verification_required(400, raw));
+    assert!(!claude_verification_required(429, raw));
+    assert!(!claude_verification_required(400, "Identity verification is required to continue."));
+}
+
 /// Inspect only the vendor message in the raw response or the redacted
 /// summary. A disabled tool or quoted input must not suspend an account.
 pub fn account_disabled(detail: &str) -> bool {

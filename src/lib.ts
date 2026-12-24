@@ -718,7 +718,8 @@ export interface AccountStatus {
   provider: string;
   account_id: string;
   plan: string | null;
-  status: "available" | "cooldown" | "expired" | "exhausted" | "suspended" | "verification";
+  status: "available" | "cooldown" | "expired" | "exhausted" | "suspended" | "verification"
+    | "proxy_error" | "partial" | "unavailable" | "withheld";
   expires_at: number | null;
   cooldown_until: number | null;
   /** This account's own sell switch (selling is per account, not per provider). */
