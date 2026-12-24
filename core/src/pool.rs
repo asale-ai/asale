@@ -141,6 +141,7 @@ pub enum PauseReason {
     TosViolation,
     /// Operator must verify this Antigravity account before resuming.
     VerificationRequired,
+    ProxyError,
     /// The *upstream* does not serve this model to this account: the vendor
     /// answered "no such model" for an id this device was advertising.
     ///
@@ -182,6 +183,7 @@ impl PauseReason {
             PauseReason::Auth => "auth",
             PauseReason::Blocked => "blocked",
             PauseReason::VerificationRequired => asale_protocol::upstream_error::VERIFICATION_REQUIRED,
+            PauseReason::ProxyError => "proxy_error",
             PauseReason::TosViolation => asale_protocol::upstream_error::TOS_VIOLATION,
             PauseReason::Breaker => "breaker",
             PauseReason::Manual => "manual",
@@ -200,6 +202,7 @@ impl PauseReason {
             "auth" => PauseReason::Auth,
             "blocked" => PauseReason::Blocked,
             asale_protocol::upstream_error::VERIFICATION_REQUIRED => PauseReason::VerificationRequired,
+            "proxy_error" => PauseReason::ProxyError,
             asale_protocol::upstream_error::TOS_VIOLATION => PauseReason::TosViolation,
             "breaker" => PauseReason::Breaker,
             "manual" => PauseReason::Manual,
@@ -217,7 +220,7 @@ impl PauseReason {
     pub fn requires_user(self) -> bool {
         matches!(
             self,
-            PauseReason::Auth | PauseReason::Blocked | PauseReason::Breaker | PauseReason::Manual | PauseReason::ClientUnsupported | PauseReason::VerificationRequired | PauseReason::TosViolation
+            PauseReason::Auth | PauseReason::Blocked | PauseReason::Breaker | PauseReason::Manual | PauseReason::ClientUnsupported | PauseReason::VerificationRequired | PauseReason::TosViolation | PauseReason::ProxyError
         )
     }
 }
@@ -379,6 +382,7 @@ pub enum UpstreamErrorKind {
     Blocked,
     AntigravityTosViolation,
     AntigravityVerification,
+    ProxyFailed,
     /// The upstream does not know this model id (`404 not_found_error`, or the
     /// Codex backend's `400 … is not supported when using Codex`). Not a
     /// failure of the lane so much as proof it should never have been offered:
@@ -1463,6 +1467,15 @@ impl AccountPool {
                     lane.last_error = detail.to_string();
                 }
                 Some(PauseReason::Auth)
+            }
+            UpstreamErrorKind::ProxyFailed => {
+                for lane in a.lanes.values_mut() {
+                    if lane.paused == Some(PauseReason::Manual) { continue; }
+                    lane.paused = Some(PauseReason::ProxyError);
+                    lane.resume_at = 0;
+                    lane.last_error = detail.to_string();
+                }
+                Some(PauseReason::ProxyError)
             }
         }
     }

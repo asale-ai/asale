@@ -1960,6 +1960,10 @@ impl TokenProvider for PoolTokens {
                     };
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::AuthFailed, d, now), d.to_string())
                 }
+                TaskOutcome::ProxyFailed => {
+                    let d = "SOCKS proxy connection failed";
+                    (pool.on_error(provider, account_id, model, UpstreamErrorKind::ProxyFailed, d, now), d.to_string())
+                }
                 TaskOutcome::ClientUnsupported => {
                     let d = "UNSUPPORTED_CLIENT: upstream no longer supports this OAuth client; migrate the account";
                     (pool.on_error(provider, account_id, model, UpstreamErrorKind::ClientUnsupported, d, now), d.to_string())

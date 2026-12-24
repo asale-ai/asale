@@ -1226,6 +1226,7 @@ mod tests {
             model: String::new(),
             resume_requires_user: false,
             lane: String::new(),
+            account_fingerprint: String::new(),
             score: 0,
             min_score: 0,
         };
@@ -1280,6 +1281,7 @@ mod tests {
             model: "claude-opus-4-5".into(),
             resume_requires_user: false,
             lane: String::new(),
+            account_fingerprint: String::new(),
             score: 0,
             min_score: 0,
         };

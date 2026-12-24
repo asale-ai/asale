@@ -208,6 +208,7 @@ pub enum TaskOutcome {
     Unsupported,
     /// The OAuth client is rejected for the entire account.
     ClientUnsupported,
+    ProxyFailed,
     /// The account's extra-usage allowance is spent. Cooled exactly like a 429,
     /// because that is what it is; kept separate so the seller is told to top
     /// up rather than to wait out a window that will never reset on its own.
@@ -1164,11 +1165,13 @@ pub async fn execute(
                 // another account on this device is free to try. Decided before
                 // the report: a handed-off failure steps the lane aside without
                 // charging its streak (C4).
+                let chain = error_chain(&e).to_ascii_lowercase();
+                let proxy_failed = chain.contains("socks") && chain.contains("proxy");
                 let handoff = failovers_left > 0 && tokens.has_alternate(&provider, &model, &lease.account_id);
                 report_outcome(tokens, recovery, &lease,
                     &provider,
                     &model,
-                    if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
+                    if proxy_failed { TaskOutcome::ProxyFailed } else if handoff { TaskOutcome::HandedOff } else { TaskOutcome::ServerError },
                 );
                 let failure = HeldFailure {
                     code: "UPSTREAM_5XX",
@@ -1309,6 +1312,7 @@ pub async fn execute(
                 | TaskOutcome::AntigravityTosViolation
                 | TaskOutcome::Blocked => (protocol::codes::LANE_UNUSABLE, true),
                 TaskOutcome::ServerError | TaskOutcome::HandedOff => (protocol::codes::UPSTREAM_5XX, true),
+                TaskOutcome::ProxyFailed => (protocol::codes::UPSTREAM_5XX, true),
                 // The catch-all arm of the classification above: a 4xx nothing
                 // recognised. It is the one shape that fails identically at
                 // every seller, so it is the buyer's to fix and the only one
