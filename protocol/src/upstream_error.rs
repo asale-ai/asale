@@ -131,7 +131,7 @@ fn classify_message(message: &str, code: Option<&str>) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     Some(if reports_account_tos_suspension(message) {
         TOS_VIOLATION
-    } else if m.trim().trim_end_matches('.') == "verify your account to continue" {
+    } else if matches!(m.trim().trim_end_matches('.'), "verify your account to continue" | "identity verification is required to continue") {
         VERIFICATION_REQUIRED
     } else if code == Some("claude_code_version_too_old") || (m.contains("claude code") && m.contains("or newer is required")) {
         "client_version"
