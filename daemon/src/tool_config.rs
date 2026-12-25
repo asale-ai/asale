@@ -1,5 +1,5 @@
 //! Buy-side config switching for the AI CLIs installed on this machine
-//! (flow §4/§6), generalized over the five tools in `TOOLS` below.
+//! (flow §4/§6), for the tools in `TOOLS` below.
 //!
 //! Turning "buy" on for a tool rewrites that tool's own config so it talks to
 //! the asale local proxy instead of the vendor endpoint; turning it off restores
@@ -15,6 +15,8 @@
 //!              directory, four files, see `apply_claude_desktop`.
 //!   codex    → `~/.codex/config.toml` (`model_provider` + `[model_providers.asale]`
 //!              + `model` + `model_catalog_json`). Login stays in auth.json.
+//!   kimi     → `~/.kimi/config.toml` (custom provider and default model)
+//!   kimi-desktop → `<KIMI_CODE_HOME>/config.toml` (desktop provider and model)
 //!   antigravity → CLI settings and shell integration
 //!   openclaw → `~/.openclaw/openclaw.json`
 //!   hermes   → `<hermes_home()>/config.yaml` — the one tool not under a
@@ -40,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 /// The tools a buy switch can be turned on for.
 pub const TOOLS: &[&str] =
-    &["claude", "claude-desktop", "codex", "antigravity", "openclaw", "hermes", "opencode", "dsh"];
+    &["claude", "claude-desktop", "codex", "kimi", "kimi-desktop", "antigravity", "openclaw", "hermes", "opencode", "dsh"];
 
 /// Display name for a tool id. Lowercase where the tool's own name is — asale
 /// is not the one who decides how somebody else's product is spelled.
@@ -49,6 +51,8 @@ pub fn label(tool: &str) -> &'static str {
         "claude" => "Claude Code",
         "claude-desktop" => "Claude Desktop",
         "codex" => "Codex",
+        "kimi" => "Kimi Code CLI",
+        "kimi-desktop" => "Kimi Code Desktop",
         "gemini" => "Gemini CLI",
         "antigravity" => "Antigravity CLI",
         "antigravity-desktop" => "Antigravity Desktop",
@@ -292,6 +296,14 @@ pub fn tool_dir(tool: &str) -> PathBuf {
         // hangs off, bar the deployment-mode flag in the normal one.
         "claude-desktop" => claude_desktop_dirs().1,
         "codex" => home().join(".codex"),
+        "kimi" => std::env::var_os("KIMI_SHARE_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".kimi")),
+        "kimi-desktop" => std::env::var_os("KIMI_CODE_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".kimi-code")),
         "gemini" => home().join(".gemini"),
         "antigravity" => home().join(".gemini/antigravity-cli"),
         "openclaw" => home().join(".openclaw"),
@@ -434,7 +446,7 @@ pub fn config_paths(tool: &str) -> Vec<PathBuf> {
                 threep.join(CD_LIBRARY_DIR).join(format!("{CD_PROFILE_ID}.json")),
             ]
         }
-        "codex" => vec![d.join("config.toml")],
+        "codex" | "kimi" | "kimi-desktop" => vec![d.join("config.toml")],
         // Restore-only paths for installations enabled before retirement.
         "gemini" => vec![d.join(".env"), d.join("settings.json")],
         "antigravity" => antigravity_config_paths(),
@@ -457,6 +469,19 @@ pub fn primary_config_path(tool: &str) -> PathBuf {
 /// Is this tool present on the machine? True if its config dir/file exists or
 /// its binary is on PATH. Detection only — never mutates anything.
 pub fn installed(tool: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if tool == "kimi-desktop" && desktop_bundle("Kimi Code").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    if tool == "kimi-desktop" && std::env::var_os("APPDATA").is_some_and(|dir| {
+        PathBuf::from(dir).join("Microsoft/Windows/Start Menu/Programs/Kimi Code.lnk").is_file()
+    }) {
+        return true;
+    }
+    if tool == "kimi" && binary_on_path(if cfg!(windows) { "kimi.exe" } else { "kimi" }) {
+        return true;
+    }
     // The desktop app is a GUI application, not a CLI: no binary on PATH, and
     // its third-party directory does not exist until this switch creates it.
     if tool == "antigravity-desktop" {
@@ -546,6 +571,12 @@ fn binary_on_path(name: &str) -> bool {
 /// it to show whether the switch is actually in effect.
 pub fn current_base_url(tool: &str) -> Option<String> {
     match tool {
+        "kimi" | "kimi-desktop" => {
+            let doc = read_raw(&primary_config_path(tool))?.parse::<toml_edit::DocumentMut>().ok()?;
+            let model = doc.get("default_model")?.as_str()?;
+            let provider = doc.get("models")?.get(model)?.get("provider")?.as_str()?;
+            doc.get("providers")?.get(provider)?.get("base_url")?.as_str().map(str::to_owned)
+        }
         "claude" => read_json(&primary_config_path(tool))
             .get("env")?
             .get(ANTHROPIC_BASE_URL)?
@@ -661,7 +692,7 @@ pub fn proxy_base_for(tool: &str) -> String {
     let base = proxy_base();
     match tool {
         "codex" => format!("{base}/v1"),
-        "openclaw" | "hermes" | "opencode" | "dsh" => format!("{base}/{tool}/v1"),
+        "openclaw" | "hermes" | "opencode" | "dsh" | "kimi" | "kimi-desktop" => format!("{base}/{tool}/v1"),
         // The app appends `/v1/models` and `/v1/messages` to the gateway base
         // URL itself, so this one stops at the tool prefix.
         "claude-desktop" | "antigravity" => format!("{base}/{tool}"),
@@ -912,6 +943,7 @@ pub fn apply(tool: &str, base_url: &str, token: &str, models: &[String]) -> Resu
         "claude" => apply_claude(base_url, token, models)?,
         "claude-desktop" => apply_claude_desktop(token, models)?,
         "codex" => apply_codex(base_url, token, models)?,
+        "kimi" | "kimi-desktop" => apply_kimi(tool, token, models)?,
         "antigravity" => {
             if let Err(error) = apply_antigravity(token, models) {
                 // A failed profile write must not leave API-key mode half enabled.
@@ -2219,6 +2251,81 @@ fn strip_gemini_settings(raw: &str) -> Option<String> {
     Some(format!("{}\n", serde_json::to_string_pretty(&v).ok()?))
 }
 
+const KIMI_BUY_PROVIDER: &str = "asale-buy";
+
+fn apply_kimi(tool: &str, token: &str, models: &[String]) -> Result<()> {
+    use toml_edit::{value, DocumentMut, Item, Table};
+
+    let first = models.first().with_context(|| format!("select a model for {}", label(tool)))?;
+    let path = primary_config_path(tool);
+    let mut doc = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw.parse::<DocumentMut>().context("invalid Kimi Code TOML configuration")?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(tool != "kimi" || !path.with_extension("json").exists(),
+                "start Kimi Code CLI once to migrate its legacy JSON configuration");
+            DocumentMut::new()
+        }
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let endpoint = proxy_base_for(tool);
+    anyhow::ensure!(doc.get("providers").and_then(|p| p.get(KIMI_BUY_PROVIDER)).is_none_or(|p|
+        p.get("base_url").and_then(Item::as_str) == Some(endpoint.as_str())),
+        "Kimi Code already has a provider named {KIMI_BUY_PROVIDER}");
+    remove_kimi_buy_entries(&mut doc)?;
+    let mut provider = Table::new();
+    provider["type"] = value(if tool == "kimi-desktop" { "openai" } else { "openai_legacy" });
+    if tool == "kimi-desktop" {
+        provider["display_name"] = value("Asale");
+    }
+    provider["base_url"] = value(endpoint);
+    provider["api_key"] = value(token);
+    for key in ["providers", "models"] {
+        if doc.get(key).is_none() {
+            doc[key] = Item::Table(Table::new());
+        }
+    }
+    doc["providers"].as_table_like_mut().context("invalid Kimi Code providers table")?
+        .insert(KIMI_BUY_PROVIDER, Item::Table(provider));
+
+    let entries = doc["models"].as_table_like_mut().context("invalid Kimi Code models table")?;
+    let mut seen = std::collections::HashSet::new();
+    for model in models.iter().filter(|model| seen.insert(model.as_str())) {
+        let id = format!("{KIMI_BUY_PROVIDER}/{model}");
+        anyhow::ensure!(entries.get(&id).is_none(),
+            "Kimi Code already has a model named {id}");
+        let mut entry = Table::new();
+        entry["provider"] = value(KIMI_BUY_PROVIDER);
+        entry["model"] = value(model.as_str());
+        // Leave room for Kimi CLI's default 50,000-token compaction reserve.
+        entry["max_context_size"] = value(65_536);
+        entries.insert(&id, Item::Table(entry));
+    }
+    doc["default_model"] = value(format!("{KIMI_BUY_PROVIDER}/{first}"));
+    write_atomic(&path, &doc.to_string())
+}
+
+fn remove_kimi_buy_entries(doc: &mut toml_edit::DocumentMut) -> Result<()> {
+    use toml_edit::Item;
+
+    for key in ["models", "providers"] {
+        anyhow::ensure!(doc.get(key).is_none_or(Item::is_table_like), "invalid Kimi Code {key} table");
+    }
+    let default = doc.get("default_model").and_then(Item::as_str).map(str::to_owned);
+    if let Some(models) = doc.get_mut("models").and_then(Item::as_table_like_mut) {
+        let ours: Vec<_> = models.iter().filter(|(id, model)| {
+            id.starts_with("asale-buy/") && model.get("provider").and_then(Item::as_str) == Some(KIMI_BUY_PROVIDER)
+        }).map(|(id, _)| id.to_owned()).collect();
+        for id in &ours { models.remove(id); }
+        if models.is_empty() { doc.remove("models"); }
+        if default.as_ref().is_some_and(|id| ours.contains(id)) { doc.remove("default_model"); }
+    }
+    if let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) {
+        providers.remove(KIMI_BUY_PROVIDER);
+        if providers.is_empty() { doc.remove("providers"); }
+    }
+    Ok(())
+}
+
 // ── Stripping asale's keys back out ────────────────────────────────────────
 
 fn strip_ours(tool: &str, path: &Path) -> Result<()> {
@@ -2238,6 +2345,17 @@ fn strip_ours(tool: &str, path: &Path) -> Result<()> {
         // has run on, where `apply`'s snapshot restores it verbatim anyway.
         ("claude-desktop", _) => strip_json_keys(&raw, &[CD_MODE_KEY]),
         ("codex", "config.toml") => strip_codex_config(&raw),
+        ("kimi" | "kimi-desktop", "config.toml") => {
+            use toml_edit::{DocumentMut, Item};
+            let mut doc = raw.parse::<DocumentMut>().context("invalid Kimi Code TOML configuration")?;
+            let endpoint = doc.get("providers").and_then(|p| p.get(KIMI_BUY_PROVIDER))
+                .and_then(|p| p.get("base_url")).and_then(Item::as_str);
+            if endpoint == Some(proxy_base_for(tool).as_str()) {
+                remove_kimi_buy_entries(&mut doc)?;
+            }
+            let cleaned = doc.to_string();
+            (!cleaned.trim().is_empty()).then_some(cleaned)
+        }
         ("openclaw", _) => strip_openclaw(&raw),
         ("hermes", _) => strip_hermes(&raw),
         ("opencode", _) => strip_opencode(&raw),

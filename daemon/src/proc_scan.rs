@@ -82,6 +82,8 @@ const SPECS: &[Spec] = &[
         markers: &["claude.app/contents/macos/claude", "anthropicclaude/"],
     },
     Spec { tool: "codex", bin: "codex", markers: &["@openai/codex"] },
+    Spec { tool: "kimi", bin: "kimi", markers: &[] },
+    Spec { tool: "kimi-desktop", bin: "kimi code", markers: &["kimi code.app/contents/macos/kimi code"] },
     Spec { tool: "antigravity", bin: "agy", markers: &[] },
     // No markers for these two: their names are ordinary words (React Native
     // ships a `hermes` engine binary), so only an executable actually *called*

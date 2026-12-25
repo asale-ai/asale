@@ -157,7 +157,7 @@ const MARK_OF: Record<string, string> = {
   gemini: "gemini", antigravity: "google", "antigravity-desktop": "google", google: "google",
   // Moonshot AI — the Kimi Code subscription and the metered Moonshot API are
   // separate products, and the company ships a separate mark for each.
-  kimi: "kimi", kimi_api: "moonshot", moonshotai: "moonshot", moonshot: "moonshot",
+  kimi: "kimi", "kimi-desktop": "kimi", kimi_api: "moonshot", moonshotai: "moonshot", moonshot: "moonshot",
   // xAI — one mark for the Grok CLI subscription and the xAI platform API.
   xai: "xai", xai_api: "xai", "x-ai": "xai", grok: "xai",
   // Alibaba — same shape as DeepSeek below: `qwen` is both the catalog vendor

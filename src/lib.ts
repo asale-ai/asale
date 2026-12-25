@@ -839,7 +839,9 @@ export type BuyToolId =
   | "openclaw"
   | "hermes"
   | "opencode"
-  | "dsh";
+  | "dsh"
+  | "kimi"
+  | "kimi-desktop";
 export interface BuyTool {
   id: BuyToolId;
   label: string;

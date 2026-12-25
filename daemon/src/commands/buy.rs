@@ -57,6 +57,7 @@ fn default_platform(tool: &str) -> &'static str {
         "claude" | "claude-desktop" => "anthropic",
         "antigravity" => "google",
         "dsh" => "deepseek",
+        "kimi" | "kimi-desktop" => "moonshotai",
         _ => "openai",
     }
 }
@@ -112,6 +113,7 @@ fn default_family(provider: &str, family: &str) -> bool {
                 "embedding" | "chat" | "o" | "vision" | "instruct" | "turbo")),
         "google" => matches!(family, "gemini-pro" | "gemini-flash" | "gemini-flash-lite" | "gemini-ultra"),
         "deepseek" => matches!(family, "deepseek" | "deepseek-r" | "deepseek-chat" | "deepseek-reasoner"),
+        "moonshotai" => matches!(family, "kimi-k" | "kimi-k-code" | "kimi-k-thinking" | "kimi-k-flash" | "kimi-k-pro"),
         _ => false,
     }
 }
@@ -169,6 +171,9 @@ async fn catalog_defaults(store: &asale_client_core::store::LocalStore, tool: &s
 pub(crate) async fn config_models(
     store: &asale_client_core::store::LocalStore, tool: &str, selected: Vec<String>,
 ) -> Vec<String> {
+    if matches!(tool, "kimi" | "kimi-desktop") && selected.is_empty() {
+        return catalog_defaults(store, tool).await.unwrap_or_default();
+    }
     if tool != "claude-desktop" || !selected.is_empty() { return selected; }
     let defaults = catalog_defaults(store, tool).await.unwrap_or_default();
     tool_config::CLAUDE_DESKTOP_ROLES.iter().map(|role| {

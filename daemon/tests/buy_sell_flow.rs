@@ -37,6 +37,8 @@ impl Sandbox {
         // `tool_config::hermes_home` consults, so it moves both platforms at
         // once.
         std::env::set_var("HERMES_HOME", dir.join("home").join("hermes"));
+        std::env::set_var("KIMI_SHARE_DIR", dir.join("home").join(".kimi"));
+        std::env::set_var("KIMI_CODE_HOME", dir.join("home").join(".kimi-code"));
         // The login keychain ignores `$HOME`, so the CLI scan must be told to
         // skip it — otherwise a developer's real Claude token would be read
         // into a run that should only see its sandbox.
@@ -380,6 +382,16 @@ async fn buy_switch_rewrites_and_restores_every_tool() {
             std::fs::read_to_string(&path).unwrap() != original,
             "{tool}: config was actually rewritten"
         );
+        if matches!(*tool, "kimi" | "kimi-desktop") {
+            let config = std::fs::read_to_string(&path).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+            let default = config["default_model"].as_str().unwrap();
+            let model = &config["models"][default];
+            let provider = &config["providers"][model["provider"].as_str().unwrap()];
+            assert_eq!(model["model"].as_str(), Some("claude-sonnet-4-5"));
+            let wire = if *tool == "kimi-desktop" { "openai" } else { "openai_legacy" };
+            assert_eq!(provider["type"].as_str(), Some(wire));
+            assert_eq!(provider["base_url"].as_str(), Some(tool_config::proxy_base_for(tool).as_str()));
+        }
 
         // ── off ──
         commands::set_buy_tool(&state, tool.to_string(), false, None).await.expect("buy off");
