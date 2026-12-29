@@ -1439,6 +1439,7 @@
       "modelNotTraded": "本平台不交易 {{model}}。",
       "laneUnverified": "本机的 {{model}} 通道还没通过模型验证，市场暂时不会把请求路由过来。跑一次验证就能开始出售。",
       "priceAboveCap": "{{model}} 当前市价是官方价的 {{ask}}%，高于你设定的上限 {{cap}}%。可以等价格回落，或到「买 Token」页把上限调高。",
+      "priceAboveCapTiers": "{{model}} 在本次请求可用的通道里最低要官方价的 {{ask}}%，高于上限 {{cap}}%。各档当前最低价：开放市场 {{open}}，平台认证 {{certified}}，官方直连 {{official}}。",
       "noSegmentInScope": "这次请求指定的通道类型不在这把 Key 允许买入 {{model}} 的范围内。请放宽 Key 的通道范围，或修改请求。",
       "badSegmentsHeader": "请求头 x-asale-segments 的值「{{value}}」不是有效的通道类型。可用的值是 open、certified、official，多个用逗号分隔。这次请求没有成交。"
     },

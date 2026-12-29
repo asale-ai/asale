@@ -1439,6 +1439,7 @@
       "modelNotTraded": "{{model}} is not traded on this platform.",
       "laneUnverified": "This device's {{model}} lane has not passed model verification yet, so the market will not route to it. Run the verification and it will start selling.",
       "priceAboveCap": "{{model}} is trading at {{ask}}% of list price, above your {{cap}}% ceiling. Wait for the price to come down, or raise the ceiling on the Buy page.",
+      "priceAboveCapTiers": "{{model}} costs {{ask}}% of list price in the channels this request can use, above its {{cap}}% limit. Lowest price now: open market {{open}}, certified {{certified}}, official {{official}}.",
       "noSegmentInScope": "This request asks for a channel type this key is not allowed to buy {{model}} from. Widen the key's channel scope or change the request.",
       "badSegmentsHeader": "The x-asale-segments header value \"{{value}}\" is not a channel type. Use open, certified or official, separated by commas. Nothing was bought."
     },
