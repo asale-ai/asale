@@ -9,8 +9,12 @@ use crate::security::{DeviceIdentity, QuotaVerifier};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -264,7 +268,13 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// flickers out of either.
 const SUPPLY_REFRESH: Duration = Duration::from_secs(60);
 
-/// Force a reconnect after this long with no inbound frame at all.
+/// Force a reconnect after this long with no inbound bytes at all.
+///
+/// Bytes, not frames: a request with images in it is one frame of 20 MB and
+/// more, and nothing else on the socket can arrive until it has. Judged by
+/// frames, a link that needed 90 seconds for one was dropped at exactly the
+/// point it was busiest, along with every other call in flight — and again on
+/// reconnect, when the next such request came (2026-12-29).
 ///
 /// The gateway pings every 15s and acks every heartbeat, so silence this long
 /// means the link is gone. Waiting for the socket to report it can take many
@@ -272,6 +282,54 @@ const SUPPLY_REFRESH: Duration = Duration::from_secs(60);
 /// time this client believes it is online and selling, while the gateway has
 /// long since expired its supply.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The gateway socket, noting when bytes last arrived on it.
+struct Watched<S> {
+    inner: S,
+    last_read: LastRead,
+}
+
+type LastRead = Arc<std::sync::Mutex<tokio::time::Instant>>;
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            *self.last_read.lock().unwrap() = tokio::time::Instant::now();
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// `connect_async_with_config`, over a socket whose reads can be watched.
+async fn connect_watched(
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+    config: tokio_tungstenite::tungstenite::protocol::WebSocketConfig,
+) -> Result<
+    (tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<Watched<TcpStream>>>, LastRead),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let uri = req.uri();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let inner = TcpStream::connect(format!("{}:{port}", uri.host().unwrap_or_default())).await?;
+    let last_read = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+    let socket = Watched { inner, last_read: last_read.clone() };
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, socket, Some(config), None).await?;
+    Ok((ws, last_read))
+}
 
 /// How long a session asked to move waits for its in-flight calls before it
 /// leaves anyway. At least the gateway's relay idle timeout (300s): a long
@@ -520,8 +578,8 @@ async fn run_session(
         max_frame_size: Some(protocol::MAX_FRAME_BYTES),
         ..Default::default()
     };
-    let ws = match tokio_tungstenite::connect_async_with_config(req, Some(ws_config), false).await {
-        Ok((ws, _)) => ws,
+    let (ws, last_read) = match connect_watched(req, ws_config).await {
+        Ok(connected) => connected,
         Err(e) => {
             // 426 is the platform saying this build is too old to sell. It is
             // not a transport failure and reconnecting will never fix it, so it
@@ -663,12 +721,14 @@ async fn run_session(
             msg = tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()) => {
                 let msg = match msg {
                     Ok(m) => m,
+                    // No complete frame, but one is on its way.
+                    Err(_) if last_read.lock().unwrap().elapsed() < IDLE_TIMEOUT => continue,
                     Err(_) => {
                         // Nothing inbound for a full timeout: the socket is
                         // alive only as far as this end can tell. Drop it and
                         // reconnect rather than sit here believing we are
                         // still on the market.
-                        tracing::warn!("no frames from the gateway for {IDLE_TIMEOUT:?}; reconnecting");
+                        tracing::warn!("nothing from the gateway for {IDLE_TIMEOUT:?}; reconnecting");
                         outcome = SessionOutcome::Closed { was_online };
                         break;
                     }
@@ -1041,6 +1101,31 @@ mod tests {
             }
         }
         assert!(seen_cap, "backoff should climb toward the cap");
+    }
+
+    /// A frame still arriving counts as life; silence does not.
+    #[tokio::test(start_paused = true)]
+    async fn part_of_a_frame_keeps_the_session_alive() {
+        use tokio::io::AsyncWriteExt;
+        let (mut gateway, inner) = tokio::io::duplex(1024);
+        let last_read: LastRead = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let socket = Watched { inner, last_read: last_read.clone() };
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            socket,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        // A 1000-byte text frame, of which ten bytes come every 20 seconds.
+        gateway.write_all(&[0x81, 126, 0x03, 0xe8]).await.unwrap();
+        for _ in 0..10 {
+            assert!(tokio::time::timeout(Duration::from_secs(20), ws.next()).await.is_err(), "no whole frame yet");
+            gateway.write_all(&[b'a'; 10]).await.unwrap();
+        }
+        assert!(tokio::time::timeout(IDLE_TIMEOUT / 2, ws.next()).await.is_err());
+        assert!(last_read.lock().unwrap().elapsed() < IDLE_TIMEOUT, "200 seconds in, still alive");
+        assert!(tokio::time::timeout(IDLE_TIMEOUT, ws.next()).await.is_err());
+        assert!(last_read.lock().unwrap().elapsed() >= IDLE_TIMEOUT, "and dead once it stops");
     }
 
     /// Serve one plaintext `GET /v1/ws/challenge` on `listener`, then hand the
