@@ -3095,21 +3095,35 @@ export function Publish() {
         <Err>{importErr}</Err>
         {disclosure && createPortal(
           <div className="modal-backdrop" onKeyDown={(e) => { if (e.key === "Escape" && !accepting) setDisclosure(null); }}>
-            <div className="modal" role="dialog" aria-modal="true" aria-labelledby="sell-notice">
-              <div className="modal-head"><h3 id="sell-notice">{t("settings.sellTitle")}</h3></div>
-              <p className="text-sm">{t("settings.sellNotice")}</p>
-              <button className="btn ghost sm" onClick={() => void openExternal("https://asale.ai/zh/announcements")}>{t("settings.sellDetails")}</button>
-              <div className="btn-row">
-                <button className="btn ghost" autoFocus disabled={accepting} onClick={() => setDisclosure(null)}>{t("common.cancel")}</button>
-                <button className="btn" disabled={accepting} onClick={async () => {
-                  setAccepting(true);
-                  try {
-                    await invoke("accept_seller_component");
-                    setDisclosure(null);
-                    await setSell(disclosure.account, true, disclosure.terms);
-                  } catch (e) { setDisclosure(null); setAcctErr(errText(e)); }
-                  finally { setAccepting(false); }
-                }}>{t("settings.sellAccept")}</button>
+            <div className="modal sell-notice" role="dialog" aria-modal="true" aria-labelledby="sell-notice" aria-describedby="sell-notice-body">
+              <div className="modal-head">
+                <h3 id="sell-notice">{t("settings.sellTitle")}</h3>
+                <button type="button" className="modal-x" aria-label={t("common.close")} disabled={accepting} onClick={() => setDisclosure(null)}>
+                  <IconX />
+                </button>
+              </div>
+              <div className="sell-notice-body" id="sell-notice-body">
+                <p>{t("settings.sellNotice")}</p>
+                <p className="muted">{t("settings.sellUpdateNotice")}</p>
+              </div>
+              <div className="modal-foot">
+                <button type="button" className="btn subtle sm" onClick={() => void openExternal("https://asale.ai/zh/announcements")}>
+                  {t("settings.sellDetails")} <IconExternal />
+                </button>
+                <div className="btn-row">
+                  <button type="button" className="btn ghost" autoFocus disabled={accepting} onClick={() => setDisclosure(null)}>
+                    {t("common.cancel")}
+                  </button>
+                  <button type="button" className="btn" disabled={accepting} onClick={async () => {
+                    setAccepting(true);
+                    try {
+                      await invoke("accept_seller_component");
+                      setDisclosure(null);
+                      await setSell(disclosure.account, true, disclosure.terms);
+                    } catch (e) { setDisclosure(null); setAcctErr(errText(e)); }
+                    finally { setAccepting(false); }
+                  }}>{t("settings.sellAccept")}</button>
+                </div>
               </div>
             </div>
           </div>, document.body)}

@@ -1220,7 +1220,8 @@
     "cloakDisabled": "Disabled",
     "cloakHelp": "Turn off selling on all accounts to stop downloading, loading and running Cloak.",
     "sellTitle": "Enable selling",
-    "sellNotice": "While selling, Asale downloads and runs Cloak, a closed-source module that updates independently. It can process Claude request bodies and certification data. Turning off selling on all accounts stops Cloak. Official builds also install signed app updates automatically while selling by default. You can change this in Settings.",
+    "sellNotice": "When you enable selling, Asale downloads and runs Cloak, a closed-source transaction security module. Cloak stops when you turn off selling for all accounts.",
+    "sellUpdateNotice": "While selling, official builds install app updates automatically by default. You can change this in Settings.",
     "sellAccept": "Accept and enable selling",
     "sellDetails": "Read the announcement"
   },

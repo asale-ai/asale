@@ -2400,6 +2400,18 @@ table.tbl .td-note { font-size: var(--fs-micro); color: var(--fg-3); font-weight
 .modal-spacer { flex: 1; }
 .modal-count { font-size: var(--fs-meta); color: var(--fg-2); }
 
+/* First-time selling disclosure. Keep the decision buttons together when the
+   announcement link and the actions no longer fit on the same line. */
+.modal.sell-notice { width: min(520px, 100%); }
+.sell-notice .modal-head { padding-bottom: var(--s10); }
+.sell-notice-body { padding: 0 var(--s20) var(--s20); overflow-y: auto; }
+.sell-notice-body p { margin: 0; line-height: 1.7; text-wrap: balance; }
+.sell-notice-body p + p { margin-top: var(--s8); font-size: var(--fs-sub); }
+.sell-notice .modal-foot > .btn { margin-inline-start: calc(-1 * var(--s12)); }
+.sell-notice .btn-row { margin-inline-start: auto; }
+.sell-notice .btn-row .btn { flex: 1 1 auto; }
+.sell-notice .btn { max-width: 100%; white-space: normal; }
+
 /* ── Forced-upgrade gate ─────────────────────────────────────────────────
    Above every other overlay, because it is the one that means the app cannot
    be used: a wallet sheet or a model picker left open underneath must not be
