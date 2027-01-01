@@ -741,6 +741,9 @@ async fn rpc(
             let p: SelfCheckFixArgs = args(&a)?;
             crate::selfcheck::fix(st, &p.id).await?
         },
+        "update_policy" => crate::update_policy::policy(st).await?,
+        "set_update_mode" => crate::update_policy::save(st, a["mode"].as_str().unwrap_or("")).await?,
+        "accept_seller_component" => crate::update_policy::consent(st).await?,
         "get_setting" => {
             let p: GetSettingArgs = args(&a)?;
             commands::get_setting(st, p.key).await.map(|v| v.map_or(Value::Null, Value::String))?

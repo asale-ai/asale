@@ -33,6 +33,7 @@ pub mod usage_scan;
 pub mod version_gate;
 
 pub mod auto_update;
+pub mod update_policy;
 
 use state::AppState;
 use std::net::SocketAddr;
@@ -167,6 +168,7 @@ pub fn load_or_create_token() -> anyhow::Result<String> {
 /// RPC/UI HTTP server. Returns once the HTTP listener is bound.
 pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     let app_state = Arc::new(AppState::new().await?);
+    update_policy::migrate(&app_state).await?;
     let token = load_or_create_token()?;
 
     // Say up front how provider traffic leaves this machine. A GUI launch
@@ -251,11 +253,7 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
     }
     publisher::rebuild_pool(&app_state.store, &app_state.pool).await;
 
-    // The Claude Code fingerprint is a signed module, not code in this repo:
-    // load the best one on disk before the publisher declares anything (Claude
-    // subscription lanes are only offered with one), then keep it current.
-    asale_client_core::cloak::init(std::path::Path::new(&state::data_dir()));
-    asale_client_core::cloak::spawn_refresh_loop();
+    commands::sync_seller_module(&app_state).await;
 
     // Is this build still allowed to trade at all? Asked on its own slow clock
     // rather than waited for here — the answer gates a dialog, not the daemon,
@@ -382,7 +380,7 @@ pub async fn start(bind: SocketAddr) -> anyhow::Result<StartedDaemon> {
                 // account there that can never earn. Costs a local read on a
                 // device with no custom endpoint, which is nearly all of them.
                 commands::enforce_provider_policy(&st).await;
-                if !commands::publish_wanted(&st).await {
+                if !commands::sync_seller_module(&st).await {
                     continue;
                 }
                 // Idempotent while a live session exists.

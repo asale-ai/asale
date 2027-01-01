@@ -274,6 +274,12 @@ pub async fn get_setting(state: &AppState, key: String) -> R<Option<String>> {
 }
 
 pub async fn set_setting(state: &AppState, key: String, value: String) -> R<()> {
+    if crate::update_policy::reserved(&key) {
+        if key == "auto_update" && value == "0" {
+            return crate::update_policy::save(state, "off").await.map(|_| ());
+        }
+        return Err("Use the update and security settings".into());
+    }
     state.store.set_setting(&key, &value).await.map_err(err)
 }
 

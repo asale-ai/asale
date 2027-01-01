@@ -46,6 +46,7 @@ pub struct AppState {
     pub asale_key: Arc<RwLock<Option<String>>>,
     /// The running publisher session (WS relay client), if publishing.
     pub publisher: Arc<RwLock<Option<PublisherHandle>>>,
+    pub(crate) seller_module: tokio::sync::Mutex<asale_client_core::cloak::SellerModule>,
     /// Serializes publisher start/stop with device identity changes.
     pub(crate) publisher_lifecycle: tokio::sync::Mutex<()>,
     /// Request immediate reconciliation of the persisted sell switches.
@@ -191,6 +192,7 @@ impl AppState {
             store,
             asale_key: Arc::new(RwLock::new(None)),
             publisher: Arc::new(RwLock::new(None)),
+            seller_module: tokio::sync::Mutex::new(Default::default()),
             publisher_lifecycle: tokio::sync::Mutex::new(()),
             publish_wakeup: tokio::sync::Notify::new(),
             client_identity_sync: tokio::sync::Mutex::new(()),

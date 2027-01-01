@@ -28,12 +28,6 @@ use std::process::ExitCode;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Where `asale update` re-runs the installer from. Overridable so a mirror or
-/// a staging site can be pointed at without a rebuild.
-fn install_base() -> String {
-    std::env::var("ASALE_DL_BASE").unwrap_or_else(|_| "https://asale.ai/dl".into())
-}
-
 pub fn main(args: Vec<String>) -> ExitCode {
     match run(&args) {
         Ok(code) => ExitCode::from(code),
@@ -89,6 +83,7 @@ fn run(args: &[String]) -> Result<u8> {
             cmd_autostart(&with_action)
         }
         "autoupdate" => auto_update::configure(&rest),
+        "cloak" => auto_update::component(&rest),
         "update" | "upgrade" => cmd_update(),
         "uninstall" => cmd_uninstall(&rest),
         other => {
@@ -662,27 +657,9 @@ fn cmd_autostart(args: &[&str]) -> Result<u8> {
 }
 
 fn cmd_update() -> Result<u8> {
-    let base = install_base();
-    // The installer is the single place that knows how to place files on each
-    // platform, so updating re-runs it rather than reimplementing half of it.
-    if cfg!(windows) {
-        let cmd = format!("irm {base}/install.ps1 | iex");
-        println!("Running the online installer…\n  {cmd}");
-        let st = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
-            .status()?;
-        return Ok(if st.success() { 0 } else { 1 });
-    }
-    let fetch = if paths::which("curl").is_some() {
-        format!("curl -fsSL {base}/install.sh")
-    } else if paths::which("wget").is_some() {
-        format!("wget -qO- {base}/install.sh")
-    } else {
-        bail!("neither curl nor wget is available; download {base}/install.sh and run it yourself");
-    };
-    println!("Running the online installer…\n  {fetch} | sh");
-    let st = std::process::Command::new("sh").arg("-c").arg(format!("{fetch} | sh")).status()?;
-    Ok(if st.success() { 0 } else { 1 })
+    let daemon = paths::find_asaled().ok_or_else(||anyhow::anyhow!("Install the matching daemon first"))?;
+    let result = std::process::Command::new(daemon).args(["--manual-update", "--bind", &service::resolve_bind(None)]).status()?;
+    Ok(if result.success() { 0 } else { 1 })
 }
 
 fn cmd_uninstall(args: &[&str]) -> Result<u8> {
@@ -808,10 +785,14 @@ SYSTEM
   autostart enable     Start the service when the machine boots
   autostart disable    Undo that
   autostart status     What is registered right now
-  autoupdate enable    Authorize unattended system updates once
-  autoupdate disable   Disable the system update task
-  autoupdate status    Inspect the system update task
-  update               Re-run the online installer to get the latest version
+  autoupdate enable    Enable automatic signed updates (--system to register a privileged job)
+  autoupdate disable   Disable background checks and installation
+  autoupdate notify    Only check for updates
+  autoupdate default   Restore buyer/seller defaults
+  autoupdate status    Show effective mode and system job status
+  cloak status         Show the seller module status, version and SHA-256
+  cloak accept         Acknowledge the seller disclosure (--yes for non-interactive use)
+  update               Ask the matching daemon to install a signed update
   uninstall [--purge]  Remove the service (--purge also deletes your data)
 
 OPTIONS

@@ -4,7 +4,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { apiBase, daemonToken, invoke, realTauri, type BuildIdentity } from "../lib";
 import { openExternal, shell } from "../shell";
-import { checkForUpdate, loadUpdatePreferences, setAutoUpdate, useInstaller, useUpdateState } from "../lib/updates";
+import { checkForUpdate, loadUpdatePreferences, setUpdateMode, useInstaller, useUpdateState } from "../lib/updates";
 import { UpdateDialog } from "../components/UpdateDialog";
 import { Card, CopyChip, Err, Ok, PageHead, FactGrid } from "../ui";
 import { IconPower, IconDownload, IconRefresh, IconCheck, IconServer, IconGlobe, IconInfo, IconExternal, IconAlert } from "../icons";
@@ -82,14 +82,49 @@ export function Settings() {
   // Shared with the sidebar marker and with the ten-minute background check, so
   // opening this page shows what the loop already found instead of asking again
   // — and a download started here survives leaving the page.
-  const { phase, available, latest, page, autoUpdate, error: updateErr } = useUpdateState();
+  const { phase, available, latest, page, policy, error: updateErr } = useUpdateState();
 
   // How an update is applied — the same two-step the upgrade banner uses.
   const installer = useInstaller();
   const [updateOpen, setUpdateOpen] = useState(false);
 
+  const [policyError, setPolicyError] = useState("");
   useEffect(() => {
-    void loadUpdatePreferences().catch(() => {});
+    const read = () => void loadUpdatePreferences().catch((e) => setPolicyError(errText(e)));
+    read();
+    const timer = window.setInterval(read, 10000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const updateControls = <>
+    {policy && <>
+      <label className="switch-row">
+        <span className="switch-label">{t("settings.modeLabel")}</span>
+        <select className="input" style={{ width: "auto" }} value={policy.preference}
+          disabled={installer.running || policy.restricted}
+          onChange={(event) => {
+            setPolicyError("");
+            void setUpdateMode(event.target.value).catch((e) => setPolicyError(errText(e)));
+          }}>
+          <option value="default">{t("settings.modeDefault")} · {t("settings.mode_" + policy.default_mode)}</option>
+          <option value="off">{t("settings.mode_off")}</option>
+          <option value="notify">{t("settings.mode_notify")}</option>
+          {policy.official && <option value="auto">{t("settings.mode_auto")}</option>}
+        </select>
+      </label>
+      <div className="hint">{policy.restricted ? "ASALE_AUTO_UPDATE · " + t("settings.mode_" + policy.mode) :
+        t(policy.official ? "settings.modeHelp" : "settings.modeSource")}</div>
+      <div className="switch-row">
+        <span className="switch-label">{t("settings.cloakLabel")}</span>
+        <span>{policy.cloak.loaded ? "v" + policy.cloak.version + " · " + t("settings.cloakVerified") :
+          t(policy.cloak.disabled ? "settings.cloakDisabled" : policy.selling ? "settings.cloakUnavailable" : "settings.cloakOff")}</span>
+      </div>
+      {policy.cloak.sha256 && <div className="hint" style={{ overflowWrap: "anywhere" }}>SHA-256 · <code>{policy.cloak.sha256}</code></div>}
+      <div className="hint">{t("settings.cloakHelp")}</div>
+    </>}
+    {policyError && <Err>{policyError}</Err>}
+  </>;
+
+  useEffect(() => {
     // Daemon self-description — real data in every mode (shell or browser).
     invoke<DaemonInfo>("daemon_info")
       .then((d) => { setDaemon(d); if (!realTauri) setVersion(d.version); setDaemonErr(""); })
@@ -454,14 +489,7 @@ export function Settings() {
             desc={t("settings.updateDesc", { version: version || "…" })}
             right={available ? <span className="dot warn pulse" /> : null}
           >
-            <div className="switch-row">
-              <span className="switch-label">{t("settings.autoUpdateLabel")}</span>
-              <label className="switch">
-                <input type="checkbox" checked={autoUpdate} disabled={installer.running} onChange={(e) => void setAutoUpdate(e.target.checked).catch(() => {})} />
-                <span className="track" />
-              </label>
-            </div>
-            <div className="hint">{t("settings.autoUpdateDesc")}</div>
+            {updateControls}
             {/* The same check the sidebar marker reads, and the same one the
                 background loop runs every ten minutes — pressing this only
                 brings the next one forward. */}
@@ -522,14 +550,7 @@ export function Settings() {
         </>
       ) : (
         <Card icon={<IconDownload />} title={t("settings.updateTitle")} desc={t("settings.updateDesc", { version: version || "…" })}>
-          <div className="switch-row">
-            <span className="switch-label">{t("settings.autoUpdateLabel")}</span>
-            <label className="switch">
-              <input type="checkbox" checked={autoUpdate} onChange={(e) => void setAutoUpdate(e.target.checked).catch(() => {})} />
-              <span className="track" />
-            </label>
-          </div>
-          <div className="hint">{t("settings.autoUpdateDesc")}</div>
+          {updateControls}
           {installer.error && <Err>{installer.error}</Err>}
         </Card>
       )}

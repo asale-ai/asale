@@ -21,6 +21,8 @@
 
 </div>
 
+> 僅買入時，用戶端預設只檢查更新。啟用賣出後，可能按需載入獨立簽章及更新的閉源元件 Cloak。 [Cloak](docs/update-security.md)
+
 ---
 
 ## 目錄
@@ -206,11 +208,7 @@ ssh user@你的伺服器 'asale url'
 > **透明聲明：** 請求最終由另一位使用者的用戶端代發給上游，正文在那一刻對該用戶端可見。
 > 我們不做、也無法做端對端加密，**請勿傳輸機密資訊**。
 
-用戶端原始碼就在本儲存庫，上面每一條都可以自己核對。唯一的例外是 Claude 訂閱請求所用的 Claude Code
-偽裝：它是一個單獨簽章的 WebAssembly 模組，不開放原始碼；執行在不提供任何匯入的直譯器裡（沒有網路、檔案、
-時鐘），只看得到交給它的那一個請求（[core/src/cloak.rs](core/src/cloak.rs)、[cloak-host](cloak-host)）。
-檢測與計量工具 [llm-verify](https://crates.io/crates/llm-verify)、[token-meter](https://crates.io/crates/token-meter)
-同樣開放原始碼。
+[Cloak · 更新與安全](docs/update-security.md)
 
 ---
 

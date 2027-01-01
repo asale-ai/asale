@@ -79,6 +79,7 @@ fn test_default_catalog() -> serde_json::Value {
         ("google", "gemini-4-pro"), ("google", "gemini-3-pro"),
         ("google", "gemini-4-flash"), ("google", "gemini-4-flash-lite"),
         ("deepseek", "deepseek-v4"), ("deepseek", "deepseek-v3.2"),
+        ("moonshotai", "kimi-k2.5"),
         ("deepseek", "deepseek-r2"), ("deepseek", "deepseek-r1"),
     ];
     serde_json::Value::Array(models.iter().map(|(provider, model)|
@@ -94,6 +95,8 @@ async fn cache_claude_catalog(store: &LocalStore, ids: &serde_json::Value) {
 /// A signed-in state with a cached consumer key, so no server call is needed.
 async fn signed_in_state() -> std::sync::Arc<AppState> {
     let state = AppState::new().await.expect("app state");
+    asale_daemon::update_policy::migrate(&state).await.unwrap();
+    asale_daemon::update_policy::consent(&state).await.unwrap();
     keychain::set("access_token", "test-access-token").unwrap();
     state.store.set_setting("asale_api_key", "sk-asale-test").await.unwrap();
     let catalog = test_default_catalog();
@@ -150,6 +153,7 @@ async fn buying_without_a_manual_selection_uses_each_platforms_latest_families()
         let expected = match *tool {
             "claude" | "claude-desktop" => vec!["claude-sonnet-6-2", "claude-opus-6-10", "claude-haiku-5", "claude-fable-6"],
             "antigravity" => vec!["gemini-4-pro", "gemini-4-flash", "gemini-4-flash-lite"],
+            "kimi" | "kimi-desktop" => vec!["kimi-k2.5"],
             "dsh" => vec!["deepseek-v4", "deepseek-r2"],
             _ => vec!["gpt-6-astra", "gpt-6-sol", "gpt-6-terra", "gpt-6-luna"],
         };
@@ -1595,4 +1599,30 @@ async fn the_declaration_carries_the_cheapest_floor_of_the_serving_accounts() {
         opus["ask_ratio"], 40,
         "a buyer meeting the cheaper floor gets served by that account, so that is the ask"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn first_sale_requires_consent_and_buyer_migration_is_safe() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let _sb = Sandbox::new("buyer-safety");
+    let state = AppState::new().await.unwrap();
+    use asale_daemon::update_policy::{policy, migrate, save, consented, consent};
+    state.store.set_setting("auto_update", "1").await.unwrap();
+    migrate(&state).await.unwrap();
+    let buyer = policy(&state).await.unwrap();
+    assert_eq!(buyer["mode"], "notify");
+    assert_eq!(buyer["cloak"]["loaded"], false);
+    assert_eq!(state.store.get_setting("auto_update").await.unwrap().as_deref(), Some("0"));
+    assert!(!consented(&state).await);
+    state.store.upsert_tool("codex", "test", "test-ref", &["test"], "oauth").await.unwrap();
+    keychain::set("access_token", "test-access-token").unwrap();
+    let error = commands::set_account_sell(&state,"codex".into(),"test".into(),true,None,None,None,None,None,None).await.unwrap_err();
+    assert!(error.message.contains("disclosure"));
+    assert!(!commands::publish_wanted(&state).await);
+    consent(&state).await.unwrap();
+    assert!(consented(&state).await);
+    save(&state,"off").await.unwrap();
+    migrate(&state).await.unwrap();
+    assert_eq!(policy(&state).await.unwrap()["mode"],"off");
+    assert!(save(&state,"invalid").await.is_err());
 }

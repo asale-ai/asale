@@ -15,8 +15,7 @@ curl -fsSL https://asale.ai/dl/install.sh | sh
 irm https://asale.ai/dl/install.ps1 | iex
 ```
 
-同一条命令再跑一遍就是升级：先停服务、换掉二进制、原来在跑的话再起回来。
-`asale update` 做的是同一件事，只是不用记网址。
+已有安装可启动服务后运行 `asale update`，由本机服务校验签名并更新。
 
 ---
 
@@ -65,7 +64,7 @@ asale autostart enable
 | `asale expose on\|off\|status` | 谁能访问这个服务——立刻生效，且重启后仍然保持 |
 | `asale desktop` | 启动桌面应用（如果装了） |
 | `asale autostart enable\|disable\|status` | 把服务注册为开机启动 |
-| `asale update` | 重新跑一遍在线安装脚本 |
+| `asale update` | 验证签名并手动安装更新 |
 | `asale uninstall [--purge --yes]` | 卸载服务；加 `--purge` 连数据一起删 |
 | `asale help [命令]` | 全部帮助，或某个专题（`asale help web` 是无桌面模式指南） |
 
@@ -97,7 +96,8 @@ asale autostart enable
 | `ASALE_BIND` | 默认监听地址 |
 | `ASALE_DATA_DIR` | 数据目录（默认 `~/.asale`） |
 | `ASALED_BIN` | `asaled` 的路径（不在 `asale` 旁边也不在 `PATH` 上时） |
-| `ASALE_DL_BASE` | `asale update` 去哪里取安装脚本 |
+| `ASALE_AUTO_UPDATE=off` | 启动前关闭主程序后台更新 |
+| `ASALE_CLOAK=off` | 禁用卖出组件 |
 
 ---
 
@@ -225,3 +225,5 @@ cp .env.package.example .env.package
 产出 `asale-cli-<版本>-<平台>.tar.gz`，里面是 `asale` 和 `asaled`。两个都不链接
 webkit / GTK，所以在完全没有图形库的机器上也能编、也能跑。
 详见[开发文档 · 打包](DEVELOPMENT.zh-CN.md#打包)。
+
+[Update controls and Cloak](update-security.md)

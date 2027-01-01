@@ -579,6 +579,12 @@ pub async fn set_account_sell(
         .iter()
         .find(|t| t.provider == provider && t.account_id == account_id)
         .ok_or("unknown account")?;
+    if enabled && !existing.sell_enabled && !crate::update_policy::consented(state).await {
+        return Err("Review the seller component disclosure before enabling sales".into());
+    }
+    if enabled && asale_client_core::cloak::prohibited() && asale_protocol::ids::is_claude_family(&provider) {
+        return Err("Cloak is disabled by ASALE_CLOAK=off".into());
+    }
     if enabled && crate::claude_refresh::on_hold(&state.store, existing).await.map_err(err)? {
         return Err(cmd_err!("publish.claudeHoldHint", "Claude account restricted, review your account with Anthropic"));
     }

@@ -14,12 +14,7 @@ use tauri::AppHandle;
 #[cfg(target_os="linux")]
 use tauri::Manager;
 
-const INSTALL_SH: &str = "https://asale.ai/dl/install.sh";
-const INSTALL_PS1: &str = "https://asale.ai/dl/install.ps1";
-/// What the installers read to decide whether they have anything to do. Asking
-/// the same file means the app and the installer can never disagree about which
-/// release is current — and it is a plain document on asale.ai, so the check
-/// works on a machine the signed update feed has never been set up for.
+use asale_client_core::release::{self, Asset};
 const MANIFEST: &str = "https://asale.ai/dl/manifest.json";
 
 /// The published release, as much of it as anyone here needs.
@@ -28,26 +23,6 @@ pub struct Release {
     pub version: String,
     /// The release page, for "what changed?".
     pub page: String,
-}
-
-/// One downloadable file in a release.
-#[derive(Debug, Clone, serde::Deserialize)]
-struct Asset {
-    id: String,
-    name: String,
-    url: String,
-    /// The other address for the same bytes. The manifest hands both over
-    /// already sorted for whoever is asking, so this is simply "the one to try
-    /// second" rather than a named host.
-    #[serde(default)]
-    mirror: String,
-    /// Bytes, per the manifest. `0` when it does not say.
-    #[serde(default)]
-    size: u64,
-    /// Hex SHA-256 of the file, per the manifest. Empty when it does not say —
-    /// then the size is all there is to go on, and that is logged (S6).
-    #[serde(default)]
-    sha256: String,
 }
 
 /// Hex SHA-256 of a file on disk.
@@ -59,16 +34,11 @@ fn file_sha256(path: &std::path::Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// S6: the file at `dest` is what the manifest says it is — or it is deleted.
-///
-/// The installer runs whatever sits in this cache as root, and the cache is
-/// writable by every process of this user; the byte count alone is what a
-/// same-length swap defeats. A manifest with no hash is let through with a
-/// warning while the feed catches up.
+/// Require the exact bytes authorised by the signed release.
 fn verify_asset(asset: &Asset, dest: &std::path::Path) -> Result<(), String> {
-    if asset.sha256.is_empty() {
-        tracing::warn!("manifest carries no sha256 for {}; installing on size alone", asset.name);
-        return Ok(());
+    let meta = std::fs::symlink_metadata(dest).map_err(|e|e.to_string())?;
+    if !meta.is_file() || asset.size == 0 || meta.len() != asset.size || asset.sha256.len()!=64 {
+        return Err(format!("Invalid update file {}", asset.name));
     }
     let got = file_sha256(dest)?;
     if !got.eq_ignore_ascii_case(asset.sha256.trim()) {
@@ -120,23 +90,23 @@ pub async fn latest_release() -> Result<Release, String> {
     }
     Ok(Release {
         version,
-        page: body.get("page").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        page: "https://github.com/asale-ai/asale/releases".into(),
     })
 }
 
-/// The assets in the manifest, or an empty list when it does not carry any.
-async fn assets() -> Result<(String, Vec<Asset>), String> {
-    let resp = asale_client_core::http::plain()
-        .get(MANIFEST)
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| format!("could not reach {MANIFEST}: {e}"))?;
-    let body: serde_json::Value = resp.json().await.map_err(|e| format!("{MANIFEST} is not JSON: {e}"))?;
-    let version = body.get("version").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
-    let builds = body.get("builds").cloned().unwrap_or_default();
-    let builds: Vec<Asset> = serde_json::from_value(builds).unwrap_or_default();
-    Ok((version, builds))
+/// A cached file must still match the signed manifest at install time. Only
+/// these exact paths are passed on to the helper, never a directory listing.
+fn verified_files(cache: &std::path::Path) -> Result<Vec<PathBuf>,String> {
+    let version = cache.file_name().and_then(|n|n.to_str()).ok_or("invalid update directory")?;
+    if version != env!("CARGO_PKG_VERSION") && !newer(version,env!("CARGO_PKG_VERSION")) { return Err("Update is not newer".into()); }
+    let bytes=std::fs::read(cache.join(release::ENVELOPE)).map_err(|e|e.to_string())?;
+    let manifest=release::verify(&bytes,version).map_err(|e|e.to_string())?;
+    wanted_ids().iter().map(|id| {
+        let asset=manifest.builds.iter().find(|a|a.id==*id).ok_or("Missing signed platform asset")?;
+        let path=cache.join(&asset.name);
+        verify_asset(asset,&path)?;
+        Ok(path)
+    }).collect()
 }
 
 /// Which of them this machine needs, in the order they should be fetched.
@@ -199,16 +169,17 @@ static DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 /// [`download`] for a caller that already holds [`DOWNLOAD_LOCK`].
 async fn download_locked(app: &AppHandle) -> Result<PathBuf, String> {
     use tauri::Emitter;
-    let (version, assets) = assets().await?;
-    for id in wanted_ids() {
-        let asset = assets.iter().find(|a| a.id == id).ok_or_else(|| format!("release is missing {id}"))?;
-        if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(format!("release asset {id} is missing a valid SHA-256")); }
-    }
+    let version=latest_release().await?.version;
+    if version != env!("CARGO_PKG_VERSION") && !newer(&version,env!("CARGO_PKG_VERSION")) { return Err("Update is not newer".into()); }
+    let (manifest,envelope)=release::signed_release(&version).await.map_err(|e|e.to_string())?;
+    let assets=manifest.builds;
     let app = app.clone();
-    fetch_release(&version, &assets, move |p| {
+    let directory = fetch_release(&version, &assets, move |p| {
         let _ = app.emit(PROGRESS_EVENT, p);
     })
-    .await
+    .await?;
+    std::fs::write(directory.join(release::ENVELOPE),envelope).map_err(|e|e.to_string())?;
+    Ok(directory)
 }
 
 /// The download itself, with reporting left to the caller.
@@ -385,17 +356,7 @@ fn ready_cache() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// The command this would run, for the Settings page to show before it is run.
-/// Nobody should have to take "an installer" on trust — and it is built from
-/// the same two constants the helper is, so what is shown cannot drift from
-/// what happens.
-pub fn install_command() -> String {
-    if cfg!(windows) {
-        format!("irm {INSTALL_PS1} | iex")
-    } else {
-        format!("curl -fsSL {INSTALL_SH} | sh")
-    }
-}
+pub fn install_command() -> String { "asale update".into() }
 
 /// Persist the handover before exiting. An old build reopened by rollback must
 /// not automatically attempt the same release again, even after another launch.
@@ -517,6 +478,14 @@ fn run_with_mode(app: &AppHandle, automatic: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn automatic_allowed(shell: &crate::Shell) -> bool {
+    if !asale_daemon::update_policy::OFFICIAL { return false; }
+    let Ok(response) = asale_client_core::http::plain().post(format!("{}/rpc/update_policy", shell.daemon_base))
+        .header("X-Asale-Token", &shell.token).json(&serde_json::json!({}))
+        .timeout(std::time::Duration::from_secs(5)).send().await else { return false; };
+    response.status().is_success() && response.json::<serde_json::Value>().await.is_ok_and(|v| v["mode"]=="auto" && v["official"]==true)
+}
+
 /// Native timer keeps checking even when the webview is hidden in the tray.
 pub fn watch(app: AppHandle, shell: std::sync::Arc<crate::Shell>) {
     if cfg!(debug_assertions) { return; }
@@ -530,13 +499,7 @@ pub fn watch(app: AppHandle, shell: std::sync::Arc<crate::Shell>) {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         loop {
             let http = asale_client_core::http::plain();
-            let preference = http.post(format!("{}/rpc/get_setting", shell.daemon_base))
-                .header("X-Asale-Token", &shell.token)
-                .json(&serde_json::json!({"key":"auto_update"})).send().await;
-            // An unreadable preference is not authorization to restart.
-            if let Ok(response) = preference {
-                if let Ok(value) = response.json::<serde_json::Value>().await {
-                    if value.is_null() || value.as_str().is_some_and(|v| v != "0") {
+            if automatic_allowed(&shell).await {
                         if let Ok(release) = latest_release().await {
                             if newer(&release.version, env!("CARGO_PKG_VERSION")) && automatic_attempt_allowed(&release.version).unwrap_or(false) {
                                 // Busy means the user pressed update and is
@@ -549,6 +512,7 @@ pub fn watch(app: AppHandle, shell: std::sync::Arc<crate::Shell>) {
                                     continue;
                                 };
                                 let result = match download_locked(&app).await {
+                                    Ok(_) if !automatic_allowed(&shell).await => Ok(()),
                                     Ok(_) => {
                                         let handle = app.clone();
                                         let result = tauri::async_runtime::spawn_blocking(move || run_with_mode(&handle, true)).await
@@ -568,8 +532,6 @@ pub fn watch(app: AppHandle, shell: std::sync::Arc<crate::Shell>) {
                                     .json(&serde_json::json!({"key":"auto_update_error","value":error})).send().await;
                             }
                         }
-                    }
-                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         }
@@ -622,8 +584,7 @@ fn prepare_safe_helper(automatic: bool) -> Result<PreparedUpdate, String> {
     let staged = if needs_authorization { work_dir().join(format!(".asale-update-{attempt}")) }
         else { parent.join(format!(".asale-update-{attempt}")) };
     std::fs::create_dir(&staged).map_err(|e| e.to_string())?;
-    let files: Vec<PathBuf> = std::fs::read_dir(cache).map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let files = verified_files(&cache)?;
     let prepared = staged.join(target.file_name().ok_or("invalid application name")?);
     #[cfg(target_os = "macos")]
     {
@@ -759,7 +720,7 @@ fn prepare_windows_helper() -> Result<PathBuf, String> {
     let expected_version = cache.file_name().and_then(|n|n.to_str()).ok_or("invalid release version")?.to_string();
     let embedded = crate::EMBEDDED_DAEMON.load(std::sync::atomic::Ordering::SeqCst);
     let port = asale_daemon::bound_addr().map(|a|a.port()).unwrap_or(9700);
-    let files: Vec<PathBuf> = std::fs::read_dir(cache).map_err(|e|e.to_string())?.filter_map(|e|e.ok().map(|e|e.path())).collect();
+    let files = verified_files(&cache)?;
     let app = files.iter().find(|p|p.file_name().is_some_and(|n|n.to_string_lossy().ends_with("-portable.exe"))).ok_or("Release is missing its silent Windows update executable")?;
     let prepared = stage.join("Asale.exe");
     std::fs::copy(app, &prepared).map_err(|e|e.to_string())?;
@@ -1079,7 +1040,7 @@ mod tests {
     use super::*;
 
     /// S6: a cached file that does not hash to what the manifest says is
-    /// deleted, not installed; a manifest with no hash is waved through.
+    /// deleted. Missing digests also stop installation.
     #[test]
     fn a_download_that_does_not_match_the_manifest_hash_is_removed() {
         let dir = std::env::temp_dir().join(format!("asale-updater-sha-{}", std::process::id()));
@@ -1104,7 +1065,7 @@ mod tests {
 
         std::fs::write(&dest, b"hello").unwrap();
         asset.sha256.clear();
-        assert!(verify_asset(&asset, &dest).is_ok(), "no hash in the manifest: warned through");
+        assert!(verify_asset(&asset, &dest).is_err(), "no hash in the manifest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1139,7 +1100,7 @@ mod tests {
                 url: "http://127.0.0.1:1/cli.tar.gz".into(),
                 mirror: format!("{base}/cli.tar.gz"),
                 size: 8,
-                sha256: String::new(),
+                sha256: "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc".into(),
             },
             Asset {
                 id: app.into(),
@@ -1147,7 +1108,7 @@ mod tests {
                 url: format!("{base}/app.bin"),
                 mirror: String::new(),
                 size: 16,
-                sha256: String::new(),
+                sha256: "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb".into(),
             },
         ];
 

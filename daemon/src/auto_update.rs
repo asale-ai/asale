@@ -15,20 +15,9 @@ use std::{
 const MANIFEST: &str = "https://asale.ai/dl/manifest.json";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use asale_client_core::release::{self, Asset};
 #[derive(Deserialize)]
-struct Manifest {
-    version: String,
-    builds: Vec<Asset>,
-}
-#[derive(Deserialize)]
-struct Asset {
-    id: String,
-    name: String,
-    url: String,
-    #[serde(default)]
-    mirror: String,
-    sha256: String,
-}
+struct Discovery { version: String }
 
 pub fn newer(latest: &str, current: &str) -> bool {
     fn parse(v: &str) -> Option<(Vec<u64>, bool)> {
@@ -60,16 +49,21 @@ pub fn watch(state: Arc<AppState>, bind: std::net::SocketAddr) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
-            match state.store.get_setting("auto_update").await {
-                Ok(value) if value.as_deref() != Some("0") => {
-                    let result = update_once(bind, false).await;
+            if let Ok(policy) = crate::update_policy::policy(&state).await {
+                if policy["mode"] == "auto" {
+                    let result = update_once(bind, false, false).await;
                     let error = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
-                    if !error.is_empty() {
-                        tracing::warn!("automatic update deferred: {error}");
-                    }
+                    if !error.is_empty() { tracing::warn!("automatic update deferred: {error}"); }
                     let _ = state.store.set_setting("auto_update_error", &error).await;
+                } else if policy["mode"] == "notify" {
+                    if let Ok(response) = asale_client_core::http::plain().get(MANIFEST).timeout(Duration::from_secs(20)).send().await {
+                        if let Ok(latest) = response.json::<Discovery>().await {
+                            if newer(&latest.version, env!("CARGO_PKG_VERSION")) {
+                                let _ = state.store.set_setting("update_available", &latest.version).await;
+                            }
+                        }
+                    }
                 }
-                _ => {}
             }
             tokio::time::sleep(Duration::from_secs(600)).await;
         }
@@ -99,6 +93,7 @@ async fn download(http: &reqwest::Client, asset: &Asset, directory: &Path) -> Re
                 .error_for_status()?
                 .bytes()
                 .await?;
+            anyhow::ensure!(bytes.len() as u64 == asset.size, "asset size mismatch");
             let hash = format!("{:x}", Sha256::digest(&bytes));
             anyhow::ensure!(
                 hash.eq_ignore_ascii_case(&asset.sha256),
@@ -158,24 +153,19 @@ fn pick_cli_asset<'a>(builds: &'a [Asset], id: &str, suffix: &str) -> Option<&'a
     matches().find(|a| a.id == id).or_else(|| matches().next())
 }
 
-pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Result<()> {
+async fn authorized(http: &reqwest::Client, local: &str, token: &str) -> Result<bool> {
+    let policy: serde_json::Value = http.post(format!("{local}/rpc/update_policy"))
+        .header("X-Asale-Token", token.trim()).json(&serde_json::json!({}))
+        .timeout(Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
+    Ok(crate::update_policy::OFFICIAL && policy["mode"] == "auto" && policy["official"] == true)
+}
+
+pub async fn update_once(bind: std::net::SocketAddr, system_package: bool, manual: bool) -> Result<()> {
     let http = asale_client_core::http::plain();
     let token = std::fs::read_to_string(PathBuf::from(crate::state::data_dir()).join("daemon.token"))
         .context("could not read daemon.token")?;
     let local = format!("http://127.0.0.1:{}", bind.port());
-    let preference: serde_json::Value = http
-        .post(format!("{local}/rpc/get_setting"))
-        .header("X-Asale-Token", token.trim())
-        .json(&serde_json::json!({"key":"auto_update"}))
-        .send()
-        .await
-        .context("could not reach the local Asale service")?
-        .error_for_status()?
-        .json()
-        .await?;
-    if preference.as_str() == Some("0") {
-        return Ok(());
-    }
+    if !manual && !authorized(&http,&local,&token).await? { return Ok(()); }
     let info: serde_json::Value = http
         .post(format!("{local}/rpc/daemon_info"))
         .header("X-Asale-Token", token.trim())
@@ -189,7 +179,7 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
         .as_u64()
         .and_then(|p| u32::try_from(p).ok())
         .unwrap_or(std::process::id());
-    let manifest: Manifest = http
+    let manifest: Discovery = http
         .get(MANIFEST)
         .send()
         .await?
@@ -204,6 +194,8 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
     ) {
         return Ok(());
     }
+    let (manifest, _) = release::signed_release(&manifest.version).await?;
+    if !manual { anyhow::ensure!(authorized(&http,&local,&token).await?, "Update permission withdrawn"); }
     let executable = std::env::current_exe()?.canonicalize()?;
     let update_prefix = std::env::var_os("ASALE_UPDATE_PREFIX").map(PathBuf::from);
     let prefix = update_prefix.as_deref().unwrap_or(
@@ -237,6 +229,7 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
     )?;
     let result = async {
         let archive = download(&http, asset, &stage).await?;
+        if !manual { anyhow::ensure!(authorized(&http,&local,&token).await?, "Update permission withdrawn"); }
         let unpack = stage.join("new");
         std::fs::create_dir(&unpack)?;
         #[cfg(unix)]
@@ -324,6 +317,7 @@ pub async fn update_once(bind: std::net::SocketAddr, system_package: bool) -> Re
             daemon_pid,
             Path::new(&crate::state::data_dir()),
         )?;
+        if !manual { anyhow::ensure!(authorized(&http,&local,&token).await?, "Update permission withdrawn"); }
         launch_supervisor(&script)?;
         Ok(())
     }
@@ -897,6 +891,7 @@ mod tests {
             url: String::new(),
             mirror: String::new(),
             sha256: String::new(),
+            size: 1,
         }
     }
 

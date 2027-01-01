@@ -21,6 +21,8 @@
 
 </div>
 
+> 購入のみの場合、既定では更新の確認だけを行います。販売を有効にすると、個別に署名・更新される非公開モジュール Cloak を必要に応じて読み込みます。 [Cloak](docs/update-security.md)
+
 ---
 
 ## 目次
@@ -236,13 +238,7 @@ ssh user@サーバー 'asale url'
 > 送信するため、その瞬間の本文はそのクライアントから見えます。エンドツーエンド暗号化は
 > 行っておらず、また行うこともできません。**機密情報は送信しないでください。**
 
-クライアントのソースコードはこのリポジトリにあり、上記のすべてを自分で確認できます。唯一の例外は
-Claude サブスクリプションのリクエストに適用する Claude Code の偽装で、これは別途署名された
-WebAssembly モジュールとして配布され、オープンソースではありません。インポートを一切持たない
-インタプリタ上で動き（ネットワーク・ファイル・時計なし）、渡されたリクエストしか見えません
-（[core/src/cloak.rs](core/src/cloak.rs)、[cloak-host](cloak-host)）。検証と計量のツール
-[llm-verify](https://crates.io/crates/llm-verify) と [token-meter](https://crates.io/crates/token-meter)
-もオープンソースです。
+[Cloak · アップデートと安全性](docs/update-security.md)
 
 ---
 

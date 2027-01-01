@@ -106,6 +106,10 @@ pub fn rpc(addr: SocketAddr, cmd: &str, token: &str, timeout: Duration) -> Optio
 
 /// True when something answers `/healthz` — the same probe the desktop shell
 /// uses before deciding whether to start its own in-process daemon.
+pub fn call(addr: SocketAddr, cmd: &str, token: &str, body: &serde_json::Value) -> std::io::Result<Reply> {
+    request(addr, "POST", &format!("/rpc/{cmd}"), Some(token), Some(&body.to_string()), Duration::from_secs(10))
+}
+
 pub fn healthy(addr: SocketAddr) -> bool {
     health(addr).is_some()
 }

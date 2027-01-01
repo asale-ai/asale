@@ -99,6 +99,14 @@ pub async fn publish_wanted(state: &AppState) -> bool {
     matches!(state.store.list_tools().await, Ok(tools) if tools.iter().any(|t| t.provider != "gemini" && t.sell_enabled))
 }
 
+/// Re-read the switches after locking, including on startup and on removals.
+pub(crate) async fn sync_seller_module(state: &AppState) -> bool {
+    let mut module = state.seller_module.lock().await;
+    let wanted = publish_wanted(state).await;
+    module.reconcile(wanted, std::path::Path::new(&crate::state::data_dir())).await;
+    wanted
+}
+
 /// Everything the always-on status widget shows, in one round trip.
 ///
 /// The widget is global — it polls from every page — so fanning out to four
@@ -194,7 +202,7 @@ pub async fn accounts_changed(state: &AppState) {
     // here, from the one function every account change already goes through,
     // rather than at each individual call site — see `auth_store::resync`.
     auth_store::resync(&state.store).await;
-    let wanted = publish_wanted(state).await;
+    let wanted = sync_seller_module(state).await;
     // Not signed in yet is the ordinary failure here; the startup supervisor
     // retries every minute, so this is a debug line, not a warning.
     if let Err(e) = set_publishing(state, wanted).await {

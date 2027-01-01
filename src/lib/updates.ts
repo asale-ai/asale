@@ -50,7 +50,7 @@ export interface UpdateState {
   error: string;
   /** `Date.now()` of the last completed check; 0 = never checked. */
   checkedAt: number;
-  autoUpdate: boolean;
+  policy: UpdatePolicy | null;
 }
 
 /** How often the background loop asks. */
@@ -66,7 +66,7 @@ const EMPTY: UpdateState = {
   page: "",
   error: "",
   checkedAt: 0,
-  autoUpdate: true,
+  policy: null,
 };
 
 let state: UpdateState = EMPTY;
@@ -138,15 +138,16 @@ export function isNewer(latest: string, current: string): boolean {
  * Safe to call from anywhere at any time: concurrent callers join the check
  * that is already running.
  */
-export function checkForUpdate(): Promise<void> {
+export function checkForUpdate(background = false): Promise<void> {
   if (!realTauri) return Promise.resolve();
   if (inflight) return inflight;
 
   set({ phase: "checking", error: "" });
   inflight = (async () => {
     try {
-      const preference = await invoke<string | null>("get_setting", { key: "auto_update" });
-      set({ autoUpdate: preference !== "0" });
+      const policy = await invoke<UpdatePolicy>("update_policy");
+      set({ policy });
+      if (background && policy.mode === "off") { set({ phase: "idle" }); return; }
       const { getVersion } = await import("@tauri-apps/api/app");
       const [current, release] = await Promise.all([getVersion(), shell.latestRelease()]);
       const latest = release?.version ?? "";
@@ -175,25 +176,36 @@ export function checkForUpdate(): Promise<void> {
   return inflight;
 }
 
-export async function loadUpdatePreferences(): Promise<void> {
-  const [preference, error] = await Promise.all([
-    invoke<string | null>("get_setting", { key: "auto_update" }),
-    invoke<string | null>("get_setting", { key: "auto_update_error" }),
-  ]);
-  set({ autoUpdate: preference !== "0" });
-  if (error) setInstall({ phase: "idle", error });
+export type UpdateMode = "off" | "notify" | "auto";
+export interface UpdatePolicy {
+  mode: UpdateMode;
+  default_mode: UpdateMode;
+  preference: UpdateMode | "default";
+  official: boolean;
+  selling: boolean;
+  restricted: boolean;
+  consent: boolean;
+  cloak: { loaded: boolean; disabled: boolean; verified: boolean; version: number | null; sha256: string | null };
 }
 
-export async function setAutoUpdate(enabled: boolean): Promise<void> {
-  await invoke("set_setting", { key: "auto_update", value: enabled ? "1" : "0" });
-  set({ autoUpdate: enabled });
+export async function loadUpdatePreferences(): Promise<void> {
+  const [policy, error] = await Promise.all([
+    invoke<UpdatePolicy>("update_policy"),
+    invoke<string | null>("get_setting", { key: "auto_update_error" }),
+  ]);
+  set({ policy });
+  if (error && install.phase === "idle") setInstall({ error });
+}
+
+export async function setUpdateMode(mode: string): Promise<void> {
+  set({ policy: await invoke<UpdatePolicy>("set_update_mode", { mode }) });
 }
 
 function schedule() {
   if (!watching) return;
   if (timer !== null) clearTimeout(timer);
   timer = setTimeout(() => {
-    void checkForUpdate();
+    void checkForUpdate(true);
   }, INTERVAL_MS);
 }
 
@@ -205,7 +217,7 @@ export function startUpdateWatcher(): void {
   if (!realTauri || watching) return;
   watching = true;
   timer = setTimeout(() => {
-    void checkForUpdate();
+    void checkForUpdate(true);
   }, FIRST_DELAY_MS);
 }
 

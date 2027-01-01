@@ -9,6 +9,7 @@
 mod builtin_search;
 pub mod cli_import;
 pub mod cloak;
+pub mod release;
 pub mod config;
 pub mod device_flow;
 pub mod discovery;

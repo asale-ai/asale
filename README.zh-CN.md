@@ -21,6 +21,8 @@
 
 </div>
 
+> 仅买入时，客户端默认只检查更新。开启卖出后，客户端可按需加载独立签名、独立更新的闭源组件 Cloak。 [Cloak](docs/update-security.md)
+
 ---
 
 ## 目录
@@ -213,11 +215,7 @@ ssh user@你的服务器 'asale url'
 > **透明声明：** 请求最终由另一位用户的客户端代发给上游，正文那一刻对该客户端可见。
 > 我们不做、也无法做端到端加密，**请勿传输机密信息**。
 
-客户端源码就在本仓库，上面每一条都可以自己核对。唯一的例外是 Claude 订阅请求所用的 Claude Code
-伪装：它是一个单独签名的 WebAssembly 模块，不开源；运行在不提供任何导入的解释器里（没有网络、文件、
-时钟），只看得到交给它的那一个请求（[core/src/cloak.rs](core/src/cloak.rs)、[cloak-host](cloak-host)）。
-检测与计量工具 [llm-verify](https://crates.io/crates/llm-verify)、[token-meter](https://crates.io/crates/token-meter)
-同样开源。
+[Cloak · 更新与安全](docs/update-security.md)
 
 ---
 

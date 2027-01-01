@@ -24,6 +24,8 @@ Turn idle quota into income; when you hit a limit, someone else takes over.
 
 </div>
 
+> Buy-only clients check for app updates by default. Selling can load Cloak, a closed-source module with its own signed updates. [Cloak](docs/update-security.md)
+
 ---
 
 ## Contents
@@ -251,13 +253,7 @@ Same claims as the [website's security page](https://asale.ai/en), mapped to the
 > user's client, and at that moment the body is visible to that client. We do not — and
 > cannot — offer end-to-end encryption. **Do not send confidential material.**
 
-The client source is in this repository; every claim above can be checked against it. The one
-exception is the Claude Code fingerprint applied to Claude subscription requests: it ships as a
-separate, signed WebAssembly module that is not open source. It runs in an interpreter with no
-imports — no network, no files, no clock of its own — and sees only the request it is handed
-([core/src/cloak.rs](core/src/cloak.rs), [cloak-host](cloak-host)). The tools that test and meter
-the market — [llm-verify](https://crates.io/crates/llm-verify) and
-[token-meter](https://crates.io/crates/token-meter) — are open source too.
+[Cloak · Updates and security](docs/update-security.md)
 
 ---
 

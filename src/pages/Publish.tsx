@@ -18,6 +18,8 @@ import { ModelMultiSelect, type ModelOption } from "../components/ModelPicker";
 import { CertificationDialog } from "../components/CertificationDialog";
 import { refreshCertification, useThisCertification } from "../lib/certification";
 import { errText } from "../errors";
+import { createPortal } from "react-dom";
+import type { UpdatePolicy } from "../lib/updates";
 import { openExternal } from "../shell";
 import { formatAge } from "./Limits";
 import { formatExactReset } from "../lib/limit-pace";
@@ -1358,6 +1360,8 @@ export function Publish() {
   const [accounts, setAccounts] = useState<AccountStatus[]>([]);
   const [acctLoading, setAcctLoading] = useState(inTauri);
   const [acctErr, setAcctErr] = useState("");
+  const [disclosure, setDisclosure] = useState<{ account: AccountStatus; terms: SellTerms } | null>(null);
+  const [accepting, setAccepting] = useState(false);
   /** Accounts with a sell action in flight, keyed by `provider:account_id`. */
   const [pending, setPending] = useState<Record<string, boolean>>({});
   /** Which account's supply test is open, by the same key; "" = none. */
@@ -1745,6 +1749,12 @@ export function Publish() {
     // turn itself back off. Only the off → on transition: editing the terms of
     // an account that is already selling, and switching one off, stay local.
     if (enabled && !a.sell_enabled && !(await requireSignIn("errors.session.signInToSell"))) return;
+    if (enabled && !a.sell_enabled) {
+      try {
+        const policy = await invoke<UpdatePolicy>("update_policy");
+        if (!policy.consent) { setDisclosure({ account: a, terms }); return; }
+      } catch (e) { setAcctErr(errText(e)); return; }
+    }
     // Same transition, one step later: verify before the lane can be bought
     // from. Deliberately not on the way *off* — being unable to stop selling
     // because a verification would not run is the worse failure by a distance.
@@ -3083,6 +3093,26 @@ export function Publish() {
           </div>
         )}
         <Err>{importErr}</Err>
+        {disclosure && createPortal(
+          <div className="modal-backdrop" onKeyDown={(e) => { if (e.key === "Escape" && !accepting) setDisclosure(null); }}>
+            <div className="modal" role="dialog" aria-modal="true" aria-labelledby="sell-notice">
+              <div className="modal-head"><h3 id="sell-notice">{t("settings.sellTitle")}</h3></div>
+              <p className="text-sm">{t("settings.sellNotice")}</p>
+              <button className="btn ghost sm" onClick={() => void openExternal("https://asale.ai/zh/announcements")}>{t("settings.sellDetails")}</button>
+              <div className="btn-row">
+                <button className="btn ghost" autoFocus disabled={accepting} onClick={() => setDisclosure(null)}>{t("common.cancel")}</button>
+                <button className="btn" disabled={accepting} onClick={async () => {
+                  setAccepting(true);
+                  try {
+                    await invoke("accept_seller_component");
+                    setDisclosure(null);
+                    await setSell(disclosure.account, true, disclosure.terms);
+                  } catch (e) { setDisclosure(null); setAcctErr(errText(e)); }
+                  finally { setAccepting(false); }
+                }}>{t("settings.sellAccept")}</button>
+              </div>
+            </div>
+          </div>, document.body)}
         <Err>{acctErr}</Err>
       </Card>
 

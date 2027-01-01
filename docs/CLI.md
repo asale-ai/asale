@@ -18,8 +18,7 @@ irm https://asale.ai/dl/install.ps1 | iex
 ```
 
 Re-run the same line to upgrade: it stops the service, replaces the binaries, and
-starts it again if it had been running. `asale update` does the same thing without
-you having to remember the URL.
+starts it again if it had been running. Use `asale update` with a running daemon for signed updates.
 
 ---
 
@@ -72,7 +71,7 @@ interface, so build that URL with `asale url --host <public-ip>`.
 | `asale expose on\|off\|status` | Who may reach the service — applied now, and kept across reboots |
 | `asale desktop` | Launch the desktop app, if it is installed |
 | `asale autostart enable\|disable\|status` | Register the service to start with the machine |
-| `asale update` | Re-run the online installer |
+| `asale update` | Install a verified update manually |
 | `asale uninstall [--purge --yes]` | Remove the service; `--purge` also deletes your data |
 | `asale help [command]` | Everything, or one topic (`asale help web` is the headless guide) |
 
@@ -104,7 +103,8 @@ The address is remembered in `~/.asale/asaled.bind`, so a later `asale start` or
 | `ASALE_BIND` | Default bind address |
 | `ASALE_DATA_DIR` | Where asale keeps its data (default `~/.asale`) |
 | `ASALED_BIN` | Path to the `asaled` binary, if it is not next to `asale` or on `PATH` |
-| `ASALE_DL_BASE` | Where `asale update` fetches the installer from |
+| `ASALE_AUTO_UPDATE=off` | Disable background program updates before launch |
+| `ASALE_CLOAK=off` | Disable the seller module |
 
 ---
 
@@ -242,3 +242,5 @@ That produces `asale-cli-<version>-<platform>.tar.gz` containing `asale` and
 `asaled`. Neither links webkit or GTK, so this works on a machine with no
 graphical libraries installed at all. See
 [Development · Packaging](DEVELOPMENT.md#packaging).
+
+[Update controls and Cloak](update-security.md)

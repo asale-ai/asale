@@ -287,6 +287,7 @@ jobs:
           {
             echo "ASALE_QUOTA_PUBKEY=$QUOTA_PUBKEY"
             echo "ASALE_CLOAK_PUBKEY=$CLOAK_PUBKEY"
+            echo "ASALE_OFFICIAL_RELEASE=1"
             echo "ASALE_SERVER_API=${SERVER_API:-https://api.asale.ai}"
             echo "ASALE_GATEWAY_API=${GATEWAY_API:-https://gw.asale.ai}"
             echo "ASALE_GATEWAY_WS=${GATEWAY_WS:-wss://gw.asale.ai/v1/ws}"
@@ -304,9 +305,8 @@ jobs:
             fi
           } > .env.package
 
-          # `sign` now means Apple notarization / Windows Authenticode only. There is no
-          # minisign updater key any more: an update re-runs the published installer rather
-          # than applying a signed delta, so nothing would ever verify a .sig.
+          # Platform signing runs in CI. The release operator separately signs
+          # the update manifest after all runners upload the final artifacts.
           if [[ "$SIGN" != "true" ]]; then
             echo "::warning::sign=false: artifacts are not code-signed — local verification only"
           fi

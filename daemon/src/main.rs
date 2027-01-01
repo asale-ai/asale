@@ -15,12 +15,15 @@ fn main() -> anyhow::Result<()> {
 
     // Minimal arg parsing: --bind <addr>, --help.
     let mut update_once = false;
+    let mut manual = false;
     let mut system_package = false;
     let mut bind_arg: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--update-once" => update_once = true,
+            "--manual-update" => { update_once = true; manual = true; },
+            "--signed-updates" => {},
             "--system-package" => system_package = true,
             "--export-platform-channels" => {
                 let path=args.next().ok_or_else(||anyhow::anyhow!("output file required"))?;
@@ -41,7 +44,7 @@ fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         if update_once {
-            let result = asale_daemon::auto_update::update_once(bind, system_package).await;
+            let result = asale_daemon::auto_update::update_once(bind, system_package, manual).await;
             if let Err(error) = &result {
                 tracing::warn!(error = %format_args!("{error:#}"), "automatic update failed");
             }

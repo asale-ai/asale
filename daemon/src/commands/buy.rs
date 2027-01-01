@@ -95,6 +95,9 @@ fn platform_release(id: &str) -> Option<(String, Vec<u32>, Vec<u32>, bool)> {
         if let Some(n) = number {
             if n >= 1000 || !snapshot.is_empty() { snapshot.push(n); }
             else { version.push(n); }
+        } else if let Some(n) = token.strip_prefix('k').and_then(|s| s.parse::<u32>().ok()).filter(|_| words == ["kimi"]) {
+            words.push("k");
+            version.push(n);
         } else if let Some(n) = token.strip_prefix('r').and_then(|s| s.parse::<u32>().ok()) {
             words.push("r");
             version.push(n);

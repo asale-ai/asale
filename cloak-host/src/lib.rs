@@ -309,15 +309,6 @@ pub struct CloakResult {
     pub tool_names: Vec<(String, String)>,
 }
 
-/// The module baked into this binary at build time, if release packaging set
-/// `ASALE_CLOAK_BUNDLE_DIR`: `(manifest envelope, wasm)`. Source builds carry
-/// none and fetch one at run time.
-pub fn bundled() -> Option<(&'static [u8], &'static [u8])> {
-    static MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled-manifest.json"));
-    static WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled-cloak.wasm"));
-    (!MANIFEST.is_empty() && !WASM.is_empty()).then_some((MANIFEST, WASM))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,10 +12,9 @@
 //!
 //! 1. `ASALE_CLOAK_DIR` — a directory holding `manifest.json` + `cloak.wasm`
 //!    (development: point it at `asale-cloak/dist/<version>`);
-//! 2. the cache under `<data dir>/cloak/`, refreshed from the CDN;
-//! 3. the module baked into this binary by release packaging, if any.
+//! 2. the cache under the daemon data directory, refreshed while selling.
 //!
-//! All three are verified the same way, and the highest version wins. A
+//! Both are verified the same way, and the highest version wins. A
 //! version lower than the highest this install has ever verified is refused,
 //! so an old signed module cannot be replayed to roll a fix back.
 //!
@@ -137,6 +136,7 @@ fn load_dir(dir: &Path, key: &ed25519_dalek::VerifyingKey) -> Result<Cloak, Stri
 /// Load the best local module. Call once at start-up with the daemon's data
 /// directory; safe to call again (a lower version never replaces a higher).
 pub fn init(data_dir: &Path) {
+    if prohibited() { return; }
     let _ = DATA_DIR.set(data_dir.to_path_buf());
     let key = match key() {
         Ok(k) => k,
@@ -155,9 +155,6 @@ pub fn init(data_dir: &Path) {
         if d.join(MANIFEST_NAME).exists() {
             candidates.push(("cache".into(), load_dir(&d, &key)));
         }
-    }
-    if let Some((m, w)) = asale_cloak_host::bundled() {
-        candidates.push(("bundled".into(), Cloak::load(m, w, &key)));
     }
     for (source, c) in candidates {
         match c {
@@ -179,7 +176,7 @@ fn base_url() -> String {
 
 /// Ask the CDN for a newer module; on success it is cached and swapped in.
 /// Returns the version now loaded.
-pub async fn refresh() -> Result<Option<u64>, String> {
+async fn refresh() -> Result<Option<u64>, String> {
     let key = key()?;
     let base = base_url();
     let http = crate::http::upstream();
@@ -225,23 +222,82 @@ pub async fn refresh() -> Result<Option<u64>, String> {
     Ok(version())
 }
 
-/// Keep the module current in the background.
-pub fn spawn_refresh_loop() {
-    if pinned_pubkey().is_none() {
-        return;
-    }
-    tokio::spawn(async {
-        loop {
-            let wait = match refresh().await {
-                Ok(_) => REFRESH_EVERY,
-                Err(e) => {
-                    tracing::warn!("cloak: refresh failed: {e}");
-                    if available() { REFRESH_EVERY } else { RETRY_AFTER }
-                }
-            };
-            tokio::time::sleep(wait).await;
+/// Cancel and join the worker before clearing CURRENT so a late network
+/// response cannot reactivate a module after the last account stopped selling.
+#[derive(Default)]
+pub struct SellerModule {
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub fn prohibited() -> bool {
+    matches!(std::env::var("ASALE_CLOAK").unwrap_or_default().trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
+}
+
+pub fn status() -> serde_json::Value {
+    let module = current();
+    serde_json::json!({
+        "disabled": prohibited(), "loaded": module.is_some(),
+        "version": module.as_ref().map(|c| c.version()),
+        "sha256": module.as_ref().map(|c| c.sha256()),
+        "verified": module.is_some(),
+    })
+}
+
+impl SellerModule {
+    pub async fn reconcile(&mut self, selling: bool, data_dir: &Path) {
+        if !selling || prohibited() {
+            if let Some(worker) = self.worker.take() {
+                worker.abort();
+                let _ = worker.await;
+                clear_download(data_dir);
+            }
+            if let Ok(mut slot) = CURRENT.write() { *slot = None; }
+            return;
         }
-    });
+        if self.worker.as_ref().is_some_and(|w| !w.is_finished()) || pinned_pubkey().is_none() {
+            return;
+        }
+        init(data_dir);
+        self.worker = Some(tokio::spawn(async {
+            loop {
+                let wait = match refresh().await {
+                    Ok(_) => REFRESH_EVERY,
+                    Err(e) => {
+                        tracing::warn!("cloak: refresh failed: {e}");
+                        if available() { REFRESH_EVERY } else { RETRY_AFTER }
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+        }));
+    }
+}
+
+/// Only remove our two downloaded files. The rollback floor and installation
+/// identity must survive, as must any external developer-selected module.
+pub fn clear_download(data_dir: &Path) {
+    let cache = data_dir.join("cloak");
+    if std::fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) {
+        for name in [MANIFEST_NAME, WASM_NAME] {
+            if let Err(e) = std::fs::remove_file(cache.join(name)) {
+                if e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("cloak: cache cleanup failed: {e}"); }
+            }
+        }
+    }
+}
+
+impl Drop for SellerModule {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() { worker.abort(); }
+    }
+}
+
+// A queued blocking call must not start after the last seller disconnected.
+// Keep the read guard until the interpreter returns so stop waits for in-flight calls.
+fn while_loaded<T>(expected: &Arc<Cloak>, call: impl FnOnce(&Cloak) -> Result<T, String>) -> Result<T, String> {
+    let slot = CURRENT.read().map_err(|_| "module state unavailable")?;
+    let live = slot.as_ref().filter(|c| Arc::ptr_eq(c, expected)).ok_or("module no longer active")?;
+    call(live)
 }
 
 /// Per-install secret the module derives a stable device id from. Persisted
@@ -295,7 +351,7 @@ pub async fn dress(op: Op, body: Vec<u8>, session_id: &str, oauth: bool) -> Resu
         nonce: uuid::Uuid::new_v4().into_bytes(),
         claude_code_version: crate::executor::claude_code_version(),
     };
-    tokio::task::spawn_blocking(move || cloak.call(&req)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || while_loaded(&cloak, |c| c.call(&req))).await.map_err(|e| e.to_string())?
 }
 
 /// One slice of the program returned to a certification challenge.
@@ -343,7 +399,7 @@ pub async fn certify(q: CertQuestion) -> Option<Result<CertAnswer, String>> {
         Ok(v) => v,
         Err(e) => return Some(Err(e.to_string())),
     };
-    let raw = match tokio::task::spawn_blocking(move || cloak.call_raw(&input)).await {
+    let raw = match tokio::task::spawn_blocking(move || while_loaded(&cloak, |c| c.call_raw(&input))).await {
         Ok(r) => r,
         Err(e) => return Some(Err(e.to_string())),
     };
@@ -364,11 +420,34 @@ pub async fn certify(q: CertQuestion) -> Option<Result<CertAnswer, String>> {
     }))
 }
 
+// Keep the inputs to certification explicit. Newly added account/profile
+// properties must never cross this boundary by accident.
+fn allowed_evidence(mut account: serde_json::Value) -> serde_json::Value {
+    let Some(fields) = account.as_object_mut() else { return serde_json::Value::Null; };
+    fields.retain(|name, value| match name.as_str() {
+        "account_id" | "fingerprint" | "plan_header" | "plan" | "live_tier" |
+        "live_organization" | "live_email" => value.is_string() || value.is_null(),
+        "paidTier" | "currentTier" => {
+            let Some(tier) = value.as_object_mut() else { return false; };
+            tier.retain(|field,v| matches!(field.as_str(),"id"|"name") && (v.is_string() || v.is_null()));
+            true
+        }
+        _ => false,
+    });
+    account
+}
+
 /// Carry the signed module's subscription evidence through the host ABI.
 pub async fn certify_subscription(question: serde_json::Value) -> Option<serde_json::Value> {
     let cloak = current()?;
-    let input = serde_json::to_vec(&serde_json::json!({ "op": "cert_subscription", "subscription": question })).ok()?;
-    let response = tokio::task::spawn_blocking(move || cloak.call_raw(&input)).await.ok()?.ok()?;
+    let accounts:Vec<_> = question["accounts"].as_array()?.iter().cloned().map(allowed_evidence).collect();
+    let subscription = serde_json::json!({
+        "challenge_id": question["challenge_id"].as_i64()?, "nonce": question["nonce"].as_str()?,
+        "session_id": question["session_id"].as_str()?, "provider": question["provider"].as_str()?,
+        "model": question["model"].as_str()?, "accounts": accounts,
+    });
+    let input = serde_json::to_vec(&serde_json::json!({ "op": "cert_subscription", "subscription": subscription })).ok()?;
+    let response = tokio::task::spawn_blocking(move || while_loaded(&cloak, |c| c.call_raw(&input))).await.ok()?.ok()?;
     serde_json::from_slice::<serde_json::Value>(&response).ok()?.get_mut("subscription").map(serde_json::Value::take)
 }
 
@@ -382,4 +461,12 @@ thread_local! {
 /// Whether `name` is one the module said the caller must not forward.
 pub fn is_dropped(res: &CloakResult, name: &str) -> bool {
     res.drop_headers.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+#[test]
+fn certification_allows_only_documented_fields() {
+    use serde_json::json;
+    let data = json!({"account_id":"seller","plan":"plus","refresh_token":"private","api_key":"private",
+        "currentTier":{"id":"paid","access_token":"private"},"live_email":{"arbitrary":"private"}});
+    assert_eq!(allowed_evidence(data), json!({"account_id":"seller","plan":"plus","currentTier":{"id":"paid"}}));
 }
